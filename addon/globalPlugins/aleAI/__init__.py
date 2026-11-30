@@ -1,0 +1,978 @@
+# -*- coding: utf-8 -*-
+"""Ale AI：把 NVDA 变成可以对话、可以看、可以动手的读屏助手。
+
+设计约束（有意为之）：
+- 不要求手机、不要求服务器、不要求本地大模型；
+- 所有能力都通过工具显式调用，AI 不静默接管；
+- 不改 NVDA 本体，只做插件；
+- 每个控件都是标准 wx 控件，NVDA 能读。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+_PKG_DIR = os.path.dirname(__file__)
+if _PKG_DIR not in sys.path:
+    sys.path.insert(0, _PKG_DIR)
+
+import addonHandler  # noqa: E402
+import api  # noqa: E402
+import core  # noqa: E402
+import globalPluginHandler  # noqa: E402
+import inputCore  # noqa: E402
+import scriptHandler  # noqa: E402
+import speech  # noqa: E402
+import tones  # noqa: E402
+import ui  # noqa: E402
+import wx  # noqa: E402
+from logHandler import log  # noqa: E402
+
+addonHandler.initTranslation()
+
+import context as context_mod  # noqa: E402
+import knowledge  # noqa: E402
+import policy  # noqa: E402
+import prompts  # noqa: E402
+import tools as tools_mod  # noqa: E402
+from chat_window import ChatWindow  # noqa: E402
+from providers import ChatClient, ProviderError, image_part  # noqa: E402
+from settings import Settings  # noqa: E402
+from settings_dialog import SettingsDialog  # noqa: E402
+
+VK_ESCAPE = 0x1B
+MUTATING_TOOLS = {"click", "type_text", "press_keys", "focus_node", "invoke_node"}
+
+HOTKEY_SCRIPTS = {
+    "settings": "settings",
+    "chat": "chat",
+    "voice": "voice",
+    "read_screen": "read_screen",
+    "reread": "reread",
+    "stop": "stop",
+    "toggle_speech": "toggle_speech",
+}
+
+
+class Cancelled(Exception):
+    pass
+
+
+class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+    scriptCategory = "Ale AI"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = Settings()
+        self.context = context_mod.ContextManager(
+            budget_tokens=int(self.settings.context.get("budget_tokens", 60000)),
+            compress_at=float(self.settings.context.get("compress_at", 0.8)),
+            target=float(self.settings.context.get("target", 0.2)),
+            archive_dir=self.settings.archive_dir(),
+            retention_days=int(self.settings.context.get("retention_days", 30)),
+        )
+        state_path = self.settings.sessions_dir() / "last.json"
+        if self.settings.context.get("persist", True):
+            self.context.load_state(state_path)
+        self._state_path = state_path
+        self.client = self._build_client(self.settings)
+        self.runner = tools_mod.ToolRunner(self)
+
+        self.window: ChatWindow | None = None
+        self.busy = False
+        self.cancel = threading.Event()
+        self.last_answer = ""
+        self.prev_focus: Any = None
+        self.user_focus: Any = None
+        self.user_foreground: Any = None
+        self._last_esc = 0.0
+        self._moved_focus = False
+        self._turn_lock = threading.Lock()
+        self.stt_process = None
+        self.policy = policy.ScreenshotPolicy(self.settings)
+        self._recording = False
+        self.pending_command = None
+        self._voice_stop = threading.Event()
+        threading.Thread(target=self._start_stt_server, daemon=True).start()
+
+        self.system_prompt = prompts.SYSTEM_PROMPT + "\n\n" + knowledge.build(self.settings)
+        self.context.purge_old()
+        self._apply_hotkeys()
+        try:
+            inputCore.decide_handleRawKey.register(self._esc_decider)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ale AI: 无法注册 Esc 拦截：%s", exc)
+        log.info("Ale AI: 已加载，配置目录 %s", self.settings.config_dir)
+
+    # ------------------------------------------------------------------
+    # 基础工具
+    # ------------------------------------------------------------------
+
+    def _build_client(self, settings: Settings) -> ChatClient:
+        return ChatClient(
+            base_url=str(settings.api.get("base_url", "")),
+            api_key=settings.api_key(),
+            model=str(settings.api.get("model", "deepseek-flash")),
+            timeout=int(settings.api.get("timeout", 90)),
+            proxy=str(settings.api.get("proxy", "")),
+            temperature=float(settings.api.get("temperature", 0.2)),
+            max_tokens=int(settings.api.get("max_tokens", 1200)),
+        )
+
+    def call_main(self, func: Callable[[], Any], timeout: float = 15.0) -> Any:
+        """把需要 NVDA 对象/主线程的工作送回主线程执行。"""
+        if threading.current_thread() is threading.main_thread():
+            return func()
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def wrapper() -> None:
+            try:
+                box["value"] = func()
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+            finally:
+                done.set()
+
+        core.callLater(0, wrapper)
+        if not done.wait(timeout):
+            raise RuntimeError("主线程没有响应")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def say(self, text: str) -> None:
+        try:
+            if threading.current_thread() is threading.main_thread():
+                ui.message(text)
+            else:
+                core.callLater(0, ui.message, text)
+        except Exception:
+            log.info("Ale AI: %s", text)
+
+    def _append_chat(self, role: str, text: str) -> None:
+        if self.window is None:
+            return
+        try:
+            wx.CallAfter(self.window.append, role, text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ale AI: 写入对话窗失败：%s", exc)
+    def speak(self, text: str) -> None:
+        if not text or not self.settings.speech.get("speak_answers", True):
+            return
+        limit = int(self.settings.speech.get("max_speak_chars", 1200))
+        text = text[:limit]
+        # 先清空队列，再用 NOW 独占朗读，避免焦点播报、工具提示插队。
+        try:
+            speech.cancelSpeech()
+        except Exception:
+            pass
+        try:
+            core.callLater(0, speech.speakMessage, text, speech.Spri.NOW)
+        except Exception:
+            try:
+                core.callLater(0, speech.speakMessage, text)
+            except Exception:
+                pass
+
+    def earcon(self, kind: str) -> None:
+        if not self.settings.speech.get("earcons", True):
+            return
+        patterns = {
+            "start": [(660, 60), (990, 60)],
+            "stop": [(520, 80), (330, 120)],
+            "question": [(880, 70), (880, 70)],
+            "done": [(1046, 80)],
+            "error": [(220, 250)],
+            "exit": [(784, 70), (523, 90)],
+            "wait": [(440, 50)],
+        }
+        for hz, length in patterns.get(kind, []):
+            try:
+                core.callLater(0, tones.beep, hz, length)
+            except Exception:
+                pass
+
+    def mark_focus_moved(self) -> None:
+        self._moved_focus = True
+
+    def set_status(self, text: str) -> None:
+        if self.window is not None:
+            wx.CallAfter(self.window.set_status, text)
+
+    # ------------------------------------------------------------------
+    # 本地语音识别进程
+    # ------------------------------------------------------------------
+
+    def _stt_server_path(self) -> str:
+        configured = str(self.settings.voice.get("local_server", "") or "").strip()
+        if configured and os.path.isfile(configured):
+            return configured
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(os.path.dirname(os.path.dirname(here)), "stt", "server.py"),
+            r"D:\Dev\Rust\ALE\ale-nvda\stt\server.py",
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return ""
+
+    def _stt_python(self) -> str:
+        configured = str(self.settings.voice.get("local_python", "") or "").strip()
+        if configured and os.path.isfile(configured):
+            return configured
+        candidates = [
+            r"D:\Program Files (x86)\Python\python.exe",
+            r"C:\Program Files\Python312\python.exe",
+            shutil.which("python.exe") or "",
+        ]
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+        return ""
+
+    def _start_stt_server(self) -> None:
+        import voice
+
+        provider = str(self.settings.voice.get("stt_provider", "local")).lower()
+        if provider not in ("local", "auto"):
+            return
+        port = int(self.settings.voice.get("local_port", 37660))
+        if voice.local_available(port, 0.5):
+            log.info("Ale AI: 本地语音识别已在运行")
+            return
+        server = self._stt_server_path()
+        python = self._stt_python()
+        if not server or not python:
+            log.warning("Ale AI: 找不到本地语音识别服务或 Python（server=%s python=%s）", server, python)
+            return
+        log_path = self.settings.config_dir / "stt.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stream = open(log_path, "ab", buffering=0)
+            self.stt_process = subprocess.Popen(
+                [python, server, "--port", str(port)],
+                cwd=os.path.dirname(server),
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                creationflags=0x08000000,
+            )
+            log.info("Ale AI: 启动本地语音识别 pid=%s", self.stt_process.pid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ale AI: 启动本地语音识别失败：%s", exc)
+            return
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            if voice.local_available(port, 1.0):
+                log.info("Ale AI: 本地语音识别就绪")
+                return
+            if self.stt_process.poll() is not None:
+                log.warning("Ale AI: 本地语音识别进程退出，见 stt.log")
+                return
+            time.sleep(1.0)
+        log.warning("Ale AI: 本地语音识别 40 秒内未就绪")
+
+    def _stop_stt_server(self) -> None:
+        process = self.stt_process
+        self.stt_process = None
+        if process is None:
+            return
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def scope_root(self, scope: str) -> Any:
+        if scope == "desktop":
+            return api.getDesktopObject()
+        if scope == "focus":
+            return self.user_focus or api.getFocusObject()
+        if scope == "chat":
+            return self.chat_root() or self.window
+        return self.user_foreground or api.getForegroundObject()
+
+    def chat_root(self) -> Any:
+        if self.window is None:
+            return None
+        try:
+            hwnd = int(self.window.GetHandle())
+        except Exception:
+            return None
+        try:
+            desktop = api.getDesktopObject()
+            queue = [desktop]
+            seen = 0
+            while queue and seen < 300:
+                node = queue.pop(0)
+                seen += 1
+                if getattr(node, "windowHandle", 0) == hwnd:
+                    return node
+                try:
+                    queue.extend(list(node.children)[:40])
+                except Exception:
+                    continue
+        except Exception:
+            return None
+        return None
+
+    def reading_info(self) -> dict[str, Any]:
+        """区分浏览模式（网页/文档，蓝框）与焦点模式（应用，橙框）。"""
+        import textInfos
+        import treeInterceptorHandler
+
+        focus = self.user_focus or api.getFocusObject()
+        interceptor = None
+        try:
+            interceptor = getattr(focus, "treeInterceptor", None)
+            if interceptor is None:
+                interceptor = treeInterceptorHandler.getTreeInterceptor(focus)
+        except Exception:
+            interceptor = None
+        browse = bool(
+            interceptor is not None
+            and getattr(interceptor, "isActive", False)
+            and not getattr(interceptor, "passThroughMode", False)
+        )
+        info: dict[str, Any] = {
+            "mode": "browse" if browse else "focus",
+            "mode_hint": "浏览模式：方向键在文档里移动，蓝框是阅读位置"
+            if browse
+            else "焦点模式：按键直接交给应用，橙框是键盘焦点",
+            "app": str(getattr(getattr(focus, "appModule", None), "appName", "") or ""),
+            "focus_name": str(getattr(focus, "name", "") or ""),
+            "line": "",
+            "paragraph": "",
+        }
+        if browse:
+            nav = api.getNavigatorObject()
+            try:
+                text = nav.makeTextInfo(textInfos.POSITION_CARET)
+                text.expand(textInfos.UNIT_LINE)
+                info["line"] = str(text.text or "").strip()
+            except Exception:
+                pass
+            try:
+                text = nav.makeTextInfo(textInfos.POSITION_CARET)
+                text.expand(textInfos.UNIT_PARAGRAPH)
+                info["paragraph"] = str(text.text or "").strip()[:1200]
+            except Exception:
+                pass
+        return info
+
+    def guard_action(self, description: str) -> None:
+        """会改变状态的动作之前，给用户一个可听的理由和 200ms 的逃生窗口。"""
+        if self.cancel.is_set():
+            raise Cancelled()
+        if self.settings.behavior.get("confirm_risky", True):
+            log.info("Ale AI: %s", description)
+        time.sleep(0.2)
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    # ------------------------------------------------------------------
+    # 热键
+    # ------------------------------------------------------------------
+
+    def _apply_hotkeys(self) -> None:
+        try:
+            self.clearGestureBindings()
+        except Exception:
+            pass
+        bound = 0
+        for name, script_name in HOTKEY_SCRIPTS.items():
+            gesture = str(self.settings.hotkeys.get(name, "") or "").strip()
+            if not gesture:
+                continue
+            try:
+                self.bindGesture(gesture, script_name)
+                bound += 1
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Ale AI: 绑定 %s（%s）失败：%s", name, gesture, exc)
+        if not bound:
+            defaults = {
+                "settings": "kb:NVDA+control+space",
+                "chat": "kb:NVDA+alt+v",
+                "voice": "kb:NVDA+alt+space",
+            }
+            for name, gesture in defaults.items():
+                try:
+                    self.bindGesture(gesture, HOTKEY_SCRIPTS[name])
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # 窗口
+    # ------------------------------------------------------------------
+
+    def ensure_window(self, show: bool = True) -> ChatWindow:
+        if self.window is None:
+            self.window = ChatWindow(
+                on_submit=self.start_turn,
+                on_stop=self.stop,
+                on_escape=self._on_escape_dialog,
+                on_hide=self.hide_window,
+            )
+        if show:
+            if not self.window.IsShown():
+                try:
+                    self.prev_focus = api.getFocusObject()
+                    self.user_focus = self.prev_focus
+                    self.user_foreground = api.getForegroundObject()
+                except Exception:
+                    self.prev_focus = None
+                    self.user_focus = None
+                    self.user_foreground = None
+                self.window.show_strip()
+            else:
+                self.window.bring_to_front()
+        return self.window
+
+    def hide_window(self) -> None:
+        if self.window is None:
+            return
+        self.window.hide_strip()
+        try:
+            speech.cancelSpeech()
+        except Exception:
+            pass
+        self.earcon("exit")
+        target = self.prev_focus
+        if target is not None:
+            try:
+                target.setFocus()
+                ui.message("焦点已回到 " + (getattr(target, "name", "") or "原来的窗口"))
+                return
+            except Exception:
+                pass
+        ui.message("已收起 Ale AI")
+
+    def _on_escape_dialog(self) -> None:
+        if self.busy:
+            self.stop()
+            return
+        now = time.monotonic()
+        if now - self._last_esc < 1.5:
+            self._last_esc = 0.0
+            self.hide_window()
+        else:
+            self._last_esc = now
+            self.earcon("wait")
+            if self.window is not None:
+                self.window.set_status("再按一次 Esc 收起")
+            self.say("再按一次 Esc 收起")
+
+    def _esc_decider(self, vkCode: Any = None, pressed: bool = True, injected: bool = False, **_kw: Any) -> bool:
+        if injected or not pressed or vkCode != VK_ESCAPE:
+            return True
+        if self.busy:
+            core.callLater(0, self.stop)
+            return False
+        if self.window is not None and self.window.IsShown() and self._is_foreground(self.window):
+            core.callLater(0, self._on_escape_dialog)
+            return False
+        return True
+
+    def _is_foreground(self, window: wx.Window) -> bool:
+        try:
+            import ctypes
+
+            return ctypes.windll.user32.GetForegroundWindow() == int(window.GetHandle())
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------
+    # 对话
+    # ------------------------------------------------------------------
+
+    def start_turn(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        if self.busy:
+            self.say("正在处理上一条，请稍等")
+            return
+        self.ensure_window(show=True)
+        if self.window is not None:
+            self.window.set_busy(True)
+            self.window.set_status("思考中…")
+        self.busy = True
+        self.cancel.clear()
+        self._moved_focus = False
+        self.context.add_user(text)
+        log.info('Ale AI: 用户输入 %s', text[:120])
+        threading.Thread(target=self._turn, args=(text,), daemon=True).start()
+
+    def _turn(self, _user_text: str) -> None:
+        final = ""
+        self.policy.reset_turn(_user_text)
+        try:
+            messages = self.context.api_messages(self.system_prompt)
+            max_steps = int(self.settings.behavior.get("max_steps", 40))
+            budget = float(self.settings.behavior.get("tool_budget_seconds", 70))
+            wrapup = float(self.settings.behavior.get("wrapup_seconds", 20))
+            started = time.monotonic()
+            deadline = started + budget
+            soft_deadline = deadline - wrapup
+            wrapup_mode = False
+            for _step in range(max_steps):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                if time.monotonic() > deadline:
+                    final = self._farewell()
+                    break
+                if not wrapup_mode and time.monotonic() > soft_deadline:
+                    wrapup_mode = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "只剩 20 秒。请停止新的操作，用两句话总结已完成和未完成的部分。",
+                        }
+                    )
+                self.set_status("思考中…")
+                result = self.client.chat(messages, tools=tools_mod.TOOL_SCHEMAS)
+                if not result.tool_calls:
+                    final = result.content
+                    break
+                calls = [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments},
+                    }
+                    for call in result.tool_calls
+                ]
+                assistant_message = {
+                    "role": "assistant",
+                    "content": result.content or None,
+                    "tool_calls": calls,
+                }
+                messages.append(assistant_message)
+                self.context.add_message(assistant_message)
+                budget_hit = False
+                action_images = []
+                for call in result.tool_calls:
+                    if self.cancel.is_set():
+                        raise Cancelled()
+                    if wrapup_mode and call.name in MUTATING_TOOLS:
+                        note = '{"ok": false, "error": "时间不足，已跳过"}'
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "name": call.name,
+                                "content": note,
+                            }
+                        )
+                        self.context.add_tool(call.name, note, call.id)
+                        continue
+                    if time.monotonic() > deadline:
+                        budget_hit = True
+                        timeout_note = '{"ok": false, "error": "超时未执行"}'
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "name": call.name,
+                                "content": timeout_note,
+                            }
+                        )
+                        self.context.add_tool(call.name, timeout_note, call.id)
+                        continue
+                    brief = self._brief_text(call.arguments)
+                    if not brief:
+                        brief = "正在执行 " + call.name
+                    self.set_status(brief)
+                    self.say(brief)
+                    if call.name in MUTATING_TOOLS and self.policy.want_before_action():
+                        shot = self._grab("操作前截图")
+                        if shot:
+                            action_images.append(shot)
+                    log.info('Ale AI: 调用工具 %s %s', call.name, call.arguments[:200])
+                    output, image = self.runner.run(call.name, call.arguments)
+                    if call.name in MUTATING_TOOLS and self.policy.want_after_action():
+                        shot = self._grab("操作后截图")
+                        if shot:
+                            action_images.append(shot)
+                    if '"ok": false' in output and self.policy.want_on_error():
+                        shot = self._grab("出错后的屏幕")
+                        if shot:
+                            action_images.append(shot)
+                    tool_message = {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": output,
+                    }
+                    messages.append(tool_message)
+                    self.context.add_tool(call.name, output, call.id)
+                    if image:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "这是当前屏幕截图。"},
+                                    image_part(image),
+                                ],
+                            }
+                        )
+                if action_images:
+                    content = [{"type": "text", "text": "操作过程截图（按时间顺序）"}]
+                    for shot in action_images:
+                        content.append(image_part(shot))
+                    messages.append({"role": "user", "content": content})
+                if budget_hit:
+                    final = f"这次操作超过 {int(budget)} 秒，我先停下。你可以让我继续。"
+                    break
+                continue
+            if not final:
+                final = "这轮工具调用有点多，我先停一下。你可以把要求说得更具体一点。"
+            if self.cancel.is_set():
+                raise Cancelled()
+            self.last_answer = final
+            log.info('Ale AI: 回答 %s', final[:160])
+            self.context.add_assistant(final)
+            if self.window is not None:
+                self._append_chat("assistant", final)
+            if not self._moved_focus and self.window is not None:
+                # 先把焦点放回输入框，让焦点播报发生在答案之前，避免打断朗读。
+                try:
+                    self.call_main(self.window.focus_input)
+                except Exception:
+                    pass
+            self.speak(final)
+            if final.rstrip().endswith(("？", "?")):
+                self.earcon("question")
+            else:
+                self.earcon("done")
+            self._maybe_compress()
+        except Cancelled:
+            self.set_status("已停止")
+            self.earcon("stop")
+        except ProviderError as exc:
+            message = "模型调用失败：" + str(exc)
+            if getattr(exc, "status", None) == 400:
+                # 历史里的 tool_calls 配对坏了，重置上下文再让用户重试。
+                try:
+                    self.context.reset()
+                    self.context.add_user(_user_text)
+                    message += "（上下文已重置）"
+                except Exception:
+                    pass
+            if self.window is not None:
+                self._append_chat("system", message)
+            self.say(message)
+            self.earcon("error")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Ale AI: 处理失败")
+            message = "出错了：" + str(exc)
+            if self.window is not None:
+                self._append_chat("system", message)
+            self.say(message)
+            self.earcon("error")
+        finally:
+            self.busy = False
+            if self.window is not None:
+                wx.CallAfter(self.window.set_busy, False)
+                wx.CallAfter(self.window.set_status, "就绪")
+
+    def stop(self) -> None:
+        self.cancel.set()
+        try:
+            speech.cancelSpeech()
+        except Exception:
+            pass
+        self.busy = False
+        if self.window is not None:
+            self.window.set_busy(False)
+            self.window.set_status("已停止")
+        self.earcon("stop")
+
+    def _brief_text(self, arguments: str) -> str:
+        try:
+            data = json.loads(arguments or "{}")
+        except Exception:
+            return ""
+        brief = str(data.get("brief", "") or "").strip()
+        if len(brief) > 24:
+            brief = brief[:24]
+        return brief
+    def _farewell(self) -> str:
+        try:
+            result = self.client.chat(
+                [
+                    {
+                        "role": "system",
+                        "content": "时间到，必须马上停止。用两句中文说明：完成了什么、还有什么没完成。",
+                    },
+                    {"role": "user", "content": "请收尾。"},
+                ],
+                max_tokens=120,
+                timeout=8,
+            )
+            return result.content.strip() or "时间到，已停止所有操作。"
+        except Exception:
+            return "时间到，已停止所有操作。"
+
+    def _grab(self, tag: str):
+        if not self.policy.allowed():
+            return None
+        try:
+            _note, jpeg = self.runner.tool_screenshot({"scope": "screen", "max_width": 1000})
+        except Exception:
+            return None
+        if not jpeg:
+            return None
+        self.policy.note_capture()
+        log.info('Ale AI: 截图 %s', tag)
+        return jpeg
+    def _maybe_compress(self) -> None:
+        try:
+            stats = self.context.maybe_compress(self._summarize)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ale AI: 压缩上下文失败：%s", exc)
+            return
+        if not stats:
+            return
+        log.info("Ale AI: 上下文压缩 %s", stats)
+        if self.window is not None:
+            wx.CallAfter(
+                self.window.append,
+                "system",
+                f"上下文已压缩：{stats['before']} → {stats['after']} token，旧内容已归档。",
+            )
+        try:
+            self.context.save_state(self._state_path)
+        except Exception:
+            pass
+
+    def _summarize(self, text: str) -> str:
+        result = self.client.chat(
+            [
+                {"role": "system", "content": prompts.SUMMARIZE_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            max_tokens=300,
+            temperature=0.1,
+            timeout=60,
+        )
+        return result.content
+
+    # ------------------------------------------------------------------
+    # 语音
+    # ------------------------------------------------------------------
+
+    def _voice_result(self, text: str) -> None:
+        if self.window is None:
+            return
+        if bool(self.settings.voice.get("auto_send", False)):
+            self.window.append("user", text)
+            self.start_turn(text)
+            return
+        # 默认不自动发送：识别结果进输入框，用户确认后按 Enter。
+        self.window.input.SetValue(text)
+        self.window.input.SetFocus()
+        self.window.set_status("已识别，按 Enter 发送")
+        self.say("已停止录音，结果进入输入框，按 Enter 发送")
+    def _voice_turn(self) -> None:
+        import voice
+
+        self._recording = True
+        self._voice_stop.clear()
+        try:
+            self.set_status("请说话…")
+            self.say("请说话")
+            self.earcon("start")
+            time.sleep(1.2)
+            port = int(self.settings.voice.get("local_port", 37660))
+            if voice.local_available(port):
+                reply = voice.local_record(
+                    port,
+                    seconds=float(self.settings.voice.get("max_seconds", 20)),
+                    silence_ms=int(self.settings.voice.get("silence_ms", 4000)),
+                    min_record_ms=int(self.settings.voice.get("min_record_ms", 4000)),
+                    start_timeout=float(self.settings.voice.get("start_timeout", 12)),
+                    device_index=int(self.settings.voice.get("device_index", -1)),
+                )
+                if not reply.get("ok"):
+                    raise RuntimeError(str(reply.get("error", "录音失败")))
+                text = str(reply.get("text", "")).strip()
+                if not text:
+                    raise RuntimeError("没有识别出文字")
+                wx.CallAfter(self._voice_result, text)
+                return
+            wav = voice.record_wav(
+                max_seconds=float(self.settings.voice.get("max_seconds", 20)),
+                silence_ms=int(self.settings.voice.get("silence_ms", 900)),
+                start_timeout=float(self.settings.voice.get("start_timeout", 12)),
+                stop_event=self._voice_stop,
+                device_index=int(self.settings.voice.get("device_index", -1)),
+                min_record_ms=float(self.settings.voice.get("min_record_ms", 4000)),
+                log_path=str(self.settings.config_dir / "voice.log"),
+            )
+            self.set_status("识别中…")
+            text = voice.transcribe(
+                wav,
+                provider=str(self.settings.voice.get("stt_provider", "auto")),
+                client=self.client,
+                stt_base_url=str(self.settings.voice.get("stt_base_url", "")),
+                stt_api_key=self.settings.stt_api_key(),
+                stt_model=str(self.settings.voice.get("stt_model", "whisper-1")),
+                local_port=int(self.settings.voice.get("local_port", 37660)),
+            )
+            if not text.strip():
+                raise RuntimeError("没有识别出文字")
+            wx.CallAfter(self._voice_result, text)
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)
+            log.warning("Ale AI: 语音输入失败：%s", message)
+            if self.window is not None:
+                self._append_chat("system", "语音输入失败：" + message)
+            wx.CallAfter(self.say, "语音输入失败：" + message)
+            self.earcon("error")
+            self.set_status("就绪")
+        finally:
+            self._recording = False
+        self.pending_command = None
+
+    # ------------------------------------------------------------------
+    # 设置
+    # ------------------------------------------------------------------
+
+    def _test_settings(self, snapshot: Settings) -> str:
+        client = self._build_client(snapshot)
+        return client.test()
+
+    def apply_settings(self) -> None:
+        self.settings.save()
+        self.client = self._build_client(self.settings)
+        self.context.budget_tokens = int(self.settings.context.get("budget_tokens", 60000))
+        self.context.compress_at = float(self.settings.context.get("compress_at", 0.8))
+        self.context.target = float(self.settings.context.get("target", 0.2))
+        self.context.archive_dir = self.settings.archive_dir()
+        self.context.retention_days = int(self.settings.context.get("retention_days", 30))
+        self.system_prompt = prompts.SYSTEM_PROMPT + "\n\n" + knowledge.build(self.settings)
+        self.policy = policy.ScreenshotPolicy(self.settings)
+        self._apply_hotkeys()
+        self.say("设置已保存")
+
+    # ------------------------------------------------------------------
+    # 脚本
+    # ------------------------------------------------------------------
+
+    @scriptHandler.script(description="打开 Ale AI 设置", category="Ale AI")
+    def script_settings(self, gesture: Any) -> None:
+        import gui
+
+        main = gui.mainFrame
+        # 必须 prePopup/postPopup，否则 NVDA 的焦点跟踪、朗读和高亮会在模态对话框期间停摆。
+        main.prePopup()
+        dialog = SettingsDialog(main, self.settings, on_test=self._test_settings)
+        try:
+            if dialog.ShowModal() == wx.ID_OK:
+                self.apply_settings()
+        finally:
+            dialog.Destroy()
+            main.postPopup()
+
+    @scriptHandler.script(description="打开 Ale AI 对话窗口", category="Ale AI")
+    def script_chat(self, gesture: Any) -> None:
+        self.ensure_window(show=True)
+        if self.window is not None:
+            self.window.focus_input()
+        self.say("AI 对话，输入后回车")
+
+    @scriptHandler.script(description="用语音对 Ale AI 说话", category="Ale AI")
+    def script_voice(self, gesture: Any) -> None:
+        self.ensure_window(show=True)
+        if self._recording:
+            self._voice_stop.set()
+            try:
+                import voice as _voice
+
+                _voice.local_stop(int(self.settings.voice.get("local_port", 37660)))
+            except Exception:
+                pass
+            self.say("已停止录音，正在识别")
+            return
+        if self.busy:
+            self.say("正在处理上一条")
+            return
+        threading.Thread(target=self._voice_turn, daemon=True).start()
+
+    @scriptHandler.script(description="让 Ale AI 读当前屏幕", category="Ale AI")
+    def script_read_screen(self, gesture: Any) -> None:
+        self.ensure_window(show=True)
+        if self.window is not None:
+            self.window.append("user", prompts.READ_SCREEN_PROMPT)
+        self.start_turn(prompts.READ_SCREEN_PROMPT)
+
+    @scriptHandler.script(description="重读 Ale AI 的上一条回答", category="Ale AI")
+    def script_reread(self, gesture: Any) -> None:
+        text = self.last_answer or (self.window.last_assistant if self.window else "")
+        if text:
+            self.speak(text)
+        else:
+            self.say("还没有可以重读的回答")
+
+
+    @scriptHandler.script(description="开关 Ale AI 朗读", category="Ale AI")
+    def script_toggle_speech(self, gesture: Any) -> None:
+        value = not bool(self.settings.speech.get("speak_answers", True))
+        self.settings.set("speech", "speak_answers", value)
+        self.settings.save()
+        if not value:
+            try:
+                speech.cancelSpeech()
+            except Exception:
+                pass
+        self.say("AI 朗读已" + ("开启" if value else "关闭"))
+    @scriptHandler.script(description="停止 Ale AI 正在做的事", category="Ale AI")
+    def script_stop(self, gesture: Any) -> None:
+        self.stop()
+
+    # ------------------------------------------------------------------
+
+    def terminate(self) -> None:
+        self._stop_stt_server()
+        try:
+            inputCore.decide_handleRawKey.unregister(self._esc_decider)
+        except Exception:
+            pass
+        self.cancel.set()
+        try:
+            self.context.save_state(self._state_path)
+        except Exception:
+            pass
+        if self.window is not None:
+            try:
+                wx.CallAfter(self.window.Destroy)
+            except Exception:
+                pass
+            self.window = None
+        super().terminate()
+
+
+def _split_sentences(text: str, limit: int = 180) -> list[str]:
+    parts: list[str] = []
+    buffer = ""
+    for ch in text:
+        buffer += ch
+        if ch in "。！？；\n" or len(buffer) >= limit:
+            if buffer.strip():
+                parts.append(buffer.strip())
+            buffer = ""
+    if buffer.strip():
+        parts.append(buffer.strip())
+    return parts

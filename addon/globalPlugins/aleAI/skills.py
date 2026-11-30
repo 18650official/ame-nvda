@@ -1,0 +1,115 @@
+# -*- coding: utf-8 -*-
+"""技能注册表：给 AI 一张“会什么、什么时候用、靠什么实现”的表。"""
+
+from __future__ import annotations
+
+SKILLS = [
+    {
+        "name": "tree",
+        "category": "读屏",
+        "purpose": "读控件树、找控件、移动焦点、执行默认动作",
+        "scope": "焦点模式（普通应用）",
+        "trigger": "任何操作前先确认界面；用户说“聚焦/点击某个控件”",
+        "condition": "控件树里能找到目标；浏览模式下改用 read_document",
+        "impl": "tools.py + NVDA api",
+    },
+    {
+        "name": "document",
+        "category": "读屏",
+        "purpose": "读网页/文档的当前行、段落和阅读位置",
+        "scope": "浏览模式（蓝框）",
+        "trigger": "用户问网页内容、当前读到哪",
+        "condition": "焦点对象有 treeInterceptor；NVDA+空格 可切换模式",
+        "impl": "read_document",
+    },
+    {
+        "name": "vision",
+        "category": "视觉",
+        "purpose": "截图、看验证码、看界面、确认操作结果",
+        "scope": "控件树不够用时",
+        "trigger": "用户提到图片/验证码/颜色；操作前后自动截图",
+        "condition": "受截图策略和预算限制",
+        "impl": "screenshot + 视觉模型",
+    },
+    {
+        "name": "browser_keys",
+        "category": "浏览器",
+        "purpose": "用键盘操作浏览器外壳（标签、地址栏、菜单、刷新）",
+        "scope": "Chrome / Edge / Firefox",
+        "trigger": "用户提到浏览器、标签页、地址栏、前进后退",
+        "condition": "优先键盘，其次控件树，最后才用鼠标",
+        "impl": "press_keys + browser 快捷键知识",
+    },
+    {
+        "name": "powershell",
+        "category": "系统",
+        "purpose": "查进程、窗口、服务、文件；执行系统命令",
+        "scope": "命令行",
+        "trigger": "需要定位应用、查系统状态",
+        "condition": "删除/管理员/关机/断网等必须先经用户确认",
+        "impl": "run_powershell",
+    },
+    {
+        "name": "accessibility",
+        "category": "无障碍",
+        "purpose": "颜色滤镜、反色、放大镜等 Windows 辅助功能",
+        "scope": "系统级显示辅助",
+        "trigger": "用户明确要求“反色/滤镜/放大”",
+        "condition": "没明确要求时先征询，不要擅自开启",
+        "impl": "系统快捷键（Win+Ctrl+I / Win+Ctrl+C / Win+Plus）",
+    },
+    {
+        "name": "file_search",
+        "category": "文件",
+        "purpose": "按名字找文件",
+        "scope": "磁盘",
+        "trigger": "用户说“帮我找 xxx 文件”",
+        "condition": "优先 Everything；未启用或未安装则回退系统搜索",
+        "impl": "search_files",
+    },
+    {
+        "name": "nvda_docs",
+        "category": "知识",
+        "purpose": "查 NVDA 官方指南里的功能和快捷键",
+        "scope": "NVDA 使用",
+        "trigger": "用户问某个键/功能怎么用",
+        "condition": "先查文档再回答，不凭记忆",
+        "impl": "search_nvda_docs",
+    },
+]
+
+BROWSER_KEYS = [
+    ("Ctrl+T", "新标签页"),
+    ("Ctrl+W", "关闭当前标签"),
+    ("Ctrl+Shift+T", "恢复刚关闭的标签"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "下一个/上一个标签"),
+    ("Ctrl+1..9", "跳到第 1..9 个标签"),
+    ("Ctrl+L / F6 / Alt+D", "聚焦地址栏"),
+    ("Ctrl+F", "页内查找"),
+    ("F5 / Ctrl+R", "刷新"),
+    ("Alt+Left / Alt+Right", "后退/前进"),
+    ("F10 / Alt", "打开浏览器菜单"),
+    ("Ctrl+D", "收藏当前页"),
+    ("Ctrl+H", "历史记录"),
+    ("Ctrl+J", "下载"),
+    ("Ctrl+Shift+N", "无痕窗口"),
+]
+
+A11Y_KEYS = [
+    ("Win+Ctrl+I", "颜色反转（放大镜）"),
+    ("Win+Ctrl+C", "颜色滤镜开关"),
+    ("Win+Plus / Win+Esc", "打开/关闭放大镜"),
+    ("Win+U", "打开辅助功能设置"),
+]
+
+
+def as_text() -> str:
+    lines = ["【技能表】"]
+    for skill in SKILLS:
+        lines.append(
+            f"- {skill['name']}（{skill['category']}）：{skill['purpose']}；"
+            f"触发：{skill['trigger']}；条件：{skill['condition']}；实现：{skill['impl']}"
+        )
+    lines.append("浏览器常用键：" + "；".join(f"{k}={v}" for k, v in BROWSER_KEYS))
+    lines.append("无障碍系统键：" + "；".join(f"{k}={v}" for k, v in A11Y_KEYS))
+    return "\n".join(lines)

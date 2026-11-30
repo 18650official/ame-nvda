@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.wav
+*.log
+*.nvda-addon
+*.zip
+stt/vendor/
+stt/models/
+stt/tmp/
+stt/crate-cache/
+voice-debug*.wav

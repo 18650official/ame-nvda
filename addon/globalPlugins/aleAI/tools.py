@@ -1,0 +1,592 @@
+# -*- coding: utf-8 -*-
+"""AI 可调用的工具：读树、找控件、聚焦、执行、截图、归档检索。"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import actions
+import screen
+import tree
+
+
+def _json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False)
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_focus",
+            "description": "读取当前焦点控件的角色、名称、值和所属程序。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_tree",
+            "description": (
+                "读取控件树。scope=focus 读焦点子树，window 读前台窗口，desktop 读整个桌面。"
+                "每行格式：路径 角色 『名称』 值=… [状态] @x,y 宽x高。路径用于后续 focus_node/invoke_node。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["focus", "window", "desktop"]},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "max_nodes": {"type": "integer", "minimum": 20, "maximum": 400},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document",
+            "description": (
+                "读网页/文档的阅读位置：返回当前是浏览模式还是焦点模式、当前行和所在段落。"
+                "浏览模式（蓝框）下方向键走的是文档，不能直接 focus_node；"
+                "需要操作控件时请提示用户按 NVDA+空格 切到焦点模式。"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "window_state",
+            "description": "查询 Ale AI 对话窗是否显示、是否最小化、位置，以及当前前台窗口。判断有没有被遮挡时先查这个，再决定是否截图。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_nvda_docs",
+            "description": "在 NVDA 2026.3 用户指南里检索：某个功能怎么用、快捷键是什么、浏览模式/焦点模式怎么切换。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },    {
+        "type": "function",
+        "function": {
+            "name": "run_powershell",
+            "description": "执行一条 PowerShell 命令，用来查进程、窗口、服务、文件信息。危险命令需要用户确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "confirmed": {"type": "boolean", "description": "用户已明确确认危险命令时传 true"},
+                },
+                "required": ["command"],
+            },
+        },
+    },    {
+        "type": "function",
+        "function": {
+            "name": "list_skills",
+            "description": "列出插件支持的技能（读屏、浏览器、视觉、系统、无障碍、文件、文档），含适用范围和触发条件。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "按文件名找文件。设置里启用 Everything 时优先用它，否则回退系统搜索。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["query"],
+            },
+        },
+    },    {
+        "type": "function",
+        "function": {
+            "name": "find_node",
+            "description": "在前台窗口的控件树里按名称/值/描述查找控件，返回候选和路径。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "role": {"type": "string", "description": "可选，按角色过滤，例如 button、edit"},
+                    "scope": {"type": "string", "enum": ["window", "chat", "focus", "desktop"]},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "focus_node",
+            "description": "把键盘焦点移动到指定路径的控件上。执行后请告诉用户焦点在哪。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "name": {"type": "string", "description": "可选，用于校验控件没有被换掉"},
+                    "role": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["window", "chat", "focus", "desktop"]},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "invoke_node",
+            "description": "对指定控件执行默认动作（相当于回车/点击按钮）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "name": {"type": "string"},
+                    "role": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["window", "chat", "focus", "desktop"]},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": "向当前焦点控件输入文字（中文也可以）。输入前先确认焦点在正确的编辑框。",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "press_keys",
+            "description": "按组合键，例如 ctrl+s、alt+f4、enter、win+r。",
+            "parameters": {
+                "type": "object",
+                "properties": {"keys": {"type": "string"}},
+                "required": ["keys"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click",
+            "description": "在屏幕坐标上点击（仅在控件树找不到目标时使用）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "double": {"type": "boolean"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screenshot",
+            "description": "截屏并把图片附在下一轮消息里，用来读验证码、看界面、确认结果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["focus", "window", "chat", "screen"]},
+                    "max_width": {"type": "integer", "minimum": 400, "maximum": 1920},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_archive",
+            "description": "在已经压缩归档的早期对话里检索，用于回忆很久以前说过的内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait",
+            "description": "等待若干毫秒，让界面加载。",
+            "parameters": {
+                "type": "object",
+                "properties": {"ms": {"type": "integer", "minimum": 50, "maximum": 5000}},
+                "required": ["ms"],
+            },
+        },
+    },
+]
+
+
+# 每个工具都必须带一句给用户的短提示（brief），由插件朗读，不进入对话记录。
+for _tool in TOOL_SCHEMAS:
+    _params = _tool["function"].setdefault("parameters", {})
+    _props = _params.setdefault("properties", {})
+    _props["brief"] = {
+        "type": "string",
+        "description": "给用户的一句短提示，不超过10个汉字或20个英文字符",
+    }
+
+
+class ToolRunner:
+    def __init__(self, plugin: Any) -> None:
+        self.plugin = plugin
+
+    # ---------- 入口 ----------
+
+    def run(self, name: str, arguments: str) -> tuple[str, bytes | None]:
+        try:
+            args = json.loads(arguments) if arguments.strip() else {}
+        except Exception:
+            return _json({"ok": False, "error": "参数不是合法 JSON"}), None
+        handler = getattr(self, "tool_" + name, None)
+        if handler is None:
+            return _json({"ok": False, "error": f"没有这个工具：{name}"}), None
+        try:
+            result = handler(args)
+        except Exception as exc:  # noqa: BLE001
+            return _json({"ok": False, "error": str(exc)}), None
+        if isinstance(result, tuple):
+            return result
+        return _json({"ok": True, "result": result}), None
+
+    # ---------- 读取 ----------
+
+    def tool_get_focus(self, _args: dict[str, Any]) -> Any:
+        def work() -> str:
+            import api
+
+            info = self.plugin.reading_info()
+            text = tree.describe(api.getFocusObject())
+            text += f"\n模式：{info['mode']}（{info['mode_hint']}）"
+            if info.get("line"):
+                text += "；当前阅读行：" + info["line"]
+            return text
+
+        return self.plugin.call_main(work)
+
+    def tool_read_document(self, args: dict[str, Any]) -> Any:
+        info = self.plugin.call_main(self.plugin.reading_info)
+        if info.get("mode") != "browse":
+            return {
+                "mode": info.get("mode"),
+                "note": "当前不是浏览模式。应用窗口请用 read_tree 和 focus_node。",
+                "focus": info.get("focus_name"),
+            }
+        return info
+
+    def tool_read_tree(self, args: dict[str, Any]) -> Any:
+        scope = args.get("scope", "window")
+        depth = int(args.get("depth", 6))
+        max_nodes = int(args.get("max_nodes", self.plugin.settings.behavior.get("max_tree_nodes", 220)))
+
+        def work() -> str:
+            root = self.plugin.scope_root(scope)
+            data = tree.serialize(root, max_depth=depth, max_nodes=max_nodes)
+            lines = tree.to_lines(data)
+            info = self.plugin.reading_info()
+            header = (
+                f"模式：{info['mode']}（{info['mode_hint']}）。"
+                f"共 {data.get('count')} 个节点（上限 {max_nodes}）"
+            )
+            if info.get("line"):
+                header += "\n当前阅读行：" + info["line"]
+            return header + "\n" + "\n".join(lines)
+
+        return self.plugin.call_main(work)
+
+    def tool_find_node(self, args: dict[str, Any]) -> Any:
+        query = str(args.get("query", ""))
+        role = args.get("role")
+        scope = args.get("scope", "window")
+
+        def work() -> list[dict[str, Any]]:
+            root = self.plugin.scope_root(scope)
+            data = tree.serialize(root, max_depth=8, max_nodes=400)
+            matches = tree.find(data, query, role=role, limit=15)
+            return [
+                {
+                    "path": node.get("p"),
+                    "role": node.get("role"),
+                    "name": node.get("name"),
+                    "value": node.get("value", ""),
+                    "bounds": node.get("b"),
+                }
+                for node in matches
+            ]
+
+        matches = self.plugin.call_main(work)
+        return {"count": len(matches), "matches": matches}
+
+    # ---------- 操作 ----------
+
+    def tool_focus_node(self, args: dict[str, Any]) -> Any:
+        return self._node_action(args, "focus")
+
+    def tool_invoke_node(self, args: dict[str, Any]) -> Any:
+        return self._node_action(args, "invoke")
+
+    def _node_action(self, args: dict[str, Any], kind: str) -> Any:
+        path = str(args.get("path", ""))
+        expected_name = str(args.get("name", "") or "")
+        expected_role = str(args.get("role", "") or "")
+        scope = args.get("scope", "window")
+
+        def work() -> str:
+            root = self.plugin.scope_root(scope)
+            target = tree.resolve_live(root, path)
+            if target is None:
+                raise RuntimeError("路径对应的控件已经不存在")
+            if expected_name and str(getattr(target, "name", "")) != expected_name:
+                raise RuntimeError("控件名称已经变化，请重新读树")
+            if expected_role and tree.role_name(target).lower() != expected_role.lower():
+                raise RuntimeError("控件角色已经变化，请重新读树")
+            if kind == "focus":
+                self.plugin.mark_focus_moved()
+                if scope == "chat" and self.plugin.window is not None:
+                    label = str(getattr(target, "name", "") or "")
+
+                    def focus_chat() -> str:
+                        window = self.plugin.window
+                        if "输入" in label:
+                            control = window.input
+                        elif "消息列表" in label:
+                            control = window.message_list
+                        elif "当前消息" in label:
+                            control = window.detail
+                        else:
+                            control = window.input
+                        control.SetFocus()
+                        return "已聚焦：" + (label or "对话窗控件")
+
+                    return self.plugin.call_main(focus_chat)
+                message = actions.set_focus(target)
+                try:
+                    import api
+
+                    current = api.getFocusObject()
+                    actual = (
+                        getattr(current, "name", "") or ""
+                    ) + " / " + tree.role_name(current)
+                    if getattr(current, "name", "") != getattr(target, "name", ""):
+                        raise RuntimeError("聚焦没有生效，当前焦点是：" + actual)
+                    message += "；当前焦点是：" + actual
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+                return message
+            return actions.do_action(target)
+
+        return self.plugin.call_main(work)
+
+    def tool_type_text(self, args: dict[str, Any]) -> Any:
+        text = str(args.get("text", ""))
+        if not text:
+            raise RuntimeError("要输入的文字是空的")
+        self.plugin.guard_action('输入文字')
+        self.plugin.mark_focus_moved()
+        actions.type_text(text)
+        return "已输入 " + str(len(text)) + " 个字符"
+
+    def tool_press_keys(self, args: dict[str, Any]) -> Any:
+        keys = str(args.get("keys", ""))
+        self.plugin.guard_action('按键 ' + keys)
+        self.plugin.mark_focus_moved()
+        actions.press_keys(keys)
+        return "已按下 " + keys
+
+    RISKY_COMMAND_WORDS = (
+        "remove-item",
+        "del ",
+        "rmdir",
+        "format ",
+        "shutdown",
+        "restart-computer",
+        "stop-computer",
+        "stop-process",
+        "taskkill",
+        "reg add",
+        "reg delete",
+        "set-executionpolicy",
+        "sc config",
+        "net user",
+        "diskpart",
+        "cipher /w",
+    )
+
+    def tool_run_powershell(self, args: dict[str, Any]) -> Any:
+        command = str(args.get("command", "")).strip()
+        if not command:
+            raise RuntimeError("命令为空")
+        lowered = command.lower()
+        risky = any(word in lowered for word in self.RISKY_COMMAND_WORDS)
+        if risky and not bool(args.get("confirmed", False)):
+            self.plugin.pending_command = command
+            return {
+                "ok": False,
+                "need_confirm": True,
+                "message": "这条命令可能修改系统，需要用户明确确认后带 confirmed=true 再调用",
+                "command": command,
+            }
+        import subprocess
+
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                command,
+            ],
+            capture_output=True,
+            timeout=25,
+            creationflags=0x08000000,
+        )
+        output = (completed.stdout + completed.stderr).decode("utf-8", "replace")[:4000]
+        self.plugin.pending_command = None
+        return {"ok": completed.returncode == 0, "exit": completed.returncode, "output": output}
+    def tool_list_skills(self, _args: dict[str, Any]) -> Any:
+        import skills
+
+        return {"skills": skills.SKILLS}
+
+    def tool_search_files(self, args: dict[str, Any]) -> Any:
+        import shutil
+        import subprocess
+
+        query = str(args.get("query", "")).strip()
+        if not query:
+            raise RuntimeError("没有给出文件名")
+        limit = max(1, min(50, int(args.get("limit", 20))))
+        config = self.plugin.settings.data.get("tools", {})
+        if config.get("everything_enabled", False):
+            exe = str(config.get("everything_path", "") or "es.exe")
+            if not shutil.which(exe) and not (exe.lower().endswith(".exe") and shutil.os.path.isfile(exe)):
+                exe = "es.exe"
+            try:
+                completed = subprocess.run(
+                    [exe, "-n", str(limit), query],
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=0x08000000,
+                )
+                lines = [
+                    line.strip()
+                    for line in completed.stdout.decode("utf-8", "replace").splitlines()
+                    if line.strip()
+                ]
+                if completed.returncode == 0 and lines:
+                    return {"source": "everything", "count": len(lines), "files": lines[:limit]}
+            except Exception:
+                pass
+        script = (
+            f'$q = "*{query}*"; '
+            '$roots = @("$env:USERPROFILE\\Desktop", "$env:USERPROFILE\\Documents", "$env:USERPROFILE\\Downloads"); '
+            f'Get-ChildItem -Path $roots -Recurse -Depth 4 -Filter $q -ErrorAction SilentlyContinue | '
+            f'Select-Object -First {limit} -ExpandProperty FullName'
+        )
+        completed = subprocess.run(
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=30,
+            creationflags=0x08000000,
+        )
+        files = [
+            line.strip()
+            for line in completed.stdout.decode("utf-8", "replace").splitlines()
+            if line.strip()
+        ]
+        return {"source": "windows", "count": len(files), "files": files}
+    def tool_click(self, args: dict[str, Any]) -> Any:
+        x = int(args.get("x", 0))
+        y = int(args.get("y", 0))
+        button = str(args.get("button", "left"))
+        double = bool(args.get("double", False))
+        self.plugin.guard_action(f'点击 {x},{y}')
+        self.plugin.mark_focus_moved()
+        actions.click(x, y, button=button, double=double)
+        return f"已在 {x},{y} 点击"
+
+    def tool_wait(self, args: dict[str, Any]) -> Any:
+        ms = max(50, min(5000, int(args.get("ms", 300))))
+        time.sleep(ms / 1000.0)
+        return f"等待了 {ms} 毫秒"
+
+    def tool_window_state(self, _args: dict[str, Any]) -> Any:
+        import ctypes
+
+        info: dict[str, Any] = {}
+        window = self.plugin.window
+        if window is not None:
+            info["chat_shown"] = bool(window.IsShown())
+            info["chat_iconic"] = bool(window.IsIconized())
+            info["chat_rect"] = screen.window_rect(int(window.GetHandle()))
+            info["chat_foreground"] = ctypes.windll.user32.GetForegroundWindow() == int(window.GetHandle())
+        try:
+            import api
+
+            info["foreground"] = str(getattr(api.getForegroundObject(), "name", "") or "")
+        except Exception:
+            info["foreground"] = ""
+        info["user_app"] = str(getattr(self.plugin.user_foreground, "name", "") or "")
+        return info
+    def tool_search_nvda_docs(self, args: dict[str, Any]) -> Any:
+        import nvda_docs
+
+        query = str(args.get("query", ""))
+        hits = nvda_docs.search(query, limit=3)
+        return {"count": len(hits), "results": hits}
+    def tool_screenshot(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        scope = args.get("scope", "window")
+        max_width = int(args.get("max_width", 1280))
+
+        def work() -> bytes:
+            if scope == "focus":
+                import api
+
+                target = self.plugin.user_focus or api.getFocusObject()
+                rect = screen.rect_for_object(target)
+                return screen.capture(rect, max_width=max_width).jpeg
+            if scope == "chat" and self.plugin.window is not None:
+                rect = screen.window_rect(int(self.plugin.window.GetHandle()))
+                if rect is None:
+                    raise RuntimeError("对话窗当前不在屏幕上（可能已收起）")
+                return screen.capture(rect, max_width=max_width).jpeg
+            if scope == "window":
+                import api
+
+                target = self.plugin.user_foreground or api.getForegroundObject()
+                rect = screen.rect_for_object(target)
+                return screen.capture(rect, max_width=max_width).jpeg
+            return screen.capture(None, max_width=max_width).jpeg
+
+        jpeg = self.plugin.call_main(work)
+        return _json({"ok": True, "attached": True, "note": "截图已附在下一轮消息里"}), jpeg
+
+    def tool_search_archive(self, args: dict[str, Any]) -> Any:
+        query = str(args.get("query", ""))
+        hits = self.plugin.context.search_archive(query, limit=6)
+        return {"count": len(hits), "hits": hits}

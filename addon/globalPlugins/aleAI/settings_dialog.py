@@ -116,12 +116,15 @@ class SettingsDialog(wx.Dialog):
         outer.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
         buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.privacy_button = wx.Button(self, label="隐私与数据")
+        self.privacy_button.SetName("隐私与数据")
         self.test_button = wx.Button(self, label="测试连接")
         self.test_button.SetName("测试连接")
         self.save_button = wx.Button(self, label="保存")
         self.save_button.SetName("保存")
         self.cancel_button = wx.Button(self, label="取消")
         self.cancel_button.SetName("取消")
+        buttons.Add(self.privacy_button, 0, wx.RIGHT, 8)
         buttons.Add(self.test_button, 0, wx.RIGHT, 8)
         buttons.AddStretchSpacer()
         buttons.Add(self.save_button, 0, wx.RIGHT, 8)
@@ -129,6 +132,7 @@ class SettingsDialog(wx.Dialog):
         outer.Add(buttons, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         self.SetSizer(outer)
+        self.privacy_button.Bind(wx.EVT_BUTTON, self._on_privacy)
         self.test_button.Bind(wx.EVT_BUTTON, self._on_test)
         self.save_button.Bind(wx.EVT_BUTTON, self._on_save)
         self.cancel_button.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(wx.ID_CANCEL))
@@ -210,6 +214,18 @@ class SettingsDialog(wx.Dialog):
     def _on_save(self, _event: wx.CommandEvent) -> None:
         self._apply_to_settings()
         self.EndModal(wx.ID_OK)
+
+    def _on_privacy(self, _event: wx.CommandEvent) -> None:
+        import consent as consent_mod
+        from consent_dialog import ConsentDialog
+
+        store = consent_mod.ConsentStore(self.settings.config_dir)
+        dialog = ConsentDialog(self, store, "edit")
+        try:
+            dialog.ShowModal()
+        finally:
+            dialog.Destroy()
+        self.status.SetLabel("隐私设置已更新；撤回同意后重启 NVDA 生效")
 
     def _on_test(self, _event: wx.CommandEvent) -> None:
         if not self.on_test:

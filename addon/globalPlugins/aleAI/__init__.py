@@ -37,6 +37,7 @@ from logHandler import log  # noqa: E402
 addonHandler.initTranslation()
 
 import context as context_mod  # noqa: E402
+import consent as consent_mod  # noqa: E402
 import knowledge  # noqa: E402
 import policy  # noqa: E402
 import prompts  # noqa: E402
@@ -69,6 +70,33 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def __init__(self) -> None:
         super().__init__()
+        self._initialized = False
+        base = Settings()
+        self.consent_store = consent_mod.ConsentStore(base.config_dir)
+        if self.consent_store.accepted():
+            self._initialize()
+        else:
+            log.info("Ale AI: 尚未同意使用协议，等待用户确认")
+            core.callLater(2500, self._prompt_consent)
+
+    def _prompt_consent(self) -> None:
+        from consent_dialog import ConsentDialog
+
+        dialog = ConsentDialog(None, self.consent_store, "first")
+        try:
+            accepted = dialog.ShowModal() == wx.ID_OK
+        finally:
+            dialog.Destroy()
+        if accepted:
+            log.info("Ale AI: 用户已同意协议")
+            self._initialize()
+        else:
+            log.info("Ale AI: 用户拒绝协议，本次 NVDA 会话不启动插件")
+
+    def _initialize(self) -> None:
+        if self._initialized:
+            return
+        self._initialized = True
         self.settings = Settings()
         self.context = context_mod.ContextManager(
             budget_tokens=int(self.settings.context.get("budget_tokens", 60000)),

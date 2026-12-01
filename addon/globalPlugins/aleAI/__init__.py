@@ -1141,7 +1141,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
         def _closed(event: wx.CloseEvent) -> None:
             self.settings_window = None
-            event.Skip()
+            wx.CallAfter(dialog.Destroy)
 
         dialog.Bind(wx.EVT_CLOSE, _closed)
         dialog.Show()

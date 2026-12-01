@@ -122,6 +122,41 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_datetime",
+            "description": "获取当前日期、时间、星期。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_windows_shortcuts",
+            "description": "查 Windows 快捷键（通知中心、快速设置、任务栏、虚拟桌面、辅助功能等）。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "windows_action",
+            "description": "用 Windows 快捷键执行系统动作：通知中心、快速设置、设置、任务视图、剪贴板、表情、投影、任务栏、锁屏。锁屏等敏感动作需要 confirmed=true。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "confirmed": {"type": "boolean"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "find_node",
             "description": "在前台窗口的控件树里按名称/值/描述查找控件，返回候选和路径。",
             "parameters": {
@@ -639,6 +674,53 @@ class ToolRunner:
             if line.strip()
         ]
         return {"source": "windows", "count": len(files), "files": files}
+    WINDOWS_ACTIONS = {
+        "notification_center": ("win+n", False),
+        "quick_settings": ("win+a", False),
+        "settings": ("win+i", False),
+        "task_view": ("win+tab", False),
+        "clipboard": ("win+v", False),
+        "emoji": ("win+.", False),
+        "display_mode": ("win+p", False),
+        "taskbar": ("win+b", False),
+        "lock": ("win+l", True),
+        "signout": ("ctrl+alt+delete", True),
+    }
+
+    def tool_get_datetime(self, _args: dict[str, Any]) -> Any:
+        import datetime
+
+        now = datetime.datetime.now()
+        return {
+            "date": now.strftime("%Y-%m-%d"),
+            "time": now.strftime("%H:%M:%S"),
+            "weekday": "一二三四五六日"[now.weekday()],
+        }
+
+    def tool_search_windows_shortcuts(self, args: dict[str, Any]) -> Any:
+        import windows_docs
+
+        query = str(args.get("query", "")).strip()
+        return {"query": query, "results": windows_docs.search(query, 8)}
+
+    def tool_windows_action(self, args: dict[str, Any]) -> Any:
+        import actions
+
+        action = str(args.get("action", "")).strip().lower()
+        if action not in self.WINDOWS_ACTIONS:
+            raise RuntimeError("不支持的 Windows 动作：" + action)
+        keys, dangerous = self.WINDOWS_ACTIONS[action]
+        if dangerous and not bool(args.get("confirmed", False)):
+            return {
+                "ok": False,
+                "need_confirm": True,
+                "action": action,
+                "keys": keys,
+                "message": "这个动作会影响当前会话，需要用户明确确认后带 confirmed=true 再调用",
+            }
+        actions.press_keys(keys)
+        return {"ok": True, "action": action, "keys": keys}
+
     def tool_think(self, args: dict[str, Any]) -> Any:
         note = str(args.get("note", "")).strip()
         if not note:

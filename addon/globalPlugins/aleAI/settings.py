@@ -81,6 +81,8 @@ DEFAULTS: dict[str, Any] = {
         "after_actions": True,
         "before_actions": True,
         "on_error": True,
+        "max_depth": 3,
+        "target_height": 720,
     },
     "behavior": {
         "open_window": True,
@@ -224,6 +226,10 @@ class Settings:
     @property
     def behavior(self) -> dict[str, Any]:
         return self.data["behavior"]
+
+    @property
+    def screenshot(self) -> dict[str, Any]:
+        return self.data["screenshot"]
 
     # ---------- 密钥 ----------
 

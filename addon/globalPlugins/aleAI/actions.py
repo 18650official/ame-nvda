@@ -29,6 +29,11 @@ MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_ABSOLUTE = 0x8000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 
+WHEEL_DELTA = 120
+MAX_CLICK_HOLD_MS = 10000
+MAX_DRAG_MS = 10000
+MAX_SCROLL_CLICKS = 20
+
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -157,20 +162,75 @@ def move_mouse(x: int, y: int) -> None:
     _mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
 
 
-def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
-    move_mouse(x, y)
-    time.sleep(0.03)
-    down, up = {
+def _button_flags(button: str) -> tuple[int, int]:
+    return {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    }.get(button, (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
-    _mouse(0, 0, down)
-    _mouse(0, 0, up)
-    if double:
-        time.sleep(0.05)
+    }.get(str(button).lower(), (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
+
+
+def mouse_click(x: int, y: int, button: str = "left", count: int = 1, hold_ms: int = 0) -> None:
+    """在屏幕坐标点击。count 为 1/2/3 表示单击/双击/三连击，hold_ms 是每次按住的时长。"""
+    count = int(count)
+    if count < 1 or count > 3:
+        raise ValueError("点击次数只能是 1、2 或 3")
+    hold_ms = int(hold_ms)
+    if hold_ms < 0 or hold_ms > MAX_CLICK_HOLD_MS:
+        raise ValueError(f"按住时长必须在 0 到 {MAX_CLICK_HOLD_MS} 毫秒之间")
+    move_mouse(int(x), int(y))
+    time.sleep(0.03)
+    down, up = _button_flags(button)
+    for index in range(count):
         _mouse(0, 0, down)
+        if hold_ms:
+            time.sleep(hold_ms / 1000.0)
         _mouse(0, 0, up)
+        if index + 1 < count:
+            time.sleep(0.06)
+
+
+def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
+    mouse_click(x, y, button=button, count=2 if double else 1)
+
+
+def mouse_drag(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 500) -> None:
+    """按住左键从 (x1,y1) 拖到 (x2,y2)，中间分多步移动。"""
+    duration_ms = int(duration_ms)
+    if duration_ms < 50 or duration_ms > MAX_DRAG_MS:
+        raise ValueError(f"拖动时长必须在 50 到 {MAX_DRAG_MS} 毫秒之间")
+    start_x, start_y = int(x1), int(y1)
+    end_x, end_y = int(x2), int(y2)
+    move_mouse(start_x, start_y)
+    time.sleep(0.05)
+    _mouse(0, 0, MOUSEEVENTF_LEFTDOWN)
+    steps = max(2, min(60, duration_ms // 25))
+    delay = duration_ms / 1000.0 / steps
+    try:
+        for index in range(1, steps + 1):
+            ratio = index / steps
+            current_x = int(round(start_x + (end_x - start_x) * ratio))
+            current_y = int(round(start_y + (end_y - start_y) * ratio))
+            nx, ny = _absolute(current_x, current_y)
+            _mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+            time.sleep(delay)
+    finally:
+        _mouse(0, 0, MOUSEEVENTF_LEFTUP)
+
+
+def mouse_scroll(x: int, y: int, clicks: int) -> None:
+    """把鼠标移到 (x,y) 后滚动滚轮，clicks 正数向上、负数向下。"""
+    clicks = int(clicks)
+    if clicks < -MAX_SCROLL_CLICKS or clicks > MAX_SCROLL_CLICKS:
+        raise ValueError(f"滚动格数必须在 -{MAX_SCROLL_CLICKS} 到 {MAX_SCROLL_CLICKS} 之间")
+    if clicks == 0:
+        return
+    move_mouse(int(x), int(y))
+    time.sleep(0.05)
+    delta = WHEEL_DELTA if clicks > 0 else -WHEEL_DELTA
+    for _ in range(abs(clicks)):
+        _mouse(0, 0, MOUSEEVENTF_WHEEL, data=delta)
+        time.sleep(0.03)
 
 
 def scroll(delta: int) -> None:

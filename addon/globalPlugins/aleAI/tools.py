@@ -227,6 +227,112 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "capture_scene",
+            "description": (
+                "截屏并建立场景树，返回场景哈希和图。需要精确坐标时用它，不要用 screenshot 估算。"
+                "后续 crop_scene/click_scene/drag_scene/scroll_scene 都用这个哈希。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["focus", "window", "chat", "screen"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "crop_scene",
+            "description": (
+                "从已有场景截图里裁出一块放大查看，返回新哈希。坐标是这张图片内的像素，"
+                "左上角是 0,0。不确定点哪里时先裁切再点。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string", "description": "capture_scene 或 crop_scene 返回的哈希"},
+                    "x1": {"type": "integer"},
+                    "y1": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                },
+                "required": ["hash", "x1", "y1", "x2", "y2"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "revert_scene",
+            "description": "回到上一级截图；给定 hash 时回到指定截图。用于看错了层。",
+            "parameters": {
+                "type": "object",
+                "properties": {"hash": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_scene",
+            "description": (
+                "在场景图片坐标上点击，自动换算成屏幕坐标。支持左/右/中键、单击/双击/三连击和长按。"
+                "动作后屏幕可能已变化，下一步请重新 capture_scene。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "hold_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
+                },
+                "required": ["hash", "x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "drag_scene",
+            "description": "在场景图片坐标上按住左键拖动：从 x1,y1 拖到 x2,y2。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x1": {"type": "integer"},
+                    "y1": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                    "duration_ms": {"type": "integer", "minimum": 50, "maximum": 10000},
+                },
+                "required": ["hash", "x1", "y1", "x2", "y2"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll_scene",
+            "description": "在场景图片坐标上滚动鼠标滚轮：clicks 正数向上、负数向下，一格一格滚。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "clicks": {"type": "integer", "minimum": -20, "maximum": 20},
+                },
+                "required": ["hash", "x", "y", "clicks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_archive",
             "description": "在已经压缩归档的早期对话里检索，用于回忆很久以前说过的内容。",
             "parameters": {
@@ -262,8 +368,9 @@ for _tool in TOOL_SCHEMAS:
 
 
 class ToolRunner:
-    def __init__(self, plugin: Any) -> None:
+    def __init__(self, plugin: Any, scene_session: Any = None) -> None:
         self.plugin = plugin
+        self.scene_session = scene_session
 
     # ---------- 入口 ----------
 
@@ -604,6 +711,115 @@ class ToolRunner:
 
         jpeg = self.plugin.call_main(work)
         return _json({"ok": True, "attached": True, "note": "截图已附在下一轮消息里"}), jpeg
+
+    # ---------- 场景（截图 + 坐标） ----------
+
+    def _scene(self) -> Any:
+        if self.scene_session is None:
+            raise RuntimeError("截图场景未初始化")
+        return self.scene_session
+
+    @staticmethod
+    def _scene_image(data: dict[str, Any], note: str) -> tuple[str, bytes | None]:
+        jpeg = data.get("jpeg") or b""
+        payload = {
+            "ok": True,
+            "attached": bool(jpeg),
+            "note": note,
+            "hash": data.get("hash"),
+            "width": data.get("width"),
+            "height": data.get("height"),
+            "screen_rect": data.get("screen_rect"),
+            "depth": data.get("depth"),
+            "stale": data.get("stale", False),
+        }
+        return _json(payload), jpeg
+
+    def tool_capture_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        scope = str(args.get("scope", "screen") or "screen")
+        data = session.capture(scope)
+        note = (
+            f"截图已附在下一轮消息里。场景哈希 {data['hash']}，"
+            f"图片 {data['width']}x{data['height']}，屏幕矩形 {data['screen_rect']}。"
+            "裁切和点击都用这个哈希。"
+        )
+        return self._scene_image(data, note)
+
+    def tool_crop_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        data = session.crop(
+            str(args.get("hash", "")),
+            int(args.get("x1", 0)),
+            int(args.get("y1", 0)),
+            int(args.get("x2", 0)),
+            int(args.get("y2", 0)),
+        )
+        note = (
+            f"已裁切并附在下一轮消息里。新哈希 {data['hash']}，"
+            f"图片 {data['width']}x{data['height']}，屏幕矩形 {data['screen_rect']}。"
+            "点这个局部图时用新哈希。"
+        )
+        return self._scene_image(data, note)
+
+    def tool_revert_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        data = session.revert(str(args.get("hash", "") or ""))
+        note = (
+            f"已回到截图 {data['hash']}，图片 {data['width']}x{data['height']}，"
+            f"屏幕矩形 {data['screen_rect']}。"
+        )
+        return self._scene_image(data, note)
+
+    def tool_click_scene(self, args: dict[str, Any]) -> Any:
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        x = int(args.get("x", 0))
+        y = int(args.get("y", 0))
+        button = str(args.get("button", "left"))
+        count = int(args.get("count", 1))
+        hold_ms = int(args.get("hold_ms", 0))
+        self.plugin.guard_action(f"场景点击 {hash} {x},{y}")
+        self.plugin.mark_focus_moved()
+        result = session.click(hash, x, y, button=button, count=count, hold_ms=hold_ms)
+        result["note"] = (
+            f"已在屏幕 {result['screen'][0]},{result['screen'][1]} 点击（{button}，{count} 次）。"
+            "屏幕可能已变化，请重新 capture_scene。"
+        )
+        return result
+
+    def tool_drag_scene(self, args: dict[str, Any]) -> Any:
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        x1 = int(args.get("x1", 0))
+        y1 = int(args.get("y1", 0))
+        x2 = int(args.get("x2", 0))
+        y2 = int(args.get("y2", 0))
+        duration_ms = int(args.get("duration_ms", 500))
+        self.plugin.guard_action(f"场景拖动 {hash} {x1},{y1}->{x2},{y2}")
+        self.plugin.mark_focus_moved()
+        result = session.drag(hash, x1, y1, x2, y2, duration_ms=duration_ms)
+        result["note"] = (
+            f"已从屏幕 {result['screen'][0][0]},{result['screen'][0][1]} "
+            f"拖到 {result['screen'][1][0]},{result['screen'][1][1]}。"
+            "屏幕可能已变化，请重新 capture_scene。"
+        )
+        return result
+
+    def tool_scroll_scene(self, args: dict[str, Any]) -> Any:
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        x = int(args.get("x", 0))
+        y = int(args.get("y", 0))
+        clicks = int(args.get("clicks", 0))
+        self.plugin.guard_action(f"场景滚动 {hash} {x},{y} {clicks}")
+        self.plugin.mark_focus_moved()
+        result = session.scroll(hash, x, y, clicks)
+        result["note"] = (
+            f"已在屏幕 {result['screen'][0]},{result['screen'][1]} 滚动 {clicks} 格。"
+            "屏幕可能已变化，请重新 capture_scene。"
+        )
+        return result
 
     def tool_search_archive(self, args: dict[str, Any]) -> Any:
         query = str(args.get("query", ""))

@@ -48,6 +48,8 @@ FIELDS: list[tuple[str, str, str, str, Any]] = [
     ("behavior", "confirm_risky", "高风险操作先确认", "bool", None),
     ("behavior", "max_steps", "单次最多工具步数", "int", None),
     ("behavior", "max_tree_nodes", "控件树节点上限", "int", None),
+    ("screenshot", "max_depth", "截图裁切层数上限", "int", None),
+    ("screenshot", "target_height", "截图目标高度（像素）", "int", None),
 ]
 
 SECTION_TITLES = {
@@ -57,6 +59,7 @@ SECTION_TITLES = {
     "voice": "语音输入",
     "hotkeys": "快捷键（格式 kb:NVDA+alt+space）",
     "behavior": "行为",
+    "screenshot": "截图与场景",
     "tools": "工具",
     "logging": "日志",
 }

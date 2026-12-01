@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ import consent as consent_mod  # noqa: E402
 import knowledge  # noqa: E402
 import policy  # noqa: E402
 import prompts  # noqa: E402
+import scene_tools  # noqa: E402
 import tools as tools_mod  # noqa: E402
 import tree  # noqa: E402
 from chat_window import ChatWindow  # noqa: E402
@@ -49,7 +51,25 @@ from settings import Settings  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 
 VK_ESCAPE = 0x1B
-MUTATING_TOOLS = {"click", "type_text", "press_keys", "focus_node", "invoke_node"}
+SCENE_TOOLS = {
+    "capture_scene",
+    "crop_scene",
+    "revert_scene",
+    "click_scene",
+    "drag_scene",
+    "scroll_scene",
+}
+MUTATING_TOOLS = {
+    "click",
+    "type_text",
+    "press_keys",
+    "focus_node",
+    "invoke_node",
+    "click_scene",
+    "drag_scene",
+    "scroll_scene",
+}
+SCENE_PENALTY_MESSAGE = "已连续失败两次，请改用控件树读取，不要再截图点击"
 
 HOTKEY_SCRIPTS = {
     "settings": "settings",
@@ -111,7 +131,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.context.load_state(state_path)
         self._state_path = state_path
         self.client = self._build_client(self.settings)
-        self.runner = tools_mod.ToolRunner(self)
+        self.scene_session = scene_tools.SceneSession(
+            self.settings.config_dir,
+            max_depth=int(self.settings.screenshot.get("max_depth", 3)),
+            target_height=int(self.settings.screenshot.get("target_height", 720)),
+            capture=self._scene_capture,
+        )
+        self.runner = tools_mod.ToolRunner(self, self.scene_session)
 
         self.window: ChatWindow | None = None
         self.busy = False
@@ -130,6 +156,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.history: list[str] = self._load_history()
         self.thoughts: list[dict] = []
         self._thought_hint = False
+        self._scene_failures = 0
+        self._scene_blocked = False
+        self._scene_warned = False
         self._voice_stop = threading.Event()
         threading.Thread(target=self._start_stt_server, daemon=True).start()
 
@@ -178,6 +207,35 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if "error" in box:
             raise box["error"]
         return box.get("value")
+
+    def _scene_capture(
+        self, scope: str = "screen"
+    ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
+        """给场景树用的截图函数：在主线程抓图，返回 JPEG、屏幕矩形和图片尺寸。"""
+
+        def work() -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
+            import screen as screen_mod
+
+            rect = None
+            if scope == "focus":
+                target = self.user_focus or api.getFocusObject()
+                rect = screen_mod.rect_for_object(target)
+            elif scope == "chat" and self.window is not None:
+                rect = screen_mod.window_rect(int(self.window.GetHandle()))
+                if rect is None:
+                    raise RuntimeError("对话窗当前不在屏幕上（可能已收起）")
+            elif scope == "window":
+                target = self.user_foreground or api.getForegroundObject()
+                rect = screen_mod.rect_for_object(target)
+            # max_width 设得足够大，先拿原尺寸，缩放交给场景树按 target_height 做。
+            shot = screen_mod.capture(rect, max_width=100000)
+            return (
+                shot.jpeg,
+                (shot.left, shot.top, shot.width, shot.height),
+                (shot.width, shot.height),
+            )
+
+        return self.call_main(work)
 
     def say(self, text: str) -> None:
         try:
@@ -577,6 +635,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             wrapup_mode = False
             self._thought_hint = False
             self._emergency_retry = False
+            self._scene_failures = 0
+            self._scene_blocked = False
+            self._scene_warned = False
             self.log_event("turn_start", text_len=len(_user_text), budget=budget)
             for _step in range(max_steps):
                 if self.cancel.is_set():
@@ -650,6 +711,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.context.add_message(assistant_message)
                 budget_hit = False
                 action_images = []
+                penalty_pending = False
                 for call in result.tool_calls:
                     if self.cancel.is_set():
                         raise Cancelled()
@@ -683,17 +745,38 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         brief = "正在执行 " + call.name
                     self.set_status(brief)
                     self.say(brief)
-                    if call.name in MUTATING_TOOLS and self.policy.want_before_action():
+                    blocked = call.name in SCENE_TOOLS and self._scene_blocked
+                    if not blocked and call.name in MUTATING_TOOLS and self.policy.want_before_action():
                         shot = self._grab("操作前截图")
                         if shot:
                             action_images.append(shot)
                     log.info('Ale AI: 调用工具 %s %s', call.name, call.arguments[:200])
-                    output, image = self.runner.run(call.name, call.arguments)
-                    if call.name in MUTATING_TOOLS and self.policy.want_after_action():
+                    if blocked:
+                        output, image = (
+                            '{"ok": false, "error": "本轮截图与鼠标工具已停用：已连续失败两次，请改用 read_tree 和 find_node"}',
+                            None,
+                        )
+                        self.log_event("scene_blocked", tool=call.name)
+                    else:
+                        output, image = self.runner.run(call.name, call.arguments)
+                        if call.name in SCENE_TOOLS:
+                            if '"ok": false' in output:
+                                self._scene_failures += 1
+                                self.log_event(
+                                    "scene_failure", tool=call.name, count=self._scene_failures
+                                )
+                                if self._scene_failures >= 2 and not self._scene_warned:
+                                    self._scene_warned = True
+                                    self._scene_blocked = True
+                                    penalty_pending = True
+                                    self.log_event("scene_penalty")
+                            else:
+                                self._scene_failures = 0
+                    if not blocked and call.name in MUTATING_TOOLS and self.policy.want_after_action():
                         shot = self._grab("操作后截图")
                         if shot:
                             action_images.append(shot)
-                    if '"ok": false' in output and self.policy.want_on_error():
+                    if not blocked and '"ok": false' in output and self.policy.want_on_error():
                         shot = self._grab("出错后的屏幕")
                         if shot:
                             action_images.append(shot)
@@ -715,6 +798,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                 ],
                             }
                         )
+                if penalty_pending:
+                    messages.append({"role": "user", "content": SCENE_PENALTY_MESSAGE})
                 if action_images:
                     content = [{"type": "text", "text": "操作过程截图（按时间顺序）"}]
                     for shot in action_images:
@@ -1013,6 +1098,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.context.retention_days = int(self.settings.context.get("retention_days", 30))
         self.system_prompt = prompts.SYSTEM_PROMPT + "\n\n" + knowledge.build(self.settings)
         self.policy = policy.ScreenshotPolicy(self.settings)
+        if getattr(self, "scene_session", None) is not None:
+            self.scene_session.configure(
+                max_depth=int(self.settings.screenshot.get("max_depth", 3)),
+                target_height=int(self.settings.screenshot.get("target_height", 720)),
+            )
         self._apply_hotkeys()
         self.say("设置已保存")
 

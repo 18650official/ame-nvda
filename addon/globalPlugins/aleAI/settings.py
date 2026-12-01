@@ -23,7 +23,7 @@ DEFAULTS: dict[str, Any] = {
         "model": "deepseek-flash",
         "vision_model": "deepseek-flash",
         "temperature": 0.2,
-        "max_tokens": 700,
+        "max_tokens": 2000,
         "timeout": 90,
         "proxy": "",
     },

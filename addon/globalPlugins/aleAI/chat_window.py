@@ -20,6 +20,8 @@ class ChatWindow(wx.Frame):
         on_stop: Callable[[], None],
         on_escape: Callable[[], None],
         on_hide: Callable[[], None],
+        history: list[str] | None = None,
+        on_history: Callable[[list[str]], None] | None = None,
     ) -> None:
         style = wx.CAPTION | wx.RESIZE_BORDER | wx.FRAME_NO_TASKBAR
         super().__init__(None, title="Ale AI", style=style)
@@ -30,6 +32,11 @@ class ChatWindow(wx.Frame):
         self.last_assistant = ""
         self.busy = False
         self.messages: list[tuple[str, str]] = []
+        self.history = list(history or [])[-30:]
+        self.history_index = len(self.history)
+        self.history_draft = ""
+        self._navigating = False
+        self.on_history = on_history
 
         panel = wx.Panel(self)
         panel.SetName("Ale AI 面板")
@@ -88,6 +95,8 @@ class ChatWindow(wx.Frame):
         self._place_on_right()
 
         self.input.Bind(wx.EVT_TEXT_ENTER, self._submit)
+        self.input.Bind(wx.EVT_KEY_DOWN, self._on_input_key)
+        self.input.Bind(wx.EVT_TEXT, self._on_input_text)
         self.send_button.Bind(wx.EVT_BUTTON, self._submit)
         self.stop_button.Bind(wx.EVT_BUTTON, lambda _e: self.on_stop())
         self.hide_button.Bind(wx.EVT_BUTTON, lambda _e: self.on_hide())
@@ -206,6 +215,16 @@ class ChatWindow(wx.Frame):
             self.set_status("正在处理，按 Esc 可停止")
             return
         self.input.SetValue("")
+        if not self.history or self.history[-1] != text:
+            self.history.append(text)
+            self.history = self.history[-30:]
+        self.history_index = len(self.history)
+        self.history_draft = ""
+        if self.on_history:
+            try:
+                self.on_history(list(self.history))
+            except Exception:
+                pass
         self.append("user", text)
         self.on_submit(text)
 

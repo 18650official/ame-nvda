@@ -127,6 +127,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.policy = policy.ScreenshotPolicy(self.settings)
         self._recording = False
         self.pending_command = None
+        self.history: list[str] = self._load_history()
         self.thoughts: list[dict] = []
         self._thought_hint = False
         self._voice_stop = threading.Event()
@@ -153,7 +154,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             timeout=int(settings.api.get("timeout", 90)),
             proxy=str(settings.api.get("proxy", "")),
             temperature=float(settings.api.get("temperature", 0.2)),
-            max_tokens=int(settings.api.get("max_tokens", 1200)),
+            max_tokens=max(1500, int(settings.api.get("max_tokens", 1200))),
         )
 
     def call_main(self, func: Callable[[], Any], timeout: float = 15.0) -> Any:
@@ -186,6 +187,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 core.callLater(0, ui.message, text)
         except Exception:
             log.info("Ale AI: %s", text)
+
+    def _load_history(self) -> list[str]:
+        try:
+            return list(json.loads((self.settings.config_dir / "history.json").read_text(encoding="utf-8")))[-30:]
+        except Exception:
+            return []
+
+    def _save_history(self, items: list[str]) -> None:
+        self.history = list(items)[-30:]
+        try:
+            (self.settings.config_dir / "history.json").write_text(
+                json.dumps(self.history, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
 
     def _append_chat(self, role: str, text: str) -> None:
         if self.window is None:
@@ -454,6 +470,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 on_stop=self.stop,
                 on_escape=self._on_escape_dialog,
                 on_hide=self.hide_window,
+                history=self.history,
+                on_history=self._save_history,
             )
         if show:
             if not self.window.IsShown():
@@ -558,6 +576,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             soft_deadline = deadline - wrapup
             wrapup_mode = False
             self._thought_hint = False
+            self._emergency_retry = False
             self.log_event("turn_start", text_len=len(_user_text), budget=budget)
             for _step in range(max_steps):
                 if self.cancel.is_set():
@@ -592,6 +611,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     finish=result.finish_reason,
                 )
                 if not result.tool_calls:
+                    if result.finish_reason == "length" and not self._emergency_retry:
+                        self._emergency_retry = True
+                        self.log_event("length_retry", step=_step)
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "上一次输出被长度截断了。请缩短思考，直接给结论或调用工具。",
+                            }
+                        )
+                        continue
                     if not (result.content or "").strip() and not self._thought_hint:
                         self._thought_hint = True
                         self.log_event("empty_model", step=_step)
@@ -830,10 +859,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     },
                     {"role": "user", "content": content},
                 ],
-                max_tokens=150,
-                timeout=12,
+                max_tokens=500,
+                timeout=15,
             )
-            return result.content.strip() or "时间到，已停止。"
+            text = result.content.strip()
+            if not text:
+                self.log_event("farewell_failed", error="empty")
+                return "时间到，已停止。"
+            return text
         except Exception as exc:
             self.log_event("farewell_failed", error=str(exc)[:300])
             return "时间到，已停止。"
@@ -958,6 +991,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         finally:
             self._recording = False
         self.pending_command = None
+        self.history: list[str] = self._load_history()
         self.thoughts: list[dict] = []
         self._thought_hint = False
 

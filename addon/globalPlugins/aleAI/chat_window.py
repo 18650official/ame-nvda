@@ -207,6 +207,41 @@ class ChatWindow(wx.Frame):
 
     # ---------- 事件 ----------
 
+    def _on_input_key(self, event: wx.KeyEvent) -> None:
+        key = event.GetKeyCode()
+        if key in (wx.WXK_UP, wx.WXK_DOWN) and not (
+            event.ControlDown() or event.AltDown() or event.ShiftDown()
+        ):
+            if key == wx.WXK_UP:
+                if self.history_index == len(self.history):
+                    self.history_draft = self.input.GetValue()
+                if self.history_index > 0:
+                    self.history_index -= 1
+                    self._set_input(self.history[self.history_index])
+            else:
+                if self.history_index < len(self.history) - 1:
+                    self.history_index += 1
+                    self._set_input(self.history[self.history_index])
+                elif self.history_index == len(self.history) - 1:
+                    self.history_index = len(self.history)
+                    self._set_input(self.history_draft)
+            return
+        event.Skip()
+
+    def _set_input(self, text: str) -> None:
+        self._navigating = True
+        try:
+            self.input.SetValue(text)
+            self.input.SetInsertionPointEnd()
+        finally:
+            self._navigating = False
+
+    def _on_input_text(self, event: wx.CommandEvent) -> None:
+        if not self._navigating:
+            self.history_index = len(self.history)
+            self.history_draft = self.input.GetValue()
+        event.Skip()
+
     def _submit(self, _event: wx.CommandEvent) -> None:
         text = self.input.GetValue().strip()
         if not text:

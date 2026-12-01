@@ -432,6 +432,7 @@ function Invoke-AleDownload {
         [double]$BasePercent = 0,
         [double]$Weight = 1,
         [int]$Attempts = 3,
+        [int]$ConnectTimeoutSec = 60,
         [long]$MinBytes = 0
     )
     $parent = Split-Path -Parent $Destination
@@ -445,7 +446,7 @@ function Invoke-AleDownload {
             Test-AleCancelled $Sync
             if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
             $request = New-AleWebRequest -Url $Url -Method 'GET'
-            $request.Timeout = 60000
+            $request.Timeout = $ConnectTimeoutSec * 1000
             $response = $request.GetResponse()
             $total = [long]$response.ContentLength
             $stream = $response.GetResponseStream()
@@ -521,12 +522,22 @@ function Invoke-AleDownloadFromUrls {
     $lastError = $null
     for ($index = 0; $index -lt $Urls.Count; $index++) {
         $url = $Urls[$index]
+        $isLast = ($index -eq ($Urls.Count - 1))
+        $attempts = 3
+        $connectTimeout = 60
+        if (-not $isLast) {
+            # 主地址（例如 Hugging Face）在部分网络下会连接超时。先快速试一次，
+            # 把 3 次重试留给镜像，避免连续等待 3 分钟。
+            $attempts = 1
+            $connectTimeout = 30
+        }
         if ($index -gt 0) {
             Add-AleLog $Sync ('主下载地址不可用，改用镜像：{0}' -f $url)
         }
         try {
             Invoke-AleDownload -Url $url -Destination $Destination -Label $Label -Sync $Sync `
-                -BasePercent $BasePercent -Weight $Weight -Attempts 3 -MinBytes $MinBytes
+                -BasePercent $BasePercent -Weight $Weight -Attempts $attempts `
+                -ConnectTimeoutSec $connectTimeout -MinBytes $MinBytes
             return $url
         } catch [System.OperationCanceledException] {
             throw
@@ -1267,14 +1278,14 @@ function Invoke-AleDryRun {
     foreach ($resource in @(
             @{ Label = '模型 model.int8.onnx'; Primary = ($baseUrl + '/model.int8.onnx'); Mirror = ($mirrorUrl + '/model.int8.onnx'); Min = $script:MinModelBytes },
             @{ Label = '词表 tokens.txt'; Primary = ($baseUrl + '/tokens.txt'); Mirror = ($mirrorUrl + '/tokens.txt'); Min = $script:MinTokensBytes })) {
-        $primary = Test-AleUrl -Url $resource.Primary -TimeoutSec 25
+        $primary = Test-AleUrl -Url $resource.Primary -TimeoutSec 15
         if ($primary.Ok) {
             Write-AleDry ('  [正常] HTTP {0}  {1}  {2}' -f $primary.StatusCode, (Format-AleSize $primary.Length), $resource.Primary)
             continue
         }
         Write-AleDry ('  [警告] Hugging Face 主地址不可达：{0}（{1}）' -f $resource.Primary, $primary.Error)
         $script:DryWarnings++
-        $mirror = Test-AleUrl -Url $resource.Mirror -TimeoutSec 25
+        $mirror = Test-AleUrl -Url $resource.Mirror -TimeoutSec 20
         if ($mirror.Ok) {
             Write-AleDry ('  [正常] 镜像可用：HTTP {0}  {1}  {2}' -f $mirror.StatusCode, (Format-AleSize $mirror.Length), $resource.Mirror)
             if ($mirror.Length -gt 0 -and $mirror.Length -lt $resource.Min) {

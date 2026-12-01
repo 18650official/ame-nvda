@@ -10,6 +10,9 @@ stt/models/
 stt/tmp/
 stt/crate-cache/
 voice-debug*.wav
+
+# installer build artifacts (scripts, LICENSE and icon are committed)
 installer/AleAI-Setup.exe
-installer/AleAI-TestCopy.exe
 installer/build/
+installer/*.sed
+installer/*.log

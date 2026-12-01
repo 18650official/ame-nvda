@@ -399,8 +399,8 @@ function Invoke-Build {
     Write-Host '=== 构建完成 ==='
     Write-Host ('EXE：{0}' -f $OutFile)
     Write-Host ('SED：{0}' -f $script:SedPath)
-    Write-Host '负载：install.ps1、aleAI.nvda-addon、server.py、LICENSE.txt' + $(if ($haveIcon) { '、aleai.ico' } else { '' })
-    Write-Host '注意：EXE 未签名，SmartScreen 可能提示；首次运行会解压到 %TEMP%\IXP*.TMP 并启动安装向导。'
+    Write-Host ('负载：{0}' -f (($files | ForEach-Object { $_.Name }) -join '、'))
+    Write-Host '注意：EXE 未签名，SmartScreen 或安全软件可能提示；首次运行会解压到 %TEMP%\IXP*.TMP 并启动安装向导。'
 }
 
 $exitCode = 0

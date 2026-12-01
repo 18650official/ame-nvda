@@ -558,6 +558,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             soft_deadline = deadline - wrapup
             wrapup_mode = False
             self._thought_hint = False
+            self.log_event("turn_start", text_len=len(_user_text), budget=budget)
             for _step in range(max_steps):
                 if self.cancel.is_set():
                     raise Cancelled()
@@ -582,7 +583,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     )
                 self.set_status("思考中…")
                 result = self.client.chat(messages, tools=tools_mod.TOOL_SCHEMAS)
+                self.log_event(
+                    "model",
+                    step=_step,
+                    elapsed=round(time.monotonic() - started, 1),
+                    content_len=len(result.content or ""),
+                    tools=len(result.tool_calls),
+                    finish=result.finish_reason,
+                )
                 if not result.tool_calls:
+                    if not (result.content or "").strip() and not self._thought_hint:
+                        self._thought_hint = True
+                        self.log_event("empty_model", step=_step)
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "你刚才没有输出内容。请直接回答，或调用工具继续。",
+                            }
+                        )
+                        continue
                     final = result.content
                     break
                 calls = [
@@ -748,6 +767,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if len(brief) > 24:
             brief = brief[:24]
         return brief
+    def log_event(self, event: str, **fields) -> None:
+        import time as _time
+
+        level = str(self.settings.data.get("logging", {}).get("level", "info"))
+        if level == "off":
+            return
+        record = {"ts": _time.strftime("%Y-%m-%d %H:%M:%S"), "event": event}
+        record.update(fields)
+        try:
+            path = self.settings.config_dir / "ale-ai.log"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        if level == "debug":
+            log.info("Ale AI event: %s", record)
+
     def record_thought(self, note: str) -> None:
         import time as _time
 
@@ -784,6 +820,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             content.append(image_part(shot))
         if tree_text:
             content.append({"type": "text", "text": "控件树：\n" + tree_text})
+        self.log_event("farewell", has_shot=bool(shot), tree_chars=len(tree_text))
         try:
             result = self.client.chat(
                 [
@@ -797,7 +834,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 timeout=12,
             )
             return result.content.strip() or "时间到，已停止。"
-        except Exception:
+        except Exception as exc:
+            self.log_event("farewell_failed", error=str(exc)[:300])
             return "时间到，已停止。"
 
     def _grab(self, tag: str):

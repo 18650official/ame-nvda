@@ -41,6 +41,7 @@ FIELDS: list[tuple[str, str, str, str, Any]] = [
     ("hotkeys", "read_screen", "读屏幕", "gesture", None),
     ("hotkeys", "reread", "重读上一条", "gesture", None),
     ("hotkeys", "stop", "停止 AI", "gesture", None),
+    ("logging", "level", "日志级别", "choice", ["debug", "info", "off"]),
     ("tools", "everything_enabled", "启用 Everything 文件搜索", "bool", None),
     ("tools", "everything_path", "Everything 的 es.exe 路径", "text", None),
     ("behavior", "open_window", "唤醒时打开对话窗", "bool", None),
@@ -57,6 +58,7 @@ SECTION_TITLES = {
     "hotkeys": "快捷键（格式 kb:NVDA+alt+space）",
     "behavior": "行为",
     "tools": "工具",
+    "logging": "日志",
 }
 
 

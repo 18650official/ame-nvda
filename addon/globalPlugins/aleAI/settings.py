@@ -65,6 +65,9 @@ DEFAULTS: dict[str, Any] = {
         "stop": "kb:NVDA+alt+s",
         "toggle_speech": "kb:NVDA+alt+m",
     },
+    "logging": {
+        "level": "debug",
+    },
     "tools": {
         "everything_enabled": False,
         "everything_path": "es.exe",

@@ -1,0 +1,1948 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+    Ale AI 助手（NVDA 插件）安装程序。
+
+.DESCRIPTION
+    中文 WPF 安装向导。安装本地语音服务（Python 3.12 embeddable、sherpa-onnx、
+    PyAudio、SenseVoice 模型）和 NVDA 插件，写入配置与同意记录。
+
+    参数：
+      -DryRun / -Check   只做预检：NVDA 检测、安装包校验、URL HEAD、路径与磁盘，
+                         不下载、不写入 %APPDATA%。
+      -Strict            预检出现警告时返回非零退出码。
+      -AsLibrary         只加载函数，不启动界面（供后台 runspace 使用）。
+      -PayloadDir        安装包所在目录（IExpress 解压目录；默认脚本所在目录）。
+      -AddonPath         指定 .nvda-addon 路径（默认在安装包目录/仓库根目录查找）。
+      -ServerPath        指定 server.py 路径（默认安装包目录/仓库 stt 目录）。
+      -PythonVersion     嵌入版 Python 版本，默认 3.12.10。
+      -LogPath           预检日志输出路径（可选）。
+
+    退出码（DryRun）：0 可以安装（允许网络警告）；1 存在阻塞问题；-Strict 时警告也返回 1。
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [switch]$Check,
+    [switch]$Strict,
+    [switch]$AsLibrary,
+    [string]$PayloadDir = '',
+    [string]$AddonPath = '',
+    [string]$ServerPath = '',
+    [string]$PythonVersion = '3.12.10',
+    [string]$LogPath = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$script:ScriptPath = $PSCommandPath
+if (-not $script:ScriptPath) { $script:ScriptPath = $MyInvocation.MyCommand.Path }
+
+$script:AppName = 'Ale AI 助手'
+$script:AppTitle = 'Ale AI 助手安装程序'
+$script:DefaultPythonVersion = '3.12.10'
+$script:ModelFolderName = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'
+$script:MinModelBytes = 200MB
+$script:MinTokensBytes = 100KB
+$script:AleLogFile = ''
+
+foreach ($assembly in @('System.IO.Compression', 'System.IO.Compression.FileSystem')) {
+    try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { }
+}
+
+# ---------------------------------------------------------------------------
+# 通用帮助函数
+# ---------------------------------------------------------------------------
+
+function Format-AleSize {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
+    return ('{0} 字节' -f $Bytes)
+}
+
+function Get-AleScriptRoot {
+    if ($script:ScriptPath) { return (Split-Path -Parent $script:ScriptPath) }
+    return (Get-Location).Path
+}
+
+function Get-AleUserProfile {
+    if ($env:USERPROFILE) { return $env:USERPROFILE }
+    return [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+}
+
+function Get-AleAppData {
+    if ($env:APPDATA) { return $env:APPDATA }
+    return [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+}
+
+function Write-AleTextFile {
+    param([string]$Path, [string]$Text)
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+}
+
+function Write-AleJsonFile {
+    param([string]$Path, $Object)
+    $json = ConvertTo-Json -InputObject $Object -Depth 20
+    if (-not $json) { throw "无法生成 JSON：$Path" }
+    Write-AleTextFile -Path $Path -Text ($json + "`r`n")
+}
+
+function ConvertTo-AleHashtable {
+    param($InputObject)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $table = @{}
+        foreach ($key in @($InputObject.Keys)) {
+            $table[[string]$key] = ConvertTo-AleHashtable $InputObject[$key]
+        }
+        return $table
+    }
+    if ($InputObject -is [pscustomobject]) {
+        $table = @{}
+        foreach ($property in $InputObject.PSObject.Properties) {
+            $table[$property.Name] = ConvertTo-AleHashtable $property.Value
+        }
+        return $table
+    }
+    if (($InputObject -is [System.Collections.IEnumerable]) -and -not ($InputObject -is [string])) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $InputObject) { [void]$list.Add((ConvertTo-AleHashtable $item)) }
+        return ,$list.ToArray()
+    }
+    return $InputObject
+}
+
+function Find-AleNvda {
+    if ($env:ProgramFiles) {
+        $candidate = Join-Path $env:ProgramFiles 'NVDA\nvda.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return [pscustomobject]@{
+                Path = (Resolve-Path -LiteralPath $candidate).Path
+                Source = '%ProgramFiles%\NVDA'
+            }
+        }
+    }
+    $keys = @(
+        @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\NVDA'; Label = '注册表 HKLM\SOFTWARE\WOW6432Node\NVDA' },
+        @{ Path = 'HKLM:\SOFTWARE\NVDA'; Label = '注册表 HKLM\SOFTWARE\NVDA' }
+    )
+    foreach ($key in $keys) {
+        try {
+            $installDir = (Get-ItemProperty -Path $key.Path -Name 'InstallDir' -ErrorAction Stop).InstallDir
+            if ($installDir) {
+                $candidate = Join-Path ([string]$installDir) 'nvda.exe'
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    return [pscustomobject]@{
+                        Path = (Resolve-Path -LiteralPath $candidate).Path
+                        Source = $key.Label
+                    }
+                }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Get-AleSavedKey {
+    $userHome = Get-AleUserProfile
+    if (-not $userHome) { return '' }
+    $path = Join-Path $userHome '.ale-ai\key.txt'
+    try {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            return ([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)).Trim()
+        }
+    } catch { }
+    return ''
+}
+
+function Get-AleLicenseText {
+    param([string]$PayloadRoot)
+    if (-not $PayloadRoot) { $PayloadRoot = Get-AleScriptRoot }
+    $path = Join-Path $PayloadRoot 'LICENSE.txt'
+    try {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+            if ($text.Trim()) { return $text.Trim() }
+        }
+    } catch { }
+    return $script:LicenseFallbackText.Trim()
+}
+
+function Find-AleAddonPackage {
+    param([string]$PayloadRoot)
+    if (-not $PayloadRoot) { $PayloadRoot = Get-AleScriptRoot }
+    $primary = Join-Path $PayloadRoot 'aleAI.nvda-addon'
+    if (Test-Path -LiteralPath $primary -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $primary).Path
+    }
+    $candidates = New-Object System.Collections.ArrayList
+    foreach ($dir in @($PayloadRoot, (Split-Path -Parent $PayloadRoot))) {
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.nvda-addon' -File -ErrorAction SilentlyContinue)) {
+            [void]$candidates.Add($file)
+        }
+    }
+    $best = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($best) { return $best.FullName }
+    return ''
+}
+
+function Find-AleServerScript {
+    param([string]$PayloadRoot)
+    if (-not $PayloadRoot) { $PayloadRoot = Get-AleScriptRoot }
+    foreach ($candidate in @(
+            (Join-Path $PayloadRoot 'server.py'),
+            (Join-Path $PayloadRoot '..\stt\server.py'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return ''
+}
+
+function Test-AleAddonPackage {
+    param([string]$Path)
+    $result = [pscustomobject]@{
+        Ok = $false
+        Manifest = $false
+        Plugin = $false
+        Entries = 0
+        Error = ''
+    }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        $result.Error = "安装包不存在：$Path"
+        return $result
+    }
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            $result.Entries = $names.Count
+            $result.Manifest = $names -contains 'manifest.ini'
+            $result.Plugin = @($names | Where-Object { $_ -match '^globalPlugins/aleAI/__init__\.py$' }).Count -gt 0
+            $result.Ok = ($result.Manifest -and $result.Plugin)
+            if (-not $result.Ok) {
+                $result.Error = '压缩包根目录缺少 manifest.ini 或 globalPlugins/aleAI/__init__.py'
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        $result.Error = $_.Exception.Message
+    }
+    return $result
+}
+
+function Enable-AleTls {
+    $protocols = [System.Net.SecurityProtocolType]::Tls12
+    try { $protocols = $protocols -bor [System.Net.SecurityProtocolType]::Tls13 } catch { }
+    [System.Net.ServicePointManager]::SecurityProtocol = $protocols
+}
+
+function Get-AleProxyRaw {
+    param([string]$Url = 'https://example.com')
+    if ($Url -match '^https') {
+        if ($env:HTTPS_PROXY) { return $env:HTTPS_PROXY }
+        if ($env:https_proxy) { return $env:https_proxy }
+    } else {
+        if ($env:HTTP_PROXY) { return $env:HTTP_PROXY }
+        if ($env:http_proxy) { return $env:http_proxy }
+    }
+    return ''
+}
+
+function Get-AleProxy {
+    param([string]$Url)
+    $raw = Get-AleProxyRaw -Url $Url
+    if (-not $raw) { return $null }
+    $normalized = $raw.Trim()
+    if ($normalized -notmatch '^[A-Za-z][A-Za-z0-9+.-]*://') { $normalized = 'http://' + $normalized }
+    try {
+        $proxy = New-Object System.Net.WebProxy($normalized)
+        $proxy.BypassProxyOnLocal = $true
+        $uri = New-Object System.Uri($normalized)
+        if ($uri.UserInfo) {
+            $parts = $uri.UserInfo.Split(':', 2)
+            $user = [Uri]::UnescapeDataString($parts[0])
+            $pass = ''
+            if ($parts.Count -gt 1) { $pass = [Uri]::UnescapeDataString($parts[1]) }
+            $proxy.Credentials = New-Object System.Net.NetworkCredential($user, $pass)
+        }
+        return $proxy
+    } catch {
+        return $null
+    }
+}
+
+function Get-AleProxyDisplay {
+    $raw = Get-AleProxyRaw -Url 'https://example.com'
+    if (-not $raw) { return '未设置（使用系统默认网络设置）' }
+    return ($raw -replace '//[^@/]+@', '//***@')
+}
+
+function New-AleWebRequest {
+    param([string]$Url, [string]$Method = 'GET')
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Method = $Method
+    $request.UserAgent = 'AleAI-Installer/1.0'
+    $request.Timeout = 45000
+    $request.ReadWriteTimeout = 600000
+    $request.AllowAutoRedirect = $true
+    $request.MaximumAutomaticRedirections = 10
+    $proxy = Get-AleProxy -Url $Url
+    if ($proxy) { $request.Proxy = $proxy }
+    return $request
+}
+
+function Get-AleJson {
+    param([string]$Url, [int]$Attempts = 3, [int]$TimeoutSec = 40)
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $response = $null
+        try {
+            $request = New-AleWebRequest -Url $Url -Method 'GET'
+            $request.Timeout = $TimeoutSec * 1000
+            $response = $request.GetResponse()
+            $stream = $response.GetResponseStream()
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+            try {
+                $text = $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+                $stream.Dispose()
+            }
+            return (ConvertFrom-Json -InputObject $text)
+        } catch {
+            $lastError = $_
+            if ($attempt -lt $Attempts) { Start-Sleep -Seconds (2 * $attempt) }
+        } finally {
+            if ($response) { $response.Close() }
+        }
+    }
+    throw $lastError
+}
+
+function Test-AleUrl {
+    param([string]$Url, [int]$TimeoutSec = 25)
+    $methods = New-Object System.Collections.ArrayList
+    [void]$methods.Add('HEAD')
+    $lastError = ''
+    $index = 0
+    while ($index -lt $methods.Count) {
+        $method = [string]$methods[$index]
+        $index++
+        $response = $null
+        try {
+            $request = New-AleWebRequest -Url $Url -Method $method
+            $request.Timeout = $TimeoutSec * 1000
+            if ($method -eq 'GET') { $request.AddRange(0, 0) }
+            $response = $request.GetResponse()
+            try {
+                $code = [int]$response.StatusCode
+                $length = [long]$response.ContentLength
+                if ($method -eq 'GET') {
+                    $range = [string]$response.Headers['Content-Range']
+                    if ($range -match '/([0-9]+)\s*$') { $length = [long]$Matches[1] }
+                }
+            } finally {
+                $response.Close()
+            }
+            return [pscustomobject]@{
+                Ok = $true
+                StatusCode = $code
+                Length = $length
+                Method = $method
+                Error = ''
+            }
+        } catch {
+            $exception = $_.Exception
+            $lastError = $exception.Message
+            $status = 0
+            if ($exception -is [System.Net.WebException]) {
+                if ($exception.Response) {
+                    try { $status = [int]$exception.Response.StatusCode } catch { }
+                    try { $exception.Response.Close() } catch { }
+                }
+            }
+            # 少数服务器拒绝 HEAD（405/403），此时才用 Range GET 兜底；
+            # 连接超时等错误直接返回，避免把等待时间翻倍。
+            if ($method -eq 'HEAD' -and ($status -eq 405 -or $status -eq 403)) {
+                [void]$methods.Add('GET')
+                continue
+            }
+            break
+        } finally {
+            if ($response) { $response.Close() }
+        }
+    }
+    return [pscustomobject]@{
+        Ok = $false
+        StatusCode = 0
+        Length = -1
+        Method = 'HEAD/GET'
+        Error = $lastError
+    }
+}
+
+function Test-AleCancelled {
+    param($Sync)
+    if ($Sync -and $Sync.Cancel) {
+        throw (New-Object System.OperationCanceledException('已取消安装。'))
+    }
+}
+
+function Add-AleLog {
+    param($Sync, [string]$Message)
+    $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
+    if ($Sync) {
+        $Sync.Queue.Enqueue(@{ Kind = 'log'; Text = $line })
+    }
+    if ($script:AleLogFile) {
+        try {
+            [System.IO.File]::AppendAllText($script:AleLogFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
+    }
+}
+
+function Add-AleStatus {
+    param($Sync, [string]$Text)
+    if ($Sync) { $Sync.Queue.Enqueue(@{ Kind = 'status'; Text = $Text }) }
+}
+
+function Add-AleProgress {
+    param($Sync, [double]$Percent, [string]$Text)
+    if ($Percent -lt 0) { $Percent = 0 }
+    if ($Percent -gt 100) { $Percent = 100 }
+    if ($Sync) { $Sync.Queue.Enqueue(@{ Kind = 'progress'; Value = $Percent; Text = $Text }) }
+}
+
+function Invoke-AleDownload {
+    param(
+        [string]$Url,
+        [string]$Destination,
+        [string]$Label,
+        $Sync,
+        [double]$BasePercent = 0,
+        [double]$Weight = 1,
+        [int]$Attempts = 3,
+        [long]$MinBytes = 0
+    )
+    $parent = Split-Path -Parent $Destination
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $part = $Destination + '.part'
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $response = $null
+        try {
+            Test-AleCancelled $Sync
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+            $request = New-AleWebRequest -Url $Url -Method 'GET'
+            $request.Timeout = 60000
+            $response = $request.GetResponse()
+            $total = [long]$response.ContentLength
+            $stream = $response.GetResponseStream()
+            $file = [System.IO.File]::Open($part, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                $buffer = New-Object byte[] (1048576)
+                $got = [long]0
+                $started = [DateTime]::UtcNow
+                $lastReport = [DateTime]::MinValue
+                while ($true) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    Test-AleCancelled $Sync
+                    $file.Write($buffer, 0, $read)
+                    $got += $read
+                    $now = [DateTime]::UtcNow
+                    if (($now - $lastReport).TotalMilliseconds -ge 250) {
+                        $fraction = 0.0
+                        if ($total -gt 0) { $fraction = [Math]::Min(1.0, $got / [double]$total) }
+                        $seconds = [Math]::Max(0.1, ($now - $started).TotalSeconds)
+                        $speed = ($got / 1MB) / $seconds
+                        if ($total -gt 0) {
+                            $text = '{0}：{1:N1} / {2:N1} MB（{3:N0}%，{4:N1} MB/s）' -f $Label, ($got / 1MB), ($total / 1MB), ($fraction * 100), $speed
+                        } else {
+                            $text = '{0}：{1:N1} MB（{2:N1} MB/s）' -f $Label, ($got / 1MB), $speed
+                        }
+                        Add-AleProgress $Sync ($BasePercent + $Weight * $fraction) $text
+                        $lastReport = $now
+                    }
+                }
+            } finally {
+                $file.Dispose()
+                $stream.Dispose()
+            }
+            if ($total -gt 0 -and $got -ne $total) {
+                throw ('下载不完整：{0} / {1} 字节' -f $got, $total)
+            }
+            if ($MinBytes -gt 0 -and $got -lt $MinBytes) {
+                throw ('下载文件过小：{0} 字节，至少需要 {1} 字节' -f $got, $MinBytes)
+            }
+            [System.IO.File]::Copy($part, $Destination, $true)
+            Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            Add-AleProgress $Sync ($BasePercent + $Weight) ($Label + '：完成')
+            return
+        } catch [System.OperationCanceledException] {
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            throw
+        } catch {
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            Test-AleCancelled $Sync
+            if ($attempt -lt $Attempts) {
+                Add-AleLog $Sync ('下载失败（第 {0}/{1} 次）：{2}。{3} 秒后重试。' -f $attempt, $Attempts, $_.Exception.Message, (2 * $attempt))
+                Start-Sleep -Seconds (2 * $attempt)
+            } else {
+                throw
+            }
+        } finally {
+            if ($response) { $response.Close() }
+        }
+    }
+}
+
+function Invoke-AleDownloadFromUrls {
+    param(
+        [string[]]$Urls,
+        [string]$Destination,
+        [string]$Label,
+        $Sync,
+        [double]$BasePercent = 0,
+        [double]$Weight = 1,
+        [long]$MinBytes = 0
+    )
+    $lastError = $null
+    for ($index = 0; $index -lt $Urls.Count; $index++) {
+        $url = $Urls[$index]
+        if ($index -gt 0) {
+            Add-AleLog $Sync ('主下载地址不可用，改用镜像：{0}' -f $url)
+        }
+        try {
+            Invoke-AleDownload -Url $url -Destination $Destination -Label $Label -Sync $Sync `
+                -BasePercent $BasePercent -Weight $Weight -Attempts 3 -MinBytes $MinBytes
+            return $url
+        } catch [System.OperationCanceledException] {
+            throw
+        } catch {
+            Test-AleCancelled $Sync
+            $lastError = $_
+            Add-AleLog $Sync ('下载地址失败：{0}。原因：{1}' -f $url, $_.Exception.Message)
+        }
+    }
+    throw ('无法下载 {0}：{1}' -f $Label, $lastError.Exception.Message)
+}
+
+function Expand-AleZip {
+    param([string]$Path, [string]$Destination, $Sync)
+    $destFull = [System.IO.Path]::GetFullPath($Destination)
+    if (-not [System.IO.Directory]::Exists($destFull)) {
+        [System.IO.Directory]::CreateDirectory($destFull) | Out-Null
+    }
+    $prefix = $destFull.TrimEnd('\') + '\'
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($entry in $zip.Entries) {
+            Test-AleCancelled $Sync
+            $name = $entry.FullName.Replace('/', '\')
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            if ($name.EndsWith('\')) {
+                $dir = Join-Path $destFull $name.TrimEnd('\')
+                if (-not [System.IO.Directory]::Exists($dir)) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }
+                continue
+            }
+            $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $name))
+            if (-not $target.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ('压缩包包含不安全路径：{0}' -f $entry.FullName)
+            }
+            $parent = [System.IO.Path]::GetDirectoryName($target)
+            if ($parent -and -not [System.IO.Directory]::Exists($parent)) {
+                [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Select-AleWheel {
+    param($Json, [string]$Version)
+    $releaseProperty = $null
+    foreach ($property in $Json.releases.PSObject.Properties) {
+        if ($property.Name -eq $Version) { $releaseProperty = $property; break }
+    }
+    if (-not $releaseProperty) { return $null }
+    $files = @($releaseProperty.Value | Where-Object { $_.filename -like '*.whl' })
+    foreach ($pattern in @('(?i)cp312.*win_amd64', '(?i)py3-none-any', '(?i)py3-none-win_amd64')) {
+        $match = $files | Where-Object { $_.filename -match $pattern } | Select-Object -First 1
+        if ($match) { return $match }
+    }
+    return $null
+}
+
+function Resolve-AleWheelPlan {
+    param([string[]]$Names, [string]$PythonTag = 'cp312', [string]$Platform = 'win_amd64')
+    $queue = New-Object System.Collections.Queue
+    foreach ($name in $Names) {
+        $queue.Enqueue([pscustomobject]@{ Name = $name; Version = '' })
+    }
+    $seen = @{}
+    $result = New-Object System.Collections.ArrayList
+    while ($queue.Count -gt 0) {
+        $item = $queue.Dequeue()
+        $key = ([string]$item.Name).ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        try {
+            $json = Get-AleJson -Url ('https://pypi.org/pypi/{0}/json' -f [Uri]::EscapeDataString($item.Name))
+        } catch {
+            [void]$result.Add([pscustomobject]@{
+                Name = $item.Name
+                Version = ''
+                File = ''
+                Url = ''
+                Size = 0
+                Ok = $false
+                Error = $_.Exception.Message
+            })
+            continue
+        }
+        $version = [string]$json.info.version
+        if ($item.Version) {
+            foreach ($property in $json.releases.PSObject.Properties) {
+                if ($property.Name -eq $item.Version) { $version = $item.Version; break }
+            }
+        }
+        $wheel = Select-AleWheel -Json $json -Version $version
+        if (-not $wheel) {
+            [void]$result.Add([pscustomobject]@{
+                Name = $item.Name
+                Version = $version
+                File = ''
+                Url = ''
+                Size = 0
+                Ok = $false
+                Error = '没有适用于 Python 3.12 / Windows x64 的 wheel'
+            })
+        } else {
+            [void]$result.Add([pscustomobject]@{
+                Name = $item.Name
+                Version = $version
+                File = [string]$wheel.filename
+                Url = [string]$wheel.url
+                Size = [long]$wheel.size
+                Ok = $true
+                Error = ''
+            })
+        }
+        foreach ($spec in @($json.info.requires_dist)) {
+            if (-not $spec) { continue }
+            if ($spec -match '(?i)extra\s*==') { continue }
+            $base = (($spec -split ';')[0]).Trim()
+            if (-not $base) { continue }
+            if ($base -match '^([A-Za-z0-9][A-Za-z0-9_.\-]*)\s*(\[[^\]]+\])?\s*(==\s*([^\s,]+))?') {
+                $dependency = [pscustomobject]@{ Name = $Matches[1]; Version = '' }
+                if ($Matches[4]) { $dependency.Version = $Matches[4] }
+                $queue.Enqueue($dependency)
+            }
+        }
+    }
+    return $result
+}
+
+function New-AleInstallPlan {
+    param(
+        [string]$PayloadRoot,
+        [string]$Addon,
+        [string]$Server,
+        [string]$Python = '3.12.10',
+        [string]$ApiKey = '',
+        [hashtable]$Telemetry = @{},
+        [string]$LicenseFile = ''
+    )
+    if (-not $PayloadRoot) { $PayloadRoot = Get-AleScriptRoot }
+    if (-not $Python) { $Python = $script:DefaultPythonVersion }
+    $appData = Get-AleAppData
+    $userHome = Get-AleUserProfile
+    if (-not $appData) { throw '无法确定 %APPDATA% 目录。' }
+    if (-not $userHome) { throw '无法确定当前用户目录。' }
+    if (-not $Addon) { $Addon = Find-AleAddonPackage -PayloadRoot $PayloadRoot }
+    if (-not $Server) { $Server = Find-AleServerScript -PayloadRoot $PayloadRoot }
+    if (-not $LicenseFile) { $LicenseFile = Join-Path $PayloadRoot 'LICENSE.txt' }
+
+    $configDir = Join-Path $appData 'nvda\ale-ai'
+    $sttDir = Join-Path $configDir 'stt'
+    $vendorDir = Join-Path $sttDir 'vendor'
+    $modelsDir = Join-Path $sttDir 'models'
+    $pythonDir = Join-Path $sttDir 'python'
+    $serverDest = Join-Path $sttDir 'server.py'
+    $addonsDir = Join-Path $appData 'nvda\addons'
+    $addonTarget = Join-Path $addonsDir 'aleAI'
+
+    return @{
+        PayloadRoot = $PayloadRoot
+        PythonVersion = $Python
+        ConfigDir = $configDir
+        SttDir = $sttDir
+        VendorDir = $vendorDir
+        ModelsDir = $modelsDir
+        ModelDir = (Join-Path $modelsDir $script:ModelFolderName)
+        PythonDir = $pythonDir
+        PythonExe = (Join-Path $pythonDir 'python.exe')
+        ServerDest = $serverDest
+        ServerSource = $Server
+        AddonsDir = $addonsDir
+        AddonTarget = $addonTarget
+        AddonSource = $Addon
+        ConfigPath = (Join-Path $configDir 'config.json')
+        ConsentPath = (Join-Path $configDir 'consent.json')
+        KeyPath = (Join-Path $userHome '.ale-ai\key.txt')
+        LicensePath = $LicenseFile
+        LogFile = (Join-Path $configDir 'install.log')
+        ApiKey = $ApiKey
+        Telemetry = $Telemetry
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 安装步骤
+# ---------------------------------------------------------------------------
+
+function Install-AleDirs {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 a：创建配置目录'
+    if (-not (Test-Path -LiteralPath $Plan.ConfigDir)) {
+        New-Item -ItemType Directory -Path $Plan.ConfigDir -Force | Out-Null
+    }
+    $script:AleLogFile = $Plan.LogFile
+    Add-AleLog $Sync ('步骤 a：创建配置目录与子目录。')
+    foreach ($dir in @($Plan.SttDir, $Plan.VendorDir, $Plan.ModelsDir)) {
+        $existed = Test-Path -LiteralPath $dir
+        if (-not $existed) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $state = '已创建'
+        if ($existed) { $state = '已存在' }
+        Add-AleLog $Sync ('  {0}：{1}' -f $state, $dir)
+    }
+    Add-AleProgress $Sync ($Start + $Weight) '配置目录已准备好'
+}
+
+function Test-AleWheelsInstalled {
+    param([string]$VendorDir)
+    foreach ($marker in @(
+            (Join-Path $VendorDir 'sherpa_onnx\__init__.py'),
+            (Join-Path $VendorDir 'pyaudio\__init__.py'),
+            (Join-Path $VendorDir 'numpy\__init__.py'))) {
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $false }
+    }
+    $core = @(Get-ChildItem -LiteralPath $VendorDir -Filter 'sherpa_onnx_core-*.dist-info' -Directory -ErrorAction SilentlyContinue)
+    return ($core.Count -gt 0)
+}
+
+function Install-AlePython {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 b：准备 Python 3.12 运行环境'
+    $pythonUrl = 'https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion
+    if ((Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Plan.PythonDir 'python312.zip') -PathType Leaf)) {
+        Add-AleLog $Sync ('  已存在 Python：{0}，跳过下载与解压。' -f $Plan.PythonExe)
+        Add-AleProgress $Sync ($Start + $Weight) 'Python 已存在，已跳过'
+        return
+    }
+    $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ('aleai-python-' + [guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        Add-AleLog $Sync ('  下载：{0}' -f $pythonUrl)
+        Invoke-AleDownload -Url $pythonUrl -Destination $tempZip -Label 'Python 3.12 嵌入式包' `
+            -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.8) -Attempts 3
+        Add-AleStatus $Sync '步骤 b：解压 Python 3.12'
+        if (Test-Path -LiteralPath $Plan.PythonDir) {
+            Remove-Item -LiteralPath $Plan.PythonDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $Plan.PythonDir -Force | Out-Null
+        Expand-AleZip -Path $tempZip -Destination $Plan.PythonDir -Sync $Sync
+    } finally {
+        if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not (Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf)) {
+        throw ('Python 解压后没有找到 python.exe：{0}' -f $Plan.PythonExe)
+    }
+    Add-AleLog $Sync ('  Python 已就绪：{0}' -f $Plan.PythonExe)
+    Add-AleProgress $Sync ($Start + $Weight) 'Python 3.12 已就绪'
+}
+
+function Install-AleWheels {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 c：下载并解压语音依赖'
+    Add-AleLog $Sync '步骤 c：从 PyPI 获取 sherpa-onnx、sherpa-onnx-core、numpy、PyAudio 的 cp312 / win_amd64 wheel。'
+    if (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir) {
+        Add-AleLog $Sync ('  依赖已存在：{0}，跳过。' -f $Plan.VendorDir)
+        Add-AleProgress $Sync ($Start + $Weight) '语音依赖已存在，已跳过'
+        return
+    }
+    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio'))
+    if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
+    foreach ($wheel in $wheels) {
+        if ($wheel.Ok) {
+            Add-AleLog $Sync ('  依赖：{0} {1} -> {2}（{3}）' -f $wheel.Name, $wheel.Version, $wheel.File, (Format-AleSize $wheel.Size))
+        } else {
+            Add-AleLog $Sync ('  依赖：{0} 不可用：{1}' -f $wheel.Name, $wheel.Error)
+        }
+    }
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('aleai-wheels-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    try {
+        for ($index = 0; $index -lt $wheels.Count; $index++) {
+            $wheel = $wheels[$index]
+            if (-not $wheel.Ok) { throw ('找不到可用的 wheel：{0}' -f $wheel.Name) }
+            $file = Join-Path $tempDir $wheel.File
+            $span = $Weight / [double]$wheels.Count
+            $base = $Start + $span * $index
+            Add-AleLog $Sync ('  下载 {0} {1}：{2}' -f $wheel.Name, $wheel.Version, $wheel.File)
+            Invoke-AleDownload -Url $wheel.Url -Destination $file -Label ($wheel.Name + ' wheel') `
+                -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3
+            Add-AleLog $Sync ('  解压 {0}' -f $wheel.File)
+            Expand-AleZip -Path $file -Destination $Plan.VendorDir -Sync $Sync
+            Add-AleProgress $Sync ($base + $span) ($wheel.Name + ' 已安装')
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir)) {
+        throw ('语音依赖解压后缺少必要文件，请查看 {0}' -f $Plan.VendorDir)
+    }
+    Add-AleLog $Sync ('  依赖已安装到：{0}' -f $Plan.VendorDir)
+}
+
+function Test-AleModelComplete {
+    param([string]$ModelDir)
+    $model = Join-Path $ModelDir 'model.int8.onnx'
+    $tokens = Join-Path $ModelDir 'tokens.txt'
+    if (-not (Test-Path -LiteralPath $model -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $tokens -PathType Leaf)) { return $false }
+    $modelLength = (Get-Item -LiteralPath $model).Length
+    $tokensLength = (Get-Item -LiteralPath $tokens).Length
+    if ($modelLength -lt $script:MinModelBytes) { return $false }
+    if ($tokensLength -lt $script:MinTokensBytes) { return $false }
+    $okFile = Join-Path $ModelDir 'install-ok.json'
+    if (Test-Path -LiteralPath $okFile -PathType Leaf) {
+        try {
+            $ok = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($okFile, [System.Text.Encoding]::UTF8))
+            if ([long]$ok.model_size -ne $modelLength) { return $false }
+            if ([long]$ok.tokens_size -ne $tokensLength) { return $false }
+        } catch {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Install-AleModel {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 d：下载 SenseVoice 语音模型'
+    Add-AleLog $Sync '步骤 d：下载 SenseVoice int8 模型与词表（约 229 MB）。'
+    if (Test-AleModelComplete -ModelDir $Plan.ModelDir) {
+        $modelLength = (Get-Item -LiteralPath (Join-Path $Plan.ModelDir 'model.int8.onnx')).Length
+        Add-AleLog $Sync ('  模型已存在（{0}），跳过下载。' -f (Format-AleSize $modelLength))
+        Add-AleProgress $Sync ($Start + $Weight) '语音模型已存在，已跳过'
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Plan.ModelDir)) {
+        New-Item -ItemType Directory -Path $Plan.ModelDir -Force | Out-Null
+    }
+    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    $mirrorUrl = 'https://hf-mirror.com/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    $modelUrls = @(($baseUrl + '/model.int8.onnx'), ($mirrorUrl + '/model.int8.onnx'))
+    $tokensUrls = @(($baseUrl + '/tokens.txt'), ($mirrorUrl + '/tokens.txt'))
+
+    $usedModelUrl = Invoke-AleDownloadFromUrls -Urls $modelUrls `
+        -Destination (Join-Path $Plan.ModelDir 'model.int8.onnx') -Label 'SenseVoice 模型' `
+        -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.95) -MinBytes $script:MinModelBytes
+    $usedTokensUrl = Invoke-AleDownloadFromUrls -Urls $tokensUrls `
+        -Destination (Join-Path $Plan.ModelDir 'tokens.txt') -Label 'SenseVoice 词表' `
+        -Sync $Sync -BasePercent ($Start + $Weight * 0.95) -Weight ($Weight * 0.05) -MinBytes $script:MinTokensBytes
+
+    $modelLength = (Get-Item -LiteralPath (Join-Path $Plan.ModelDir 'model.int8.onnx')).Length
+    $tokensLength = (Get-Item -LiteralPath (Join-Path $Plan.ModelDir 'tokens.txt')).Length
+    $record = [ordered]@{
+        downloaded_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        model_url = $usedModelUrl
+        tokens_url = $usedTokensUrl
+        model_size = $modelLength
+        tokens_size = $tokensLength
+    }
+    Write-AleJsonFile -Path (Join-Path $Plan.ModelDir 'install-ok.json') -Object $record
+    Add-AleLog $Sync ('  模型已就绪：{0}（{1}），词表 {2}（{3}）' -f $Plan.ModelDir, (Format-AleSize $modelLength), (Join-Path $Plan.ModelDir 'tokens.txt'), (Format-AleSize $tokensLength))
+    Add-AleProgress $Sync ($Start + $Weight) '语音模型已就绪'
+}
+
+function Install-AleServer {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 e：安装语音服务脚本'
+    if (-not $Plan.ServerSource -or -not (Test-Path -LiteralPath $Plan.ServerSource -PathType Leaf)) {
+        throw ('安装包中缺少 server.py：{0}' -f $Plan.ServerSource)
+    }
+    Copy-Item -LiteralPath $Plan.ServerSource -Destination $Plan.ServerDest -Force
+    $size = (Get-Item -LiteralPath $Plan.ServerDest).Length
+    Add-AleLog $Sync ('  已复制 server.py：{0} -> {1}（{2}）' -f $Plan.ServerSource, $Plan.ServerDest, (Format-AleSize $size))
+    Add-AleProgress $Sync ($Start + $Weight) '语音服务脚本已安装'
+}
+
+function Install-AleAddon {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 f：安装 NVDA 插件'
+    $check = Test-AleAddonPackage -Path $Plan.AddonSource
+    if (-not $check.Ok) {
+        throw ('插件包无效：{0}。{1}' -f $Plan.AddonSource, $check.Error)
+    }
+    if (-not (Test-Path -LiteralPath $Plan.AddonsDir)) {
+        New-Item -ItemType Directory -Path $Plan.AddonsDir -Force | Out-Null
+        Add-AleLog $Sync ('  已创建插件目录：{0}' -f $Plan.AddonsDir)
+    }
+    $staging = Join-Path $Plan.AddonsDir ('.aleAI-install-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $staging -Force | Out-Null
+    $backup = ''
+    try {
+        Expand-AleZip -Path $Plan.AddonSource -Destination $staging -Sync $Sync
+        if (-not (Test-Path -LiteralPath (Join-Path $staging 'manifest.ini') -PathType Leaf)) {
+            throw ('插件包缺少 manifest.ini：{0}' -f $Plan.AddonSource)
+        }
+        if (Test-Path -LiteralPath $Plan.AddonTarget) {
+            $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $backup = Join-Path $Plan.AddonsDir ('aleAI.bak-' + $stamp)
+            if (Test-Path -LiteralPath $backup) {
+                $backup = $backup + '-' + [guid]::NewGuid().ToString('N').Substring(0, 4)
+            }
+            [System.IO.Directory]::Move($Plan.AddonTarget, $backup)
+            Add-AleLog $Sync ('  已备份原有插件：{0}' -f $backup)
+        }
+        [System.IO.Directory]::Move($staging, $Plan.AddonTarget)
+    } catch {
+        if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $Plan.AddonTarget)) {
+            try {
+                [System.IO.Directory]::Move($backup, $Plan.AddonTarget)
+                Add-AleLog $Sync ('  安装失败，已回滚到原有插件：{0}' -f $Plan.AddonTarget)
+            } catch { }
+        }
+        throw
+    } finally {
+        if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $fileCount = @(Get-ChildItem -LiteralPath $Plan.AddonTarget -Recurse -File -ErrorAction SilentlyContinue).Count
+    Add-AleLog $Sync ('  插件已安装：{0}（{1} 个文件，来源 {2}）' -f $Plan.AddonTarget, $fileCount, $Plan.AddonSource)
+    Add-AleProgress $Sync ($Start + $Weight) 'NVDA 插件已安装'
+}
+
+function Update-AleConfig {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 g：写入语音配置'
+    $config = $null
+    if (Test-Path -LiteralPath $Plan.ConfigPath -PathType Leaf) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($Plan.ConfigPath, [System.Text.Encoding]::UTF8)
+            $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+            $config = ConvertTo-AleHashtable $parsed
+            if (-not ($config -is [hashtable])) { throw 'config.json 根节点不是对象。' }
+            Add-AleLog $Sync ('  已读取现有配置：{0}' -f $Plan.ConfigPath)
+        } catch {
+            $broken = $Plan.ConfigPath + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+            Copy-Item -LiteralPath $Plan.ConfigPath -Destination $broken -Force
+            Add-AleLog $Sync ('  config.json 无法解析，已备份到 {0}：{1}' -f $broken, $_.Exception.Message)
+            $config = @{}
+        }
+    } else {
+        $config = @{}
+        Add-AleLog $Sync ('  未发现现有配置，将创建：{0}' -f $Plan.ConfigPath)
+    }
+    if (-not $config.ContainsKey('voice') -or -not ($config['voice'] -is [hashtable])) {
+        $config['voice'] = @{}
+    }
+    $config['voice']['stt_provider'] = 'local'
+    $config['voice']['local_python'] = $Plan.PythonExe
+    $config['voice']['local_server'] = $Plan.ServerDest
+    Write-AleJsonFile -Path $Plan.ConfigPath -Object $config
+    Add-AleLog $Sync ('  已写入 voice.stt_provider = local')
+    Add-AleLog $Sync ('  已写入 voice.local_python = {0}' -f $Plan.PythonExe)
+    Add-AleLog $Sync ('  已写入 voice.local_server = {0}' -f $Plan.ServerDest)
+    Add-AleProgress $Sync ($Start + $Weight) '语音配置已写入'
+}
+
+function Write-AleConsent {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 h：保存隐私选项'
+    if (-not $Plan.Telemetry) { $Plan.Telemetry = @{} }
+    $telemetry = @{
+        usage_stats = [bool]($Plan.Telemetry['usage_stats'] -eq $true)
+        crash_reports = [bool]($Plan.Telemetry['crash_reports'] -eq $true)
+        model_feedback = [bool]($Plan.Telemetry['model_feedback'] -eq $true)
+    }
+    $record = [ordered]@{
+        version = 1
+        accepted_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        telemetry = $telemetry
+    }
+    Write-AleJsonFile -Path $Plan.ConsentPath -Object $record
+    Add-AleLog $Sync ('  已写入同意记录：{0}（匿名统计={1}，崩溃报告={2}，回答评分={3}）' -f `
+            $Plan.ConsentPath, $telemetry['usage_stats'], $telemetry['crash_reports'], $telemetry['model_feedback'])
+    Add-AleProgress $Sync ($Start + $Weight) '隐私选项已保存'
+}
+
+function Save-AleApiKey {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 i：保存 API Key'
+    if ($Plan.ApiKey -and $Plan.ApiKey.Trim()) {
+        $key = $Plan.ApiKey.Trim()
+        $parent = Split-Path -Parent $Plan.KeyPath
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Write-AleTextFile -Path $Plan.KeyPath -Text ($key + "`r`n")
+        Add-AleLog $Sync ('  已保存 API Key 到：{0}（内容不写入日志）' -f $Plan.KeyPath)
+    } else {
+        Add-AleLog $Sync '  未填写 API Key，已保留原有 key.txt（如有）；可稍后在 NVDA 设置里填写。'
+    }
+    Add-AleProgress $Sync ($Start + $Weight) 'API Key 已处理'
+}
+
+function Invoke-AleInstall {
+    param($Sync, $Options)
+    $script:AleLogFile = ''
+    Enable-AleTls
+    Add-AleLog $Sync '开始安装 Ale AI 助手。'
+    try {
+        $nvda = Find-AleNvda
+        if ($null -eq $nvda) {
+            throw '没有检测到 NVDA。请先安装 NVDA 2026.3 或更高版本，并启动一次。'
+        }
+        Add-AleLog $Sync ('已检测到 NVDA：{0}（来源：{1}）' -f $nvda.Path, $nvda.Source)
+        Add-AleLog $Sync ('安装目标：{0}' -f $Options.ConfigDir)
+        Add-AleLog $Sync ('PowerShell：{0}，64 位系统：{1}' -f $PSVersionTable.PSVersion, [Environment]::Is64BitOperatingSystem)
+
+        Install-AleDirs -Plan $Options -Sync $Sync -Start 0 -Weight 2
+        Install-AlePython -Plan $Options -Sync $Sync -Start 2 -Weight 8
+        Install-AleWheels -Plan $Options -Sync $Sync -Start 10 -Weight 20
+        Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
+        Install-AleServer -Plan $Options -Sync $Sync -Start 85 -Weight 2
+        Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 8
+        Update-AleConfig -Plan $Options -Sync $Sync -Start 95 -Weight 2
+        Write-AleConsent -Plan $Options -Sync $Sync -Start 97 -Weight 2
+        Save-AleApiKey -Plan $Options -Sync $Sync -Start 99 -Weight 1
+
+        Add-AleStatus $Sync '安装完成'
+        Add-AleLog $Sync '全部步骤已完成。'
+        Add-AleLog $Sync ('  插件目录：{0}' -f $Options.AddonTarget)
+        Add-AleLog $Sync ('  语音服务：{0}' -f $Options.SttDir)
+        Add-AleLog $Sync ('  配置文件：{0}' -f $Options.ConfigPath)
+        Add-AleLog $Sync ('  同意记录：{0}' -f $Options.ConsentPath)
+        Add-AleProgress $Sync 100 '安装完成'
+        $Sync.Success = $true
+    } catch [System.OperationCanceledException] {
+        $Sync.Success = $false
+        $Sync.Cancelled = $true
+        $Sync.Error = $_.Exception.Message
+        Add-AleLog $Sync ('安装已取消：{0}' -f $_.Exception.Message)
+    } catch {
+        $Sync.Success = $false
+        $Sync.Error = $_.Exception.Message
+        Add-AleLog $Sync ('安装失败：{0}' -f $_.Exception.Message)
+        Add-AleLog $Sync ('详细信息：{0}' -f $_.ScriptStackTrace)
+        try { Add-AleLog $Sync ('日志文件：{0}' -f $script:AleLogFile) } catch { }
+    } finally {
+        $Sync.Done = $true
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 预检（DryRun / Check）
+# ---------------------------------------------------------------------------
+
+$script:LicenseFallbackText = @'
+Ale AI 助手（NVDA 插件）使用协议与隐私说明
+
+一、软件说明
+Ale AI 助手是运行在 NVDA 屏幕阅读器中的 AI 助手插件，支持对话、控件树导航、
+屏幕截图、文件搜索，以及基于本机 Python 3.12 与 sherpa-onnx 的本地语音识别。
+插件本身不包含语音识别模型，模型与依赖在安装时下载到当前用户的 NVDA 配置目录。
+
+二、数据处理
+1. 语音识别在本机完成，录音与识别结果不会上传给安装程序作者。
+2. 只有在你主动提问或使用截图类工具时，截图与问题文本才会发送给你配置的模型服务商。
+3. API Key 保存在本机（%USERPROFILE%\.ale-ai\key.txt 或 NVDA 配置目录），不会写入日志。
+4. 安装程序只从 python.org、PyPI 和 Hugging Face（或镜像）下载运行时与模型文件。
+
+三、可选的信息收集（默认全部关闭）
+1. 匿名使用统计：只记录功能被使用的次数，不包含屏幕内容、语音、按键或对话文字。
+2. 崩溃报告：出错时上传错误堆栈和版本号，不包含截图、语音或文件内容。
+3. 回答质量评分：只上传“有用/无用”的评分和模型名，不包含问题和回答正文。
+
+四、你的权利
+你可以随时在设置里关闭任何一项，或撤回全部同意；不同意本协议可以退出安装，
+安装程序不会写入任何文件。
+
+五、第三方组件
+sherpa-onnx（Apache-2.0）、PyAudio（MIT）、NVDA 用户指南文本（GPLv2）。
+本插件为 NVDA 的衍生作品，按 GPLv2 或更高版本发布。
+
+六、免责声明
+本软件按“现状”提供。AI 生成的回答可能不准确，涉及重要信息时请自行核实。
+'@
+
+function Write-AleDry {
+    param([string]$Text = '')
+    Write-Host $Text
+    [void]$script:DryLines.Add($Text)
+}
+
+function Write-AleDryUrl {
+    param([string]$Label, [string]$Url, $Result, [string]$Kind = 'required')
+    if ($Result.Ok) {
+        $size = '大小未知'
+        if ($Result.Length -gt 0) { $size = Format-AleSize $Result.Length }
+        Write-AleDry ('  [正常] HTTP {0}  {1}  {2}' -f $Result.StatusCode, $size, $Url)
+        return $true
+    }
+    if ($Kind -eq 'required') {
+        $script:DryBlocking++
+        Write-AleDry ('  [失败] {0}：{1}（{2}）' -f $Label, $Url, $Result.Error)
+    } else {
+        $script:DryWarnings++
+        Write-AleDry ('  [警告] {0}：{1}（{2}）' -f $Label, $Url, $Result.Error)
+    }
+    return $false
+}
+
+function Invoke-AleDryRun {
+    param(
+        [string]$PayloadRoot,
+        [string]$Addon,
+        [string]$Server,
+        [string]$Python,
+        [string]$LogOutput,
+        [bool]$StrictMode
+    )
+    $script:DryLines = New-Object System.Collections.ArrayList
+    $script:DryBlocking = 0
+    $script:DryWarnings = 0
+
+    Write-AleDry 'Ale AI 助手安装程序：预检模式'
+    Write-AleDry '不会下载文件，也不会写入 %APPDATA%。'
+    Write-AleDry ''
+    Write-AleDry ('时间：{0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    Write-AleDry ('PowerShell：{0}，64 位系统：{1}，64 位进程：{2}' -f $PSVersionTable.PSVersion, [Environment]::Is64BitOperatingSystem, [Environment]::Is64BitProcess)
+    if (-not [Environment]::Is64BitOperatingSystem) {
+        $script:DryBlocking++
+        Write-AleDry '  [失败] 本安装程序只支持 64 位 Windows 10/11。'
+    }
+
+    Write-AleDry ''
+    Write-AleDry 'NVDA 检测（按顺序：%ProgramFiles%\NVDA、注册表 WOW6432Node、注册表 64 位）：'
+    $nvda = Find-AleNvda
+    if ($null -eq $nvda) {
+        $script:DryBlocking++
+        Write-AleDry '  [失败] 没有检测到 NVDA。'
+        Write-AleDry '  请安装 NVDA 2026.3 或更高版本，启动一次后重试。'
+    } else {
+        Write-AleDry ('  [正常] {0}（来源：{1}）' -f $nvda.Path, $nvda.Source)
+        $running = @(Get-Process -Name 'nvda' -ErrorAction SilentlyContinue).Count -gt 0
+        if ($running) {
+            Write-AleDry '  注意：NVDA 正在运行。安装会替换插件，需要重启 NVDA 后生效。'
+        }
+    }
+
+    Write-AleDry ''
+    Write-AleDry '安装包：'
+    $plan = New-AleInstallPlan -PayloadRoot $PayloadRoot -Addon $Addon -Server $Server -Python $Python
+    if (-not $plan.AddonSource -or -not (Test-Path -LiteralPath $plan.AddonSource -PathType Leaf)) {
+        $script:DryBlocking++
+        Write-AleDry '  [失败] 没有找到 .nvda-addon。请先运行 build.ps1 构建，或把 aleAI.nvda-addon 放在安装程序目录。'
+    } else {
+        $check = Test-AleAddonPackage -Path $plan.AddonSource
+        $size = Format-AleSize (Get-Item -LiteralPath $plan.AddonSource).Length
+        if ($check.Ok) {
+            Write-AleDry ('  [正常] {0}（{1}，{2} 个条目，manifest.ini 与插件入口正常）' -f $plan.AddonSource, $size, $check.Entries)
+        } else {
+            $script:DryBlocking++
+            Write-AleDry ('  [失败] {0}：{1}' -f $plan.AddonSource, $check.Error)
+        }
+    }
+    if (-not $plan.ServerSource -or -not (Test-Path -LiteralPath $plan.ServerSource -PathType Leaf)) {
+        $script:DryBlocking++
+        Write-AleDry '  [失败] 没有找到 server.py（语音服务脚本）。'
+    } else {
+        Write-AleDry ('  [正常] server.py：{0}（{1}）' -f $plan.ServerSource, (Format-AleSize (Get-Item -LiteralPath $plan.ServerSource).Length))
+    }
+    if (Test-Path -LiteralPath $plan.LicensePath -PathType Leaf) {
+        Write-AleDry ('  [正常] 协议文本：{0}（{1}）' -f $plan.LicensePath, (Format-AleSize (Get-Item -LiteralPath $plan.LicensePath).Length))
+    } else {
+        $script:DryWarnings++
+        Write-AleDry '  [警告] 没有找到 LICENSE.txt，将使用内置协议文本。'
+    }
+    $icon = Join-Path $plan.PayloadRoot 'aleai.ico'
+    if (-not (Test-Path -LiteralPath $icon)) {
+        $icon = Join-Path (Split-Path -Parent $plan.PayloadRoot) 'installer\assets\aleai.ico'
+    }
+    if (Test-Path -LiteralPath $icon -PathType Leaf) {
+        Write-AleDry ('  [正常] 图标：{0}' -f $icon)
+    } else {
+        Write-AleDry '  [提示] 没有图标文件，窗口使用默认图标。'
+    }
+
+    Write-AleDry ''
+    Write-AleDry '目标路径：'
+    foreach ($entry in @(
+            @{ Label = '配置目录'; Path = $plan.ConfigDir },
+            @{ Label = '语音依赖'; Path = $plan.VendorDir },
+            @{ Label = '语音模型'; Path = $plan.ModelDir },
+            @{ Label = 'Python'; Path = $plan.PythonDir },
+            @{ Label = '语音服务'; Path = $plan.ServerDest },
+            @{ Label = 'NVDA 插件'; Path = $plan.AddonTarget },
+            @{ Label = '配置文件'; Path = $plan.ConfigPath },
+            @{ Label = '同意记录'; Path = $plan.ConsentPath },
+            @{ Label = 'API Key'; Path = $plan.KeyPath })) {
+        Write-AleDry ('  {0}：{1}' -f $entry.Label, $entry.Path)
+    }
+    Write-AleDry ('  安装日志：{0}' -f $plan.LogFile)
+
+    Write-AleDry ''
+    try {
+        $root = [System.IO.Path]::GetPathRoot($plan.ConfigDir)
+        $drive = New-Object System.IO.DriveInfo($root)
+        $free = $drive.AvailableFreeSpace
+        Write-AleDry ('磁盘：{0} 可用 {1:N1} GB（预计需要约 0.75 GB）' -f $root, ($free / 1GB))
+        if ($free -lt 800MB) {
+            $script:DryWarnings++
+            Write-AleDry '  [警告] 可用空间可能不足 800 MB。'
+        }
+    } catch {
+        $script:DryWarnings++
+        Write-AleDry ('  [警告] 无法读取磁盘空间：{0}' -f $_.Exception.Message)
+    }
+
+    Write-AleDry ''
+    Write-AleDry ('代理：{0}' -f (Get-AleProxyDisplay))
+    $savedKey = Get-AleSavedKey
+    if ($savedKey) {
+        Write-AleDry ('API Key：已在 {0} 找到（长度 {1}，内容不显示）' -f $plan.KeyPath, $savedKey.Length)
+    } else {
+        Write-AleDry ('API Key：{0} 不存在，可在向导里填写或点“稍后填写”。' -f $plan.KeyPath)
+    }
+
+    Write-AleDry ''
+    Write-AleDry 'URL 检查（HEAD，失败时用 Range GET 兜底）：'
+    $pythonUrl = 'https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion
+    $pythonResult = Test-AleUrl -Url $pythonUrl -TimeoutSec 25
+    [void](Write-AleDryUrl -Label 'Python 3.12' -Url $pythonUrl -Result $pythonResult -Kind 'required')
+
+    $wheelPlan = @()
+    try {
+        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio'))
+        foreach ($wheel in $wheelPlan) {
+            if (-not $wheel.Ok) {
+                $script:DryBlocking++
+                Write-AleDry ('  [失败] {0}：{1}' -f $wheel.Name, $wheel.Error)
+                continue
+            }
+            $wheelResult = Test-AleUrl -Url $wheel.Url -TimeoutSec 25
+            if ($wheelResult.Ok) {
+                Write-AleDry ('  [正常] HTTP {0}  {1}  {2} {3}（{4}）' -f $wheelResult.StatusCode, (Format-AleSize $wheel.Size), $wheel.Name, $wheel.Version, $wheel.File)
+            } else {
+                $script:DryBlocking++
+                Write-AleDry ('  [失败] {0} wheel：{1}（{2}）' -f $wheel.Name, $wheel.Url, $wheelResult.Error)
+            }
+        }
+    } catch {
+        $script:DryBlocking++
+        Write-AleDry ('  [失败] 无法访问 PyPI JSON API：{0}' -f $_.Exception.Message)
+    }
+
+    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    $mirrorUrl = 'https://hf-mirror.com/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    foreach ($resource in @(
+            @{ Label = '模型 model.int8.onnx'; Primary = ($baseUrl + '/model.int8.onnx'); Mirror = ($mirrorUrl + '/model.int8.onnx'); Min = $script:MinModelBytes },
+            @{ Label = '词表 tokens.txt'; Primary = ($baseUrl + '/tokens.txt'); Mirror = ($mirrorUrl + '/tokens.txt'); Min = $script:MinTokensBytes })) {
+        $primary = Test-AleUrl -Url $resource.Primary -TimeoutSec 25
+        if ($primary.Ok) {
+            Write-AleDry ('  [正常] HTTP {0}  {1}  {2}' -f $primary.StatusCode, (Format-AleSize $primary.Length), $resource.Primary)
+            continue
+        }
+        Write-AleDry ('  [警告] Hugging Face 主地址不可达：{0}（{1}）' -f $resource.Primary, $primary.Error)
+        $script:DryWarnings++
+        $mirror = Test-AleUrl -Url $resource.Mirror -TimeoutSec 25
+        if ($mirror.Ok) {
+            Write-AleDry ('  [正常] 镜像可用：HTTP {0}  {1}  {2}' -f $mirror.StatusCode, (Format-AleSize $mirror.Length), $resource.Mirror)
+            if ($mirror.Length -gt 0 -and $mirror.Length -lt $resource.Min) {
+                $script:DryWarnings++
+                Write-AleDry '  [警告] 镜像返回的文件大小低于预期，下载时会再次校验。'
+            }
+        } else {
+            $script:DryBlocking++
+            Write-AleDry ('  [失败] 主地址与镜像都不可达：{0}' -f $resource.Mirror)
+        }
+    }
+
+    Write-AleDry ''
+    Write-AleDry '配置写入（保留 config.json 中的其他键）：'
+    Write-AleDry ('  voice.stt_provider = "local"')
+    Write-AleDry ('  voice.local_python = "{0}"' -f $plan.PythonExe)
+    Write-AleDry ('  voice.local_server = "{0}"' -f $plan.ServerDest)
+    if (Test-Path -LiteralPath $plan.ConfigPath -PathType Leaf) {
+        try {
+            $existing = ConvertTo-AleHashtable (ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($plan.ConfigPath, [System.Text.Encoding]::UTF8)))
+            $topKeys = @($existing.Keys).Count
+            $voiceState = '不存在'
+            if ($existing.ContainsKey('voice') -and $existing['voice'] -is [hashtable]) { $voiceState = '存在' }
+            Write-AleDry ('  现有配置文件：{0}（{1} 个顶层键，voice 段{2}；不会显示其中的密钥）' -f $plan.ConfigPath, $topKeys, $voiceState)
+        } catch {
+            $script:DryWarnings++
+            Write-AleDry ('  [警告] 现有 config.json 无法解析，正式安装时会先备份：{0}' -f $_.Exception.Message)
+        }
+    } else {
+        Write-AleDry '  现有配置文件：不存在，将创建最小配置。'
+    }
+
+    Write-AleDry ''
+    Write-AleDry '同意记录预览（实际值来自向导勾选，默认全部 false）：'
+    $consentPreview = [ordered]@{
+        version = 1
+        accepted_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        telemetry = [ordered]@{
+            usage_stats = $false
+            crash_reports = $false
+            model_feedback = $false
+        }
+    }
+    foreach ($line in @((ConvertTo-Json -InputObject $consentPreview -Depth 5) -split "`r?`n")) {
+        Write-AleDry ('  ' + $line)
+    }
+
+    Write-AleDry ''
+    $summary = '结论：检查全部通过，可以安装。'
+    $exitCode = 0
+    if ($script:DryBlocking -gt 0) {
+        $summary = ('结论：存在 {0} 个阻塞问题，暂时无法安装。' -f $script:DryBlocking)
+        $exitCode = 1
+    } elseif ($script:DryWarnings -gt 0) {
+        $summary = ('结论：可以安装，有 {0} 个警告（通常是网络地址不稳定，下载时会重试或改用镜像）。' -f $script:DryWarnings)
+        if ($StrictMode) { $exitCode = 1 }
+    }
+    Write-AleDry $summary
+    if ($LogOutput) {
+        try {
+            Write-AleTextFile -Path $LogOutput -Text (($script:DryLines -join "`r`n") + "`r`n")
+            Write-Host ('预检日志已写入：{0}' -f $LogOutput)
+        } catch {
+            Write-Host ('无法写入预检日志：{0}' -f $_.Exception.Message)
+        }
+    }
+    return $exitCode
+}
+
+if ($AsLibrary) { return }
+
+# ---------------------------------------------------------------------------
+# WPF 安装向导
+# ---------------------------------------------------------------------------
+
+$script:WizardXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Ale AI 助手安装程序"
+        Width="860" Height="660" MinWidth="720" MinHeight="560"
+        WindowStartupLocation="CenterScreen"
+        Background="#F5F7FA"
+        FontFamily="Microsoft YaHei UI" FontSize="14"
+        UseLayoutRounding="True" SnapsToDevicePixels="True"
+        AutomationProperties.Name="Ale AI 助手安装程序">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Background="#1F3A5F" Padding="28,20">
+      <StackPanel>
+        <TextBlock Text="Ale AI 助手" Foreground="#FFFFFF" FontSize="26" FontWeight="SemiBold"
+                   AutomationProperties.Name="Ale AI 助手"/>
+        <TextBlock x:Name="HeaderSubtitle" Text="安装程序" Foreground="#D8E2F0" FontSize="14" Margin="0,6,0,0"/>
+      </StackPanel>
+    </Border>
+    <Grid Grid.Row="1" Margin="32,22,32,22">
+      <Grid x:Name="PageWelcome" Visibility="Visible">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0">
+          <TextBlock Text="欢迎使用 Ale AI 助手" FontSize="22" FontWeight="SemiBold" Foreground="#1F3A5F"
+                     AutomationProperties.Name="欢迎使用 Ale AI 助手"/>
+          <TextBlock Margin="0,14,0,0" TextWrapping="Wrap" LineHeight="26"
+                     Text="Ale AI 助手是运行在 NVDA 里的 AI 助手，支持本地语音识别、控件树导航、屏幕截图与文件搜索。安装程序会准备本地语音服务，并安装 NVDA 插件。"/>
+          <Border Background="#FFFFFF" BorderBrush="#DCE2EA" BorderThickness="1" CornerRadius="8" Padding="18" Margin="0,20,0,0">
+            <StackPanel>
+              <TextBlock Text="环境检查" FontWeight="SemiBold" FontSize="16"/>
+              <TextBlock x:Name="NvdaStatusText" Margin="0,10,0,0" TextWrapping="Wrap"
+                         AutomationProperties.Name="NVDA 检测结果"/>
+              <TextBlock x:Name="DiskStatusText" Margin="0,8,0,0" TextWrapping="Wrap"
+                         AutomationProperties.Name="磁盘空间检查结果"/>
+              <TextBlock x:Name="ProxyStatusText" Margin="0,8,0,0" TextWrapping="Wrap"
+                         AutomationProperties.Name="代理设置检查结果"/>
+            </StackPanel>
+          </Border>
+          <TextBlock Margin="0,18,0,0" TextWrapping="Wrap" LineHeight="26"
+                     Text="安装只写入当前用户的 NVDA 配置目录，不需要管理员权限，也不会重启 NVDA。"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,20,0,0" LastChildFill="False">
+          <Button x:Name="BtnWelcomeClose" Content="退出" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="10,0,0,0" TabIndex="1" AutomationProperties.Name="退出安装"/>
+          <Button x:Name="BtnWelcomeNext" Content="下一步" Width="130" Height="38" DockPanel.Dock="Right"
+                  IsDefault="True" TabIndex="0" AutomationProperties.Name="下一步"/>
+        </DockPanel>
+      </Grid>
+
+      <Grid x:Name="PageLicense" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Grid.Row="0" Text="使用协议与隐私选项" FontSize="22" FontWeight="SemiBold" Foreground="#1F3A5F"
+                   AutomationProperties.Name="使用协议与隐私选项"/>
+        <TextBox x:Name="LicenseText" Grid.Row="1" Margin="0,14,0,0" IsReadOnly="True" AcceptsReturn="True"
+                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                 BorderBrush="#DCE2EA" Background="#FFFFFF" Padding="12" TabIndex="0"
+                 AutomationProperties.Name="使用协议内容"
+                 AutomationProperties.HelpText="使用方向键、PageDown 或鼠标滚轮阅读协议。"/>
+        <StackPanel Grid.Row="2" Margin="0,14,0,0">
+          <TextBlock Text="可选的信息收集（默认全部关闭）" FontWeight="SemiBold" FontSize="15"/>
+          <CheckBox x:Name="ChkUsage" Content="匿名使用统计" Margin="0,10,0,0" TabIndex="1"
+                    AutomationProperties.Name="匿名使用统计"
+                    AutomationProperties.HelpText="只记录功能被使用的次数，不包含屏幕内容、语音、按键或对话文字。"/>
+          <CheckBox x:Name="ChkCrash" Content="崩溃报告" Margin="0,8,0,0" TabIndex="2"
+                    AutomationProperties.Name="崩溃报告"
+                    AutomationProperties.HelpText="出错时上传错误堆栈和版本号，不包含截图、语音或文件内容。"/>
+          <CheckBox x:Name="ChkFeedback" Content="回答质量评分" Margin="0,8,0,0" TabIndex="3"
+                    AutomationProperties.Name="回答质量评分"
+                    AutomationProperties.HelpText="只上传有用或无用的评分和模型名，不包含问题和回答正文。"/>
+          <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#4A5568" LineHeight="24"
+                     Text="三项均为可选，默认不勾选；安装后可以随时在 NVDA 设置里修改或撤回。"/>
+        </StackPanel>
+        <CheckBox x:Name="ChkAgree" Grid.Row="3" Content="我已阅读并同意" Margin="0,16,0,0" FontWeight="SemiBold"
+                  TabIndex="4" AutomationProperties.Name="我已阅读并同意"
+                  AutomationProperties.HelpText="必须勾选才能继续安装。"/>
+        <DockPanel Grid.Row="4" Margin="0,18,0,0" LastChildFill="False">
+          <Button x:Name="BtnLicenseClose" Content="退出" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="10,0,0,0" TabIndex="7" AutomationProperties.Name="退出安装"/>
+          <Button x:Name="BtnLicenseNext" Content="下一步" Width="130" Height="38" DockPanel.Dock="Right"
+                  IsEnabled="False" TabIndex="6" AutomationProperties.Name="下一步"/>
+          <Button x:Name="BtnLicenseBack" Content="上一步" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="0,0,10,0" TabIndex="5" AutomationProperties.Name="上一步"/>
+        </DockPanel>
+      </Grid>
+
+      <Grid x:Name="PageKey" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0">
+          <TextBlock Text="API Key" FontSize="22" FontWeight="SemiBold" Foreground="#1F3A5F"
+                     AutomationProperties.Name="API Key"/>
+          <TextBlock Margin="0,14,0,0" TextWrapping="Wrap" LineHeight="26"
+                     Text="Ale AI 需要一个 OpenAI 兼容服务的 API Key。现在填写会保存到本机 %USERPROFILE%\.ale-ai\key.txt；也可以留空，稍后在 NVDA 设置里填写。"/>
+          <TextBlock Text="API Key（可留空）" Margin="0,20,0,6" FontWeight="SemiBold"/>
+          <TextBox x:Name="TxtApiKey" Height="38" VerticalContentAlignment="Center" Padding="8,0" TabIndex="0"
+                   AutomationProperties.Name="API Key"
+                   AutomationProperties.HelpText="粘贴 API Key，或勾选稍后填写。"/>
+          <CheckBox x:Name="ChkLater" Content="稍后填写" Margin="0,12,0,0" TabIndex="1"
+                    AutomationProperties.Name="稍后填写"
+                    AutomationProperties.HelpText="勾选后不保存 Key，安装完成后可在 NVDA 设置里填写。"/>
+          <Border Background="#FFFFFF" BorderBrush="#DCE2EA" BorderThickness="1" CornerRadius="8" Padding="16" Margin="0,20,0,0">
+            <StackPanel>
+              <TextBlock Text="密钥安全" FontWeight="SemiBold"/>
+              <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" LineHeight="24"
+                         Text="Key 只保存在本机，不会发送给安装程序作者，也不会写入日志。安装过程中只从 python.org、PyPI 和 Hugging Face（或镜像）下载运行时与模型。"/>
+            </StackPanel>
+          </Border>
+          <TextBlock x:Name="KeyHint" Margin="0,12,0,0" TextWrapping="Wrap" Foreground="#4A5568"
+                     AutomationProperties.Name="API Key 提示"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,18,0,0" LastChildFill="False">
+          <Button x:Name="BtnKeyClose" Content="退出" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="10,0,0,0" TabIndex="4" AutomationProperties.Name="退出安装"/>
+          <Button x:Name="BtnKeyStart" Content="开始安装" Width="130" Height="38" DockPanel.Dock="Right"
+                  IsDefault="True" TabIndex="3" AutomationProperties.Name="开始安装"/>
+          <Button x:Name="BtnKeyBack" Content="上一步" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="0,0,10,0" TabIndex="2" AutomationProperties.Name="上一步"/>
+        </DockPanel>
+      </Grid>
+
+      <Grid x:Name="PageProgress" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Grid.Row="0" Text="正在安装" FontSize="22" FontWeight="SemiBold" Foreground="#1F3A5F"
+                   AutomationProperties.Name="正在安装"/>
+        <TextBlock x:Name="ProgressStatus" Grid.Row="1" Margin="0,10,0,0" TextWrapping="Wrap"
+                   AutomationProperties.Name="安装状态" AutomationProperties.LiveSetting="Polite"/>
+        <ProgressBar x:Name="InstallProgress" Grid.Row="2" Height="22" Minimum="0" Maximum="100" Margin="0,14,0,0"
+                     AutomationProperties.Name="安装进度"/>
+        <Grid Grid.Row="3" Margin="0,16,0,0">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <TextBlock Grid.Row="0" Text="安装日志（可滚动阅读）" FontWeight="SemiBold" Margin="0,0,0,6"/>
+          <TextBox x:Name="LogBox" Grid.Row="1" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                   FontFamily="Consolas" FontSize="12" Background="#FFFFFF" BorderBrush="#DCE2EA" Padding="10"
+                   AutomationProperties.Name="安装日志"/>
+        </Grid>
+        <DockPanel Grid.Row="4" Margin="0,18,0,0" LastChildFill="False">
+          <Button x:Name="BtnCancel" Content="取消" Width="110" Height="38" DockPanel.Dock="Right"
+                  TabIndex="0" AutomationProperties.Name="取消安装"/>
+        </DockPanel>
+      </Grid>
+
+      <Grid x:Name="PageFinish" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0">
+          <TextBlock Text="安装完成" FontSize="22" FontWeight="SemiBold" Foreground="#1F3A5F"
+                     AutomationProperties.Name="安装完成"/>
+          <TextBlock x:Name="FinishText" Margin="0,16,0,0" TextWrapping="Wrap" LineHeight="26"
+                     AutomationProperties.Name="安装结果"/>
+          <Border Background="#FFFFFF" BorderBrush="#DCE2EA" BorderThickness="1" CornerRadius="8" Padding="16" Margin="0,20,0,0">
+            <StackPanel>
+              <TextBlock Text="下一步" FontWeight="SemiBold"/>
+              <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" LineHeight="26"
+                         Text="点击“启动 NVDA”。如果 NVDA 正在运行，安装程序会请求重启，以便加载新插件。首次使用时会显示使用协议。"/>
+            </StackPanel>
+          </Border>
+          <TextBlock x:Name="LaunchStatus" Margin="0,14,0,0" TextWrapping="Wrap" Foreground="#2F855A"
+                     AutomationProperties.Name="启动状态" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,18,0,0" LastChildFill="False">
+          <Button x:Name="BtnFinishClose" Content="关闭" Width="110" Height="38" DockPanel.Dock="Right"
+                  Margin="10,0,0,0" TabIndex="1" AutomationProperties.Name="关闭"/>
+          <Button x:Name="BtnLaunch" Content="启动 NVDA" Width="140" Height="38" DockPanel.Dock="Right"
+                  IsDefault="True" TabIndex="0" AutomationProperties.Name="启动 NVDA"/>
+        </DockPanel>
+      </Grid>
+
+      <Grid x:Name="PageError" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0">
+          <TextBlock x:Name="ErrorTitle" Text="无法继续安装" FontSize="22" FontWeight="SemiBold" Foreground="#9B2C2C"
+                     AutomationProperties.Name="错误标题"/>
+          <TextBlock x:Name="ErrorText" Margin="0,16,0,0" TextWrapping="Wrap" LineHeight="26"
+                     AutomationProperties.Name="错误信息"/>
+          <TextBlock x:Name="ErrorHint" Margin="0,14,0,0" TextWrapping="Wrap" LineHeight="24" Foreground="#4A5568"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,18,0,0" LastChildFill="False">
+          <Button x:Name="BtnErrorClose" Content="退出" Width="110" Height="38" DockPanel.Dock="Right"
+                  IsDefault="True" TabIndex="0" AutomationProperties.Name="退出"/>
+        </DockPanel>
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>
+'@
+
+function Raise-AleLiveRegion {
+    param($Element)
+    try {
+        $peer = [System.Windows.Automation.Peers.UIElementAutomationPeer]::FromElement($Element)
+        if ($null -eq $peer) {
+            $peer = [System.Windows.Automation.Peers.UIElementAutomationPeer]::CreatePeerForElement($Element)
+        }
+        if ($peer) {
+            $peer.RaiseAutomationEvent([System.Windows.Automation.Peers.AutomationEvents]::LiveRegionChanged)
+        }
+    } catch { }
+}
+
+function Show-AlePage {
+    param([string]$Name, [string]$Subtitle)
+    foreach ($key in $script:Pages.Keys) {
+        $script:Pages[$key].Visibility = [System.Windows.Visibility]::Collapsed
+    }
+    if (-not $script:Pages.ContainsKey($Name)) { throw ('未知页面：{0}' -f $Name) }
+    $script:Pages[$Name].Visibility = [System.Windows.Visibility]::Visible
+    $script:HeaderSubtitle.Text = $Subtitle
+    foreach ($key in $script:DefaultButtons.Keys) {
+        $button = $script:DefaultButtons[$key]
+        if ($button) { $button.IsDefault = $false }
+    }
+    $defaultButton = $script:DefaultButtons[$Name]
+    if ($defaultButton -and $defaultButton.IsEnabled) { $defaultButton.IsDefault = $true }
+    switch ($Name) {
+        'Welcome' { $script:BtnWelcomeNext.Focus() | Out-Null }
+        'License' { $script:LicenseText.Focus() | Out-Null }
+        'Key' { $script:TxtApiKey.Focus() | Out-Null }
+        'Progress' { $script:BtnCancel.Focus() | Out-Null }
+        'Finish' { $script:BtnLaunch.Focus() | Out-Null }
+        'Error' { $script:BtnErrorClose.Focus() | Out-Null }
+    }
+}
+
+function New-AleSyncState {
+    $queue = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+    return [hashtable]::Synchronized(@{
+        Queue = $queue
+        Done = $false
+        Success = $false
+        Cancelled = $false
+        Error = ''
+        Cancel = $false
+    })
+}
+
+function Start-AleInstallWorker {
+    param($Options, $Sync)
+    $workerScript = @'
+param($ScriptPath, $Sync, $Options)
+. $ScriptPath -AsLibrary
+Invoke-AleInstall -Sync $Sync -Options $Options
+'@
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.ApartmentState = [System.Threading.ApartmentState]::MTA
+    $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $runspace.Open()
+    $powerShell = [powershell]::Create()
+    $powerShell.Runspace = $runspace
+    [void]$powerShell.AddScript($workerScript).AddArgument($script:ScriptPath).AddArgument($Sync).AddArgument($Options)
+    $handle = $powerShell.BeginInvoke()
+    $script:Worker = @{ PS = $powerShell; Handle = $handle; Runspace = $runspace }
+}
+
+function Stop-AleWorker {
+    if (-not $script:Worker) { return }
+    try { $script:Worker.PS.Stop() } catch { }
+    try { $script:Worker.PS.Dispose() } catch { }
+    try { $script:Worker.Runspace.Close() } catch { }
+    try { $script:Worker.Runspace.Dispose() } catch { }
+    $script:Worker = $null
+}
+
+function Update-AleUi {
+    $sync = $script:Sync
+    if (-not $sync) { return }
+    $appendLog = $false
+    $processed = 0
+    while ($sync.Queue.Count -gt 0 -and $processed -lt 300) {
+        $item = $sync.Queue.Dequeue()
+        $processed++
+        switch ([string]$item.Kind) {
+            'log' {
+                $script:LogBox.AppendText([string]$item.Text + "`r`n")
+                $appendLog = $true
+            }
+            'progress' {
+                $script:InstallProgress.Value = [double]$item.Value
+                $script:ProgressStatus.Text = [string]$item.Text
+            }
+            'status' {
+                $script:ProgressStatus.Text = [string]$item.Text
+                Raise-AleLiveRegion $script:ProgressStatus
+            }
+        }
+    }
+    if ($appendLog) { $script:LogBox.ScrollToEnd() }
+    if ($sync.Done) {
+        $script:UiTimer.Stop()
+        Complete-AleInstallUi
+    }
+}
+
+function Complete-AleInstallUi {
+    $script:Installing = $false
+    $sync = $script:Sync
+    if ($sync.Success) {
+        $script:FinishText.Text = ("插件已安装到：`r`n{0}`r`n`r`n本地语音服务目录：`r`n{1}" -f $script:BasePlan.AddonTarget, $script:BasePlan.SttDir)
+        $script:BtnLaunch.IsEnabled = $true
+        Show-AlePage 'Finish' '安装完成'
+        $script:LaunchStatus.Text = ''
+        $script:InstallProgress.Value = 100
+    } elseif ($sync.Cancelled) {
+        $script:ErrorTitle.Text = '安装已取消'
+        $script:ErrorText.Text = '安装过程已停止。已写入的文件会保留；再次运行安装程序可以继续完成，已完成的步骤会自动跳过。'
+        $script:ErrorHint.Text = ('日志文件：{0}' -f $script:BasePlan.LogFile)
+        Show-AlePage 'Error' '安装已取消'
+    } else {
+        $script:ErrorTitle.Text = '安装失败'
+        $script:ErrorText.Text = [string]$sync.Error
+        $script:ErrorHint.Text = ("详细信息见日志文件：{0}`r`n修复问题后可以重新运行安装程序，已完成的步骤会自动跳过。" -f $script:BasePlan.LogFile)
+        Show-AlePage 'Error' '安装失败'
+    }
+    Stop-AleWorker
+}
+
+function Start-AleWizardInstall {
+    $telemetry = @{
+        usage_stats = [bool]($script:ChkUsage.IsChecked -eq $true)
+        crash_reports = [bool]($script:ChkCrash.IsChecked -eq $true)
+        model_feedback = [bool]($script:ChkFeedback.IsChecked -eq $true)
+    }
+    $key = ''
+    if (-not ($script:ChkLater.IsChecked -eq $true)) {
+        $key = [string]$script:TxtApiKey.Text
+        if ($key) { $key = $key.Trim() }
+    }
+    $options = @{}
+    foreach ($name in $script:BasePlan.Keys) { $options[$name] = $script:BasePlan[$name] }
+    $options['ApiKey'] = $key
+    $options['Telemetry'] = $telemetry
+
+    $script:Sync = New-AleSyncState
+    $script:Installing = $true
+    $script:InstallProgress.Value = 0
+    $script:LogBox.Clear()
+    $script:ProgressStatus.Text = '准备开始安装…'
+    Show-AlePage 'Progress' '第 4 步：正在安装'
+    Add-AleLog $script:Sync '安装程序已启动。'
+    try {
+        Start-AleInstallWorker -Options $options -Sync $script:Sync
+        $script:UiTimer.Start()
+    } catch {
+        $script:Installing = $false
+        $script:ErrorTitle.Text = '无法启动安装'
+        $script:ErrorText.Text = $_.Exception.Message
+        $script:ErrorHint.Text = '请关闭安装程序后重试。'
+        Show-AlePage 'Error' '无法启动安装'
+    }
+}
+
+function Start-AleWizard {
+    param(
+        [string]$PayloadRoot,
+        [string]$Addon,
+        [string]$Server,
+        [string]$Python
+    )
+    if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ('"{0}"' -f $script:ScriptPath))
+        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Wait -PassThru
+        exit $process.ExitCode
+    }
+
+    foreach ($assembly in @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml', 'UIAutomationProvider', 'UIAutomationTypes')) {
+        Add-Type -AssemblyName $assembly -ErrorAction Stop
+    }
+    try {
+        Add-Type -Namespace AleNative -Name Dpi -MemberDefinition @'
+[DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@ -ErrorAction Stop
+    } catch { }
+
+    $script:BasePlan = New-AleInstallPlan -PayloadRoot $PayloadRoot -Addon $Addon -Server $Server -Python $Python
+    $script:Nvda = Find-AleNvda
+    $script:NvdaPath = ''
+    if ($script:Nvda) { $script:NvdaPath = $script:Nvda.Path }
+
+    $reader = $null
+    try {
+        $xml = New-Object System.Xml.XmlDocument
+        $xml.LoadXml($script:WizardXaml)
+        $reader = New-Object System.Xml.XmlNodeReader($xml)
+        $script:Window = [System.Windows.Markup.XamlReader]::Load($reader)
+    } catch {
+        [System.Windows.MessageBox]::Show(('无法加载安装界面：{0}' -f $_.Exception.Message), $script:AppTitle) | Out-Null
+        exit 1
+    } finally {
+        if ($reader) { $reader.Close() }
+    }
+
+    try { [AleNative.Dpi]::SetProcessDpiAwareness(2) | Out-Null } catch { }
+    try { [AleNative.Dpi]::SetProcessDPIAware() | Out-Null } catch { }
+
+    $script:HeaderSubtitle = $script:Window.FindName('HeaderSubtitle')
+    $script:Pages = @{
+        Welcome = $script:Window.FindName('PageWelcome')
+        License = $script:Window.FindName('PageLicense')
+        Key = $script:Window.FindName('PageKey')
+        Progress = $script:Window.FindName('PageProgress')
+        Finish = $script:Window.FindName('PageFinish')
+        Error = $script:Window.FindName('PageError')
+    }
+    foreach ($name in @(
+            'BtnWelcomeNext', 'BtnWelcomeClose',
+            'BtnLicenseBack', 'BtnLicenseNext', 'BtnLicenseClose',
+            'BtnKeyBack', 'BtnKeyStart', 'BtnKeyClose',
+            'BtnCancel', 'BtnLaunch', 'BtnFinishClose', 'BtnErrorClose',
+            'ChkUsage', 'ChkCrash', 'ChkFeedback', 'ChkAgree', 'ChkLater',
+            'LicenseText', 'TxtApiKey', 'KeyHint',
+            'NvdaStatusText', 'DiskStatusText', 'ProxyStatusText',
+            'ProgressStatus', 'InstallProgress', 'LogBox',
+            'FinishText', 'LaunchStatus',
+            'ErrorTitle', 'ErrorText', 'ErrorHint')) {
+        Set-Variable -Name $name -Value ($script:Window.FindName($name)) -Scope Script
+    }
+    $script:DefaultButtons = @{
+        Welcome = $script:BtnWelcomeNext
+        License = $script:BtnLicenseNext
+        Key = $script:BtnKeyStart
+        Progress = $null
+        Finish = $script:BtnLaunch
+        Error = $script:BtnErrorClose
+    }
+
+    $iconPath = Join-Path $script:BasePlan.PayloadRoot 'aleai.ico'
+    if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
+        $iconPath = Join-Path $PSScriptRoot 'assets\aleai.ico'
+    }
+    if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+        try {
+            $script:Window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object System.Uri($iconPath)))
+        } catch { }
+    }
+
+    $script:UiTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:UiTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+    $script:UiTimer.Add_Tick({ Update-AleUi })
+
+    $script:BtnWelcomeNext.Add_Click({ Show-AlePage 'License' '第 2 步：使用协议与隐私选项' })
+    $script:BtnWelcomeClose.Add_Click({ $script:Window.Close() })
+    $script:BtnLicenseBack.Add_Click({ Show-AlePage 'Welcome' '第 1 步：欢迎' })
+    $script:BtnLicenseClose.Add_Click({ $script:Window.Close() })
+    $script:BtnLicenseNext.Add_Click({ Show-AlePage 'Key' '第 3 步：API Key' })
+    $script:ChkAgree.Add_Checked({
+            $script:BtnLicenseNext.IsEnabled = $true
+            $script:BtnLicenseNext.IsDefault = $true
+        })
+    $script:ChkAgree.Add_Unchecked({
+            $script:BtnLicenseNext.IsEnabled = $false
+            $script:BtnLicenseNext.IsDefault = $false
+        })
+    $script:ChkLater.Add_Checked({ $script:TxtApiKey.IsEnabled = $false })
+    $script:ChkLater.Add_Unchecked({ $script:TxtApiKey.IsEnabled = $true })
+    $script:BtnKeyBack.Add_Click({ Show-AlePage 'License' '第 2 步：使用协议与隐私选项' })
+    $script:BtnKeyClose.Add_Click({ $script:Window.Close() })
+    $script:BtnKeyStart.Add_Click({ Start-AleWizardInstall })
+    $script:BtnCancel.Add_Click({
+            if ($script:Sync -and -not $script:Sync.Done) {
+                $script:Sync.Cancel = $true
+                $script:BtnCancel.IsEnabled = $false
+                $script:ProgressStatus.Text = '正在取消，请稍候…'
+                Raise-AleLiveRegion $script:ProgressStatus
+            }
+        })
+    $script:BtnFinishClose.Add_Click({ $script:Window.Close() })
+    $script:BtnErrorClose.Add_Click({ $script:Window.Close() })
+    $script:BtnLaunch.Add_Click({
+            try {
+                $running = @(Get-Process -Name 'nvda' -ErrorAction SilentlyContinue).Count -gt 0
+                if ($running) {
+                    Start-Process -FilePath $script:NvdaPath -ArgumentList '-r' | Out-Null
+                    $message = 'NVDA 正在运行，已请求重启以加载 Ale AI 助手。'
+                } else {
+                    Start-Process -FilePath $script:NvdaPath | Out-Null
+                    $message = '已启动 NVDA。'
+                }
+                $script:BtnLaunch.IsEnabled = $false
+                $script:LaunchStatus.Text = $message
+                Raise-AleLiveRegion $script:LaunchStatus
+            } catch {
+                $script:LaunchStatus.Text = ('无法启动 NVDA：{0}。请手动启动。' -f $_.Exception.Message)
+                Raise-AleLiveRegion $script:LaunchStatus
+            }
+        })
+    $script:Window.Add_Closing({
+            param($sender, $eventArgs)
+            if ($script:Installing -and $script:Sync -and -not $script:Sync.Done) {
+                $eventArgs.Cancel = $true
+                $script:ProgressStatus.Text = '安装正在进行。请先点击“取消”，等待停止后再关闭窗口。'
+                Raise-AleLiveRegion $script:ProgressStatus
+            }
+        })
+
+    $script:LicenseText.Text = Get-AleLicenseText -PayloadRoot $script:BasePlan.PayloadRoot
+    $script:LicenseText.CaretIndex = 0
+    $savedKey = Get-AleSavedKey
+    if ($savedKey) {
+        $script:TxtApiKey.Text = $savedKey
+        $script:KeyHint.Text = '已从 %USERPROFILE%\.ale-ai\key.txt 读取 Key。'
+    } else {
+        $script:KeyHint.Text = '没有找到已保存的 Key，可以留空并勾选“稍后填写”。'
+    }
+
+    if ($null -eq $script:Nvda) {
+        $script:ErrorTitle.Text = '无法继续安装'
+        $script:ErrorText.Text = '没有检测到 NVDA。安装程序没有修改任何文件。'
+        $script:ErrorHint.Text = ("已检查：`r`n%ProgramFiles%\NVDA\nvda.exe`r`nHKLM:\SOFTWARE\WOW6432Node\NVDA InstallDir`r`nHKLM:\SOFTWARE\NVDA InstallDir`r`n`r`n请先安装 NVDA 2026.3 或更高版本，启动一次后再运行安装程序。")
+        Show-AlePage 'Error' '无法继续'
+    } else {
+        $script:NvdaStatusText.Text = ('已检测到 NVDA：{0}（来源：{1}）' -f $script:Nvda.Path, $script:Nvda.Source)
+        try {
+            $driveRoot = [System.IO.Path]::GetPathRoot($script:BasePlan.ConfigDir)
+            $drive = New-Object System.IO.DriveInfo($driveRoot)
+            $free = $drive.AvailableFreeSpace
+            $freeText = '{0:N1} GB' -f ($free / 1GB)
+            $script:DiskStatusText.Text = ('磁盘可用空间：{0}（预计需要约 0.75 GB）' -f $freeText)
+            if ($free -lt 800MB) {
+                $script:DiskStatusText.Text = $script:DiskStatusText.Text + '。空间可能不足。'
+            }
+        } catch {
+            $script:DiskStatusText.Text = '无法读取磁盘可用空间。'
+        }
+        $proxyRaw = Get-AleProxyRaw -Url 'https://example.com'
+        if ($proxyRaw) {
+            $script:ProxyStatusText.Text = '已检测到 HTTPS_PROXY，下载时会使用该代理。'
+        } else {
+            $script:ProxyStatusText.Text = '未设置 HTTP_PROXY/HTTPS_PROXY，将使用系统默认网络设置。'
+        }
+        Show-AlePage 'Welcome' '第 1 步：欢迎'
+    }
+
+    # 在 IExpress 解压目录中运行时隐藏控制台窗口；手动运行时保留，方便排错。
+    if ($script:BasePlan.PayloadRoot -match '(?i)\\Temp\\IXP[0-9A-F]+\.TMP$') {
+        try {
+            $console = [AleNative.Dpi]::GetConsoleWindow()
+            if ($console -ne [IntPtr]::Zero) { [AleNative.Dpi]::ShowWindow($console, 0) | Out-Null }
+        } catch { }
+    }
+
+    try {
+        $script:Window.ShowDialog() | Out-Null
+    } finally {
+        if ($script:UiTimer) { $script:UiTimer.Stop() }
+        if ($script:Sync -and -not $script:Sync.Done) { $script:Sync.Cancel = $true }
+        Stop-AleWorker
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+Enable-AleTls
+
+$script:PayloadRoot = $PayloadDir
+if (-not $script:PayloadRoot) { $script:PayloadRoot = Get-AleScriptRoot }
+
+if ($DryRun -or $Check) {
+    $exitCode = Invoke-AleDryRun -PayloadRoot $script:PayloadRoot -Addon $AddonPath -Server $ServerPath `
+        -Python $PythonVersion -LogOutput $LogPath -StrictMode ([bool]$Strict)
+    exit $exitCode
+}
+
+Start-AleWizard -PayloadRoot $script:PayloadRoot -Addon $AddonPath -Server $ServerPath -Python $PythonVersion

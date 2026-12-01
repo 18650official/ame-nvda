@@ -10,3 +10,6 @@ stt/models/
 stt/tmp/
 stt/crate-cache/
 voice-debug*.wav
+installer/AleAI-Setup.exe
+installer/AleAI-TestCopy.exe
+installer/build/

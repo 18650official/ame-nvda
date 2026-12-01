@@ -612,7 +612,14 @@ function Resolve-AleWheelPlan {
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
         try {
-            $json = Get-AleJson -Url ('https://pypi.org/pypi/{0}/json' -f [Uri]::EscapeDataString($item.Name))
+            $json = $null
+            foreach ($pypiBase in @('https://pypi.tuna.tsinghua.edu.cn/pypi', 'https://pypi.org/pypi')) {
+                try {
+                    $json = Get-AleJson -Url ('{0}/{1}/json' -f $pypiBase, [Uri]::EscapeDataString($item.Name))
+                    break
+                } catch { }
+            }
+            if (-not $json) { throw 'PyPI 元数据不可用' }
         } catch {
             [void]$result.Add([pscustomobject]@{
                 Name = $item.Name
@@ -648,6 +655,7 @@ function Resolve-AleWheelPlan {
                 Version = $version
                 File = [string]$wheel.filename
                 Url = [string]$wheel.url
+                MirrorUrl = ([string]$wheel.url -replace '^https://files\.pythonhosted\.org', 'https://pypi.tuna.tsinghua.edu.cn')
                 Size = [long]$wheel.size
                 Ok = $true
                 Error = ''
@@ -759,7 +767,10 @@ function Test-AleWheelsInstalled {
 function Install-AlePython {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
     Add-AleStatus $Sync '步骤 b：准备 Python 3.12 运行环境'
-    $pythonUrl = 'https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion
+    $pythonUrls = @(
+        ('https://registry.npmmirror.com/-/binary/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion),
+        ('https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion)
+    )
     if ((Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf) -and
         (Test-Path -LiteralPath (Join-Path $Plan.PythonDir 'python312.zip') -PathType Leaf)) {
         Add-AleLog $Sync ('  已存在 Python：{0}，跳过下载与解压。' -f $Plan.PythonExe)
@@ -768,9 +779,9 @@ function Install-AlePython {
     }
     $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ('aleai-python-' + [guid]::NewGuid().ToString('N') + '.zip')
     try {
-        Add-AleLog $Sync ('  下载：{0}' -f $pythonUrl)
-        Invoke-AleDownload -Url $pythonUrl -Destination $tempZip -Label 'Python 3.12 嵌入式包' `
-            -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.8) -Attempts 3
+        Add-AleLog $Sync '  下载 Python（优先 npmmirror，失败回退 python.org）'
+        [void](Invoke-AleDownloadFromUrls -Urls $pythonUrls -Destination $tempZip -Label 'Python 3.12 嵌入式包' `
+            -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.8) -Attempts 3)
         Add-AleStatus $Sync '步骤 b：解压 Python 3.12'
         if (Test-Path -LiteralPath $Plan.PythonDir) {
             Remove-Item -LiteralPath $Plan.PythonDir -Recurse -Force
@@ -815,8 +826,8 @@ function Install-AleWheels {
             $span = $Weight / [double]$wheels.Count
             $base = $Start + $span * $index
             Add-AleLog $Sync ('  下载 {0} {1}：{2}' -f $wheel.Name, $wheel.Version, $wheel.File)
-            Invoke-AleDownload -Url $wheel.Url -Destination $file -Label ($wheel.Name + ' wheel') `
-                -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3
+            Invoke-AleDownloadFromUrls -Urls @($wheel.MirrorUrl, $wheel.Url) -Destination $file -Label ($wheel.Name + ' wheel') `
+                -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3 | Out-Null
             Add-AleLog $Sync ('  解压 {0}' -f $wheel.File)
             Expand-AleZip -Path $file -Destination $Plan.VendorDir -Sync $Sync
             Add-AleProgress $Sync ($base + $span) ($wheel.Name + ' 已安装')
@@ -866,10 +877,10 @@ function Install-AleModel {
     if (-not (Test-Path -LiteralPath $Plan.ModelDir)) {
         New-Item -ItemType Directory -Path $Plan.ModelDir -Force | Out-Null
     }
-    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
     $mirrorUrl = 'https://hf-mirror.com/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
-    $modelUrls = @(($baseUrl + '/model.int8.onnx'), ($mirrorUrl + '/model.int8.onnx'))
-    $tokensUrls = @(($baseUrl + '/tokens.txt'), ($mirrorUrl + '/tokens.txt'))
+    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    $modelUrls = @(($mirrorUrl + '/model.int8.onnx'), ($baseUrl + '/model.int8.onnx'))
+    $tokensUrls = @(($mirrorUrl + '/tokens.txt'), ($baseUrl + '/tokens.txt'))
 
     $usedModelUrl = Invoke-AleDownloadFromUrls -Urls $modelUrls `
         -Destination (Join-Path $Plan.ModelDir 'model.int8.onnx') -Label 'SenseVoice 模型' `
@@ -1086,7 +1097,7 @@ Ale AI 助手是运行在 NVDA 屏幕阅读器中的 AI 助手插件，支持对
 1. 语音识别在本机完成，录音与识别结果不会上传给安装程序作者。
 2. 只有在你主动提问或使用截图类工具时，截图与问题文本才会发送给你配置的模型服务商。
 3. API Key 保存在本机（%USERPROFILE%\.ale-ai\key.txt 或 NVDA 配置目录），不会写入日志。
-4. 安装程序只从 python.org、PyPI 和 Hugging Face（或镜像）下载运行时与模型文件。
+4. 安装程序优先从国内镜像（npmmirror、清华 PyPI、hf-mirror）下载运行时与模型文件，失败时才回退到官方源。
 
 三、可选的信息收集（默认全部关闭）
 1. 匿名使用统计：只记录功能被使用的次数，不包含屏幕内容、语音、按键或对话文字。
@@ -1247,9 +1258,11 @@ function Invoke-AleDryRun {
 
     Write-AleDry ''
     Write-AleDry 'URL 检查（HEAD，失败时用 Range GET 兜底）：'
-    $pythonUrl = 'https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion
-    $pythonResult = Test-AleUrl -Url $pythonUrl -TimeoutSec 25
-    [void](Write-AleDryUrl -Label 'Python 3.12' -Url $pythonUrl -Result $pythonResult -Kind 'required')
+    $pythonUrls = @(
+        ('https://registry.npmmirror.com/-/binary/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion),
+        ('https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion)
+    )
+    foreach ($u in $pythonUrls) { $r = Test-AleUrl -Url $u -TimeoutSec 25; [void](Write-AleDryUrl -Label 'Python 3.12' -Url $u -Result $r -Kind 'required') }
 
     $wheelPlan = @()
     try {
@@ -1273,8 +1286,8 @@ function Invoke-AleDryRun {
         Write-AleDry ('  [失败] 无法访问 PyPI JSON API：{0}' -f $_.Exception.Message)
     }
 
-    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
     $mirrorUrl = 'https://hf-mirror.com/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
+    $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
     foreach ($resource in @(
             @{ Label = '模型 model.int8.onnx'; Primary = ($baseUrl + '/model.int8.onnx'); Mirror = ($mirrorUrl + '/model.int8.onnx'); Min = $script:MinModelBytes },
             @{ Label = '词表 tokens.txt'; Primary = ($baseUrl + '/tokens.txt'); Mirror = ($mirrorUrl + '/tokens.txt'); Min = $script:MinTokensBytes })) {

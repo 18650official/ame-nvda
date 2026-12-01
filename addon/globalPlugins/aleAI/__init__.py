@@ -713,9 +713,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 budget_hit = False
                 action_images = []
                 penalty_pending = False
+                time_up = False
                 for call in result.tool_calls:
                     if self.cancel.is_set():
                         raise Cancelled()
+                    if time.monotonic() > deadline:
+                        time_up = True
+                    if time_up:
+                        note = '{"ok": false, "error": "时间到，未执行"}'
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "name": call.name,
+                                "content": note,
+                            }
+                        )
+                        self.context.add_tool(call.name, note, call.id)
+                        continue
                     if wrapup_mode and call.name in MUTATING_TOOLS:
                         note = '{"ok": false, "error": "时间不足，已跳过"}'
                         messages.append(
@@ -801,6 +816,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         )
                 if penalty_pending:
                     messages.append({"role": "user", "content": SCENE_PENALTY_MESSAGE})
+                if time_up:
+                    self.log_event("deadline_skip_tools")
+                    final = self._farewell()
+                    break
                 if action_images:
                     content = [{"type": "text", "text": "操作过程截图（按时间顺序）"}]
                     for shot in action_images:
@@ -856,6 +875,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.say(message)
             self.earcon("error")
         finally:
+            self._release_input()
             self.busy = False
             if self.window is not None:
                 wx.CallAfter(self.window.set_busy, False)
@@ -910,6 +930,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception:
             pass
+
+    def _release_input(self) -> None:
+        import actions
+
+        try:
+            released = actions.release_all_input()
+            self.log_event("release_input", released=released)
+        except Exception as exc:
+            self.log_event("release_input_failed", error=str(exc)[:200])
 
     def _farewell(self) -> str:
         shot = None

@@ -170,6 +170,41 @@ def _button_flags(button: str) -> tuple[int, int]:
     }.get(str(button).lower(), (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
 
 
+
+_HELD_KEYS: set[int] = set()
+
+
+def release_all_input() -> list[str]:
+    """强制释放所有可能按下的鼠标键和键盘键，返回释放了哪些。"""
+    released: list[str] = []
+    for name, down, up in (
+        ("left", MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        ("right", MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        ("middle", MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    ):
+        try:
+            _mouse(0, 0, up)
+            released.append("mouse:" + name)
+        except Exception:
+            pass
+    for vk in list(_HELD_KEYS):
+        try:
+            _key_event(vk, KEYEVENTF_KEYUP)
+            released.append("key:" + str(vk))
+        except Exception:
+            pass
+    _HELD_KEYS.clear()
+    for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C, 0x2D):
+        try:
+            _key_event(vk, KEYEVENTF_KEYUP)
+        except Exception:
+            pass
+    try:
+        ctypes.windll.user32.BlockInput(False)
+    except Exception:
+        pass
+    return released
+
 def mouse_click(x: int, y: int, button: str = "left", count: int = 1, hold_ms: int = 0) -> None:
     """在屏幕坐标点击。count 为 1/2/3 表示单击/双击/三连击，hold_ms 是每次按住的时长。"""
     count = int(count)
@@ -181,13 +216,16 @@ def mouse_click(x: int, y: int, button: str = "left", count: int = 1, hold_ms: i
     move_mouse(int(x), int(y))
     time.sleep(0.03)
     down, up = _button_flags(button)
-    for index in range(count):
-        _mouse(0, 0, down)
-        if hold_ms:
-            time.sleep(hold_ms / 1000.0)
+    try:
+        for index in range(count):
+            _mouse(0, 0, down)
+            if hold_ms:
+                time.sleep(hold_ms / 1000.0)
+            _mouse(0, 0, up)
+            if index + 1 < count:
+                time.sleep(0.06)
+    finally:
         _mouse(0, 0, up)
-        if index + 1 < count:
-            time.sleep(0.06)
 
 
 def click(x: int, y: int, button: str = "left", double: bool = False) -> None:

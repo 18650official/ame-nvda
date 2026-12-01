@@ -110,6 +110,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },    {
         "type": "function",
         "function": {
+            "name": "think",
+            "description": "停下来用一句话写下当前判断：卡在哪、下一步怎么做。不超过 5 秒，结果会记录到本地 thinking.jsonl。",
+            "parameters": {
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+                "required": ["note"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "find_node",
             "description": "在前台窗口的控件树里按名称/值/描述查找控件，返回候选和路径。",
             "parameters": {
@@ -520,6 +532,13 @@ class ToolRunner:
             if line.strip()
         ]
         return {"source": "windows", "count": len(files), "files": files}
+    def tool_think(self, args: dict[str, Any]) -> Any:
+        note = str(args.get("note", "")).strip()
+        if not note:
+            raise RuntimeError("think 内容为空")
+        self.plugin.record_thought(note)
+        return {"ok": True, "recorded": note[:200]}
+
     def tool_click(self, args: dict[str, Any]) -> Any:
         x = int(args.get("x", 0))
         y = int(args.get("y", 0))

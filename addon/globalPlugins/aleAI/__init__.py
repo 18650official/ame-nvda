@@ -127,6 +127,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.policy = policy.ScreenshotPolicy(self.settings)
         self._recording = False
         self.pending_command = None
+        self.thoughts: list[dict] = []
+        self._thought_hint = False
         self._voice_stop = threading.Event()
         threading.Thread(target=self._start_stt_server, daemon=True).start()
 
@@ -548,16 +550,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.policy.reset_turn(_user_text)
         try:
             messages = self.context.api_messages(self.system_prompt)
-            max_steps = int(self.settings.behavior.get("max_steps", 40))
+            max_steps = max(80, int(self.settings.behavior.get("max_steps", 80)))
             budget = float(self.settings.behavior.get("tool_budget_seconds", 70))
             wrapup = float(self.settings.behavior.get("wrapup_seconds", 20))
             started = time.monotonic()
             deadline = started + budget
             soft_deadline = deadline - wrapup
             wrapup_mode = False
+            self._thought_hint = False
             for _step in range(max_steps):
                 if self.cancel.is_set():
                     raise Cancelled()
+                if not self._thought_hint and (_step >= 15 or time.monotonic() - started > 30):
+                    self._thought_hint = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "已经超过 30 秒或 15 步，请先调用 think 写一句判断，再继续。",
+                        }
+                    )
                 if time.monotonic() > deadline:
                     final = self._farewell()
                     break
@@ -666,7 +677,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     break
                 continue
             if not final:
-                final = "这轮工具调用有点多，我先停一下。你可以把要求说得更具体一点。"
+                final = self._farewell()
             if self.cancel.is_set():
                 raise Cancelled()
             self.last_answer = final
@@ -737,6 +748,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if len(brief) > 24:
             brief = brief[:24]
         return brief
+    def record_thought(self, note: str) -> None:
+        import time as _time
+
+        entry = {"ts": _time.strftime("%Y-%m-%d %H:%M:%S"), "note": note[:300]}
+        self.thoughts.append(entry)
+        try:
+            path = self.settings.config_dir / "thinking.jsonl"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
     def _farewell(self) -> str:
         shot = None
         tree_text = ""
@@ -897,6 +920,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         finally:
             self._recording = False
         self.pending_command = None
+        self.thoughts: list[dict] = []
+        self._thought_hint = False
 
     # ------------------------------------------------------------------
     # 设置

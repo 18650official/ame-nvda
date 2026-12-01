@@ -28,9 +28,9 @@ DEFAULTS: dict[str, Any] = {
         "proxy": "",
     },
     "context": {
-        "budget_tokens": 60000,
+        "budget_tokens": 48000,
         "compress_at": 0.8,
-        "target": 0.2,
+        "target": 0.25,
         "retention_days": 30,
         "archive_dir": "",
         "persist": True,
@@ -51,7 +51,7 @@ DEFAULTS: dict[str, Any] = {
         "min_record_ms": 4000,
         "local_python": "",
         "local_server": "",
-        "max_seconds": 20,
+        "max_seconds": 30,
         "silence_ms": 4000,
         "start_timeout": 12,
         "auto_send": False,
@@ -143,6 +143,49 @@ class Settings:
             self.data = copy.deepcopy(DEFAULTS)
             return
         self.data = _deep_merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+        self._normalize()
+
+    def _normalize(self) -> None:
+        changed = False
+        api = self.data.setdefault("api", {})
+        try:
+            if int(api.get("max_tokens", 0)) < 2000:
+                api["max_tokens"] = 2000
+                changed = True
+        except Exception:
+            api["max_tokens"] = 2000
+            changed = True
+        ctx = self.data.setdefault("context", {})
+        try:
+            if int(ctx.get("budget_tokens", 0)) > 48000 or int(ctx.get("budget_tokens", 0)) <= 0:
+                ctx["budget_tokens"] = 48000
+                changed = True
+        except Exception:
+            ctx["budget_tokens"] = 48000
+            changed = True
+        try:
+            if float(ctx.get("target", 0)) < 0.25:
+                ctx["target"] = 0.25
+                changed = True
+        except Exception:
+            ctx["target"] = 0.25
+            changed = True
+        tools = self.data.setdefault("tools", {})
+        if not tools.get("everything_enabled"):
+            for candidate in (
+                r"C:\Program Files\Everything\es.exe",
+                r"C:\Program Files (x86)\Everything\es.exe",
+            ):
+                if Path(candidate).is_file():
+                    tools["everything_enabled"] = True
+                    tools["everything_path"] = candidate
+                    changed = True
+                    break
+        if changed:
+            try:
+                self.save()
+            except Exception:
+                pass
 
     def save(self) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)

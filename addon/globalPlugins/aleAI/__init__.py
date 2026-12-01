@@ -154,7 +154,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             timeout=int(settings.api.get("timeout", 90)),
             proxy=str(settings.api.get("proxy", "")),
             temperature=float(settings.api.get("temperature", 0.2)),
-            max_tokens=max(1500, int(settings.api.get("max_tokens", 1200))),
+            max_tokens=max(2000, int(settings.api.get("max_tokens", 2000))),
         )
 
     def call_main(self, func: Callable[[], Any], timeout: float = 15.0) -> Any:

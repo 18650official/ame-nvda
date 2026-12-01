@@ -153,6 +153,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.policy = policy.ScreenshotPolicy(self.settings)
         self._recording = False
         self.pending_command = None
+        self.settings_window = None
         self.history: list[str] = self._load_history()
         self.thoughts: list[dict] = []
         self._thought_hint = False
@@ -1114,16 +1115,37 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def script_settings(self, gesture: Any) -> None:
         import gui
 
+        if getattr(self, "settings_window", None) is not None:
+            try:
+                self.settings_window.Raise()
+                self.settings_window.SetFocus()
+            except Exception:
+                self.settings_window = None
+            return
         main = gui.mainFrame
-        # 必须 prePopup/postPopup，否则 NVDA 的焦点跟踪、朗读和高亮会在模态对话框期间停摆。
         main.prePopup()
-        dialog = SettingsDialog(main, self.settings, on_test=self._test_settings)
         try:
-            if dialog.ShowModal() == wx.ID_OK:
-                self.apply_settings()
-        finally:
-            dialog.Destroy()
+            dialog = SettingsDialog(
+                main,
+                self.settings,
+                on_test=self._test_settings,
+                on_saved=self.apply_settings,
+            )
+        except Exception as exc:
+            log.error("Ale AI: 设置窗口创建失败：%s", exc)
             main.postPopup()
+            ui.message("设置窗口打不开，详情见日志")
+            return
+        main.postPopup()
+        self.settings_window = dialog
+
+        def _closed(event: wx.CloseEvent) -> None:
+            self.settings_window = None
+            event.Skip()
+
+        dialog.Bind(wx.EVT_CLOSE, _closed)
+        dialog.Show()
+        dialog.Raise()
 
     @scriptHandler.script(description="打开 Ale AI 对话窗口", category="Ale AI")
     def script_chat(self, gesture: Any) -> None:

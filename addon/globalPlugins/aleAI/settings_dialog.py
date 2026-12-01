@@ -71,10 +71,12 @@ class SettingsDialog(wx.Dialog):
         parent: wx.Window | None,
         settings: Settings,
         on_test: Callable[[Settings], str] | None = None,
+        on_saved: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, title="Ale AI 设置", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.settings = settings
         self.on_test = on_test
+        self.on_saved = on_saved
         self.controls: dict[tuple[str, str], wx.Window] = {}
         self._device_map: list[tuple[int, str]] = []
         self._build()
@@ -218,7 +220,15 @@ class SettingsDialog(wx.Dialog):
 
     def _on_save(self, _event: wx.CommandEvent) -> None:
         self._apply_to_settings()
-        self.EndModal(wx.ID_OK)
+        if self.on_saved:
+            try:
+                self.on_saved()
+            except Exception:
+                pass
+        if self.IsModal():
+            self.EndModal(wx.ID_OK)
+        else:
+            self.Destroy()
 
     def _on_privacy(self, _event: wx.CommandEvent) -> None:
         import consent as consent_mod

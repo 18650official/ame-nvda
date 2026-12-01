@@ -68,6 +68,15 @@ SKILLS = [
         "impl": "search_files",
     },
     {
+        "name": "desktop_apps",
+        "category": "桌面应用",
+        "purpose": "Electron 应用（QQ 9.7+、微信、钉钉等）的双控件树与进入列表",
+        "scope": "聊天/办公类 Electron 应用",
+        "trigger": "用户提到 QQ、微信、聊天窗口、联系人、群聊",
+        "condition": "先读整体控件树；列表/聊天记录要先聚焦整块再按 Enter 进入内部；可配合地标键 D、编辑框 E、按钮 B",
+        "impl": "tree + press_keys + 应用经验归档",
+    },
+    {
         "name": "nvda_docs",
         "category": "知识",
         "purpose": "查 NVDA 官方指南里的功能和快捷键",

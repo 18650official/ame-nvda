@@ -42,6 +42,7 @@ import knowledge  # noqa: E402
 import policy  # noqa: E402
 import prompts  # noqa: E402
 import tools as tools_mod  # noqa: E402
+import tree  # noqa: E402
 from chat_window import ChatWindow  # noqa: E402
 from providers import ChatClient, ProviderError, image_part  # noqa: E402
 from settings import Settings  # noqa: E402
@@ -737,21 +738,44 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             brief = brief[:24]
         return brief
     def _farewell(self) -> str:
+        shot = None
+        tree_text = ""
+        try:
+            _note, shot = self.runner.tool_screenshot({"scope": "window", "max_width": 900})
+        except Exception:
+            shot = None
+        try:
+            data = self.call_main(
+                lambda: tree.serialize(self.scope_root("window"), max_depth=4, max_nodes=80)
+            )
+            tree_text = "\n".join(tree.to_lines(data))[:2500]
+        except Exception:
+            tree_text = ""
+        content: list = [
+            {
+                "type": "text",
+                "text": "时间到。请根据这张截图和控件树，用两句中文说明：现在屏幕是什么、完成了什么、没完成什么。",
+            }
+        ]
+        if shot:
+            content.append(image_part(shot))
+        if tree_text:
+            content.append({"type": "text", "text": "控件树：\n" + tree_text})
         try:
             result = self.client.chat(
                 [
                     {
                         "role": "system",
-                        "content": "时间到，必须马上停止。用两句中文说明：完成了什么、还有什么没完成。",
+                        "content": "你是 Ale，必须马上结束。根据附带的截图和控件树，用两句中文说明：现在屏幕是什么、完成了什么、没完成什么。",
                     },
-                    {"role": "user", "content": "请收尾。"},
+                    {"role": "user", "content": content},
                 ],
-                max_tokens=120,
-                timeout=8,
+                max_tokens=150,
+                timeout=12,
             )
-            return result.content.strip() or "时间到，已停止所有操作。"
+            return result.content.strip() or "时间到，已停止。"
         except Exception:
-            return "时间到，已停止所有操作。"
+            return "时间到，已停止。"
 
     def _grab(self, tag: str):
         if not self.policy.allowed():

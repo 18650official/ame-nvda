@@ -82,7 +82,7 @@ DEFAULTS: dict[str, Any] = {
     "behavior": {
         "open_window": True,
         "confirm_risky": True,
-        "max_steps": 40,
+        "max_steps": 80,
         "tool_budget_seconds": 70,
         "wrapup_seconds": 20,
         "allow_mouse": True,

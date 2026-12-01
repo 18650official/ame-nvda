@@ -57,30 +57,51 @@ class SceneTree:
         self.root_dir = Path(root_dir) if root_dir else Path(".")
         self.nodes: dict[str, SceneNode] = {}
         self.queue: list[str] = []  # 按创建时间，最老在前
+        self.root: str = ""
         self.master: str = ""
         self.current: str = ""
         self.counter = 0
 
     # ---------- 节点 ----------
 
-    def add_master(self, screen_rect: tuple[int, int, int, int], image_size: tuple[int, int], file: str = "") -> SceneNode:
-        left, top, width, height = screen_rect
-        iw, ih = image_size
+    def add_root(self) -> SceneNode:
         node = SceneNode(
             hash=self._new_hash(),
             parent="",
+            left=0,
+            top=0,
+            width=0,
+            height=0,
+            image_width=0,
+            image_height=0,
+            depth=0,
+            created=time.time(),
+        )
+        self.nodes[node.hash] = node
+        self.root = node.hash
+        return node
+
+    def add_master(self, screen_rect: tuple[int, int, int, int], image_size: tuple[int, int], file: str = "") -> SceneNode:
+        left, top, width, height = screen_rect
+        iw, ih = image_size
+        if not self.root:
+            self.add_root()
+        node = SceneNode(
+            hash=self._new_hash(),
+            parent=self.root,
             left=left,
             top=top,
             width=width,
             height=height,
             image_width=iw,
             image_height=ih,
-            depth=0,
+            depth=1,
             created=time.time(),
             file=file,
         )
         self.nodes[node.hash] = node
         self.queue.append(node.hash)
+        self.nodes[self.root].children.append(node.hash)
         self.master = node.hash
         self.current = node.hash
         self._evict()
@@ -119,7 +140,7 @@ class SceneTree:
             self.current = target
             return self.nodes[target]
         node = self.nodes.get(self.current)
-        if node and node.parent:
+        if node and node.parent and node.parent != self.root:
             self.current = node.parent
             return self.nodes[node.parent]
         if self.master:
@@ -165,6 +186,8 @@ class SceneTree:
         self.nodes.pop(hash, None)
         if hash in self.queue:
             self.queue.remove(hash)
+        if self.root == hash:
+            return
         if self.master == hash:
             self.master = ""
         if self.current == hash:
@@ -176,6 +199,7 @@ class SceneTree:
         return {
             "max_nodes": self.max_nodes,
             "max_depth": self.max_depth,
+            "root": self.root,
             "master": self.master,
             "current": self.current,
             "counter": self.counter,
@@ -197,6 +221,7 @@ class SceneTree:
         except Exception:
             return tree
         tree.max_nodes = int(data.get("max_nodes", 100))
+        tree.root = data.get("root", "")
         tree.master = data.get("master", "")
         tree.current = data.get("current", "")
         tree.counter = int(data.get("counter", 0))

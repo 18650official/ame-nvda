@@ -5,13 +5,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon" / "globalPl
 
 from scene import SceneTree
 
-t = SceneTree(max_nodes=4, max_depth=1)
+t = SceneTree(max_nodes=4, max_depth=2)
+root = t.add_root()
 master = t.add_master((0, 0, 1920, 1080), (1280, 720))
-assert master.depth == 0 and t.current == master.hash
+assert root.depth == 0 and master.depth == 1 and t.current == master.hash
 assert t.image_to_screen(master, 640, 360) == (960, 540)
 
 crop = t.crop(master.hash, (100, 100, 300, 200))
-assert crop.depth == 1 and crop.parent == master.hash
+assert crop.depth == 2 and crop.parent == master.hash
 x, y = t.point_to_screen(crop.hash, 0, 0)
 assert (x, y) == (150, 150), (x, y)
 x, y = t.point_to_screen(crop.hash, crop.image_width - 1, crop.image_height - 1)
@@ -30,7 +31,7 @@ assert r.hash == master.hash
 
 for i in range(5):
     t.add_master((0, 0, 1920, 1080), (1280, 720))
-assert len(t.nodes) <= 4, len(t.nodes)
+assert len(t.nodes) <= 5, len(t.nodes)
 
 path = Path(r"D:\Dev\Rust\ALE\.analysis\scene-test.json")
 t.save(path)

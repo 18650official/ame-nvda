@@ -88,7 +88,6 @@ class SettingsDialog(wx.Dialog):
         self.SetAcceleratorTable(
             wx.AcceleratorTable(
                 [
-                    (wx.ACCEL_NORMAL, wx.WXK_ESCAPE, int(self._close_accel_id)),
                     (wx.ACCEL_CTRL, ord("W"), int(self._close_accel_id)),
                 ]
             )

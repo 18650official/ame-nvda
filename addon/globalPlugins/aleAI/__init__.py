@@ -931,6 +931,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except Exception:
             pass
 
+    def _raise_settings_window(self, hwnd: int) -> None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        try:
+            ex = user32.GetWindowLongW(hwnd, -20)
+            user32.SetWindowLongW(hwnd, -20, ex | 0x00040000)
+            user32.ShowWindow(hwnd, 9)
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
+            user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002)
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+
     def _release_input(self) -> None:
         import actions
 
@@ -1155,7 +1170,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         main.prePopup()
         try:
             dialog = SettingsDialog(
-                main,
+                None,
                 self.settings,
                 on_test=self._test_settings,
                 on_saved=self.apply_settings,
@@ -1173,29 +1188,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             wx.CallAfter(dialog.Destroy)
 
         dialog.Bind(wx.EVT_CLOSE, _closed)
+        dialog.SetWindowStyleFlag(dialog.GetWindowStyleFlag() | wx.STAY_ON_TOP)
         dialog.Show()
         dialog.Raise()
+        wx.CallLater(250, self._raise_settings_window, dialog.GetHandle())
+        try:
+            import ctypes
 
-    @scriptHandler.script(
-        gesture="kb:escape",
-        description="关闭 Ale AI 设置窗口；窗口不在前台时交还给 NVDA",
-        category="Ale AI",
-    )
-    def script_close_settings(self, gesture: Any) -> None:
-        window = getattr(self, "settings_window", None)
-        if window is not None:
-            try:
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                foreground = user32.GetForegroundWindow()
-                root = user32.GetAncestor(foreground, 2) if foreground else 0
-                if window.IsShown() and root == window.GetHandle():
-                    window.Destroy()
-                    return
-            except Exception:
-                pass
-        gesture.send()
+            user32 = ctypes.windll.user32
+            hwnd = dialog.GetHandle()
+            ex = user32.GetWindowLongW(hwnd, -20)
+            user32.SetWindowLongW(hwnd, -20, ex | 0x00040000)
+            user32.ShowWindow(hwnd, 9)
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
 
     @scriptHandler.script(description="打开 Ale AI 对话窗口", category="Ale AI")
     def script_chat(self, gesture: Any) -> None:

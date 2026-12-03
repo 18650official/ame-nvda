@@ -15,15 +15,6 @@ def warm() -> int:
     global _ENGINE, _LOAD_MS
     if _ENGINE is not None:
         return _LOAD_MS
-    try:
-        import ddddocr
-
-        started = time.monotonic()
-        _ENGINE = ddddocr.DdddOcr(show_ad=False)
-        _LOAD_MS = int((time.monotonic() - started) * 1000)
-        return _LOAD_MS
-    except Exception:
-        pass
     from rapidocr_onnxruntime import RapidOCR
 
     started = time.monotonic()
@@ -55,9 +46,6 @@ def recognize(data: bytes) -> dict[str, Any]:
     variants.append(Image.fromarray(binary).convert("RGB"))
     best = ("", [], 0.0)
     started = time.monotonic()
-    if hasattr(_ENGINE, "classification"):
-        text = _ENGINE.classification(data)
-        return {"text": str(text), "items": [], "load_ms": _LOAD_MS, "ms": int((time.monotonic() - started) * 1000)}
     for variant in variants:
         result, _elapse = _ENGINE(variant)
         items = []

@@ -339,6 +339,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "captcha_candidates",
+            "description": "仅用于“依次点击/找图标”类验证码：本地找候选图形，裁切放大拼成带编号的对照图，返回编号图和映射。失败就继续用原图。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "max_n": {"type": "integer"},
+                },
+                "required": ["hash"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "captcha_zoom",
             "description": "验证码模式：对截图里的验证码区域裁切并放大 3 倍，返回新哈希和高清图。先用它放大提示区，再编号辨认。",
             "parameters": {
@@ -997,6 +1012,15 @@ class ToolRunner:
             pass
         self.plugin.log_event("captcha_mode")
         return {"ok": True, "mode": "captcha", "budget_seconds": 120}
+
+    def tool_captcha_candidates(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        data = session.candidates(str(args.get("hash") or ""), int(args.get("max_n", 6)))
+        note = (
+            f"候选对照图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
+            "图中编号对应候选；确认后按原图坐标点击。若候选不对，回退原图继续用 captcha_zoom/mark_scene。"
+        )
+        return _scene_image(data, note)
 
     def tool_captcha_zoom(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

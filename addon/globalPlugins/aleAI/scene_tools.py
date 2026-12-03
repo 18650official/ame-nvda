@@ -259,6 +259,10 @@ class SceneSession:
         self._cleanup_files()
         return self._payload(child, processed)
 
+    def candidates(self, hash: str, max_n: int = 6) -> dict[str, Any]:
+        data = self.process(hash, [{"op": "candidates", "max_n": int(max_n)}])
+        return data
+
     def mark(self, hash: str, boxes: list, scale_up: int = 2) -> dict[str, Any]:
         boxes = [[int(v) for v in box[:4]] for box in boxes or []]
         if not boxes:

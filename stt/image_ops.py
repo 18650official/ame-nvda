@@ -391,6 +391,52 @@ def template_match(
     }
 
 
+def candidates(image: Image.Image, max_n: int = 6, min_area: float = 0.0008, max_area: float = 0.12):
+    if cv2 is None:
+        raise RuntimeError("需要 OpenCV 才能生成候选")
+    arr = np.asarray(image.convert("RGB"))
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 40, 120)
+    kernel = np.ones((5, 5), np.uint8)
+    grown = cv2.dilate(edges, kernel, iterations=2)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(grown, 8)
+    height, width = gray.shape
+    total = float(height * width)
+    boxes = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if w < 12 or h < 12:
+            continue
+        ratio = area / total
+        if ratio < min_area or ratio > max_area:
+            continue
+        aspect = w / float(h)
+        if aspect < 0.4 or aspect > 2.5:
+            continue
+        boxes.append((x, y, w, h, area))
+    boxes.sort(key=lambda b: -b[4])
+    boxes = boxes[: max(1, int(max_n))]
+    tiles = []
+    for n, (x, y, w, h, _area) in enumerate(boxes, start=1):
+        pad = 4
+        crop = image.crop((max(0, x - pad), max(0, y - pad), min(width, x + w + pad), min(height, y + h + pad)))
+        crop = crop.resize((180, 180), Image.LANCZOS)
+        canvas = Image.new("RGB", (200, 220), (255, 255, 255))
+        canvas.paste(crop, (10, 30))
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([0, 0, 199, 219], outline=(255, 0, 0), width=3)
+        draw.text((8, 4), "[{}]".format(n), font=_font(24), fill=(255, 0, 0))
+        tiles.append(canvas)
+    if not tiles:
+        return image, []
+    cols = min(3, len(tiles))
+    rows = (len(tiles) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * 200, rows * 220), (255, 255, 255))
+    for i, tile in enumerate(tiles):
+        sheet.paste(tile, ((i % cols) * 200, (i // cols) * 220))
+    return sheet, boxes
+
+
 def montage(
     images: list[bytes],
     labels: list[str] | None = None,
@@ -531,6 +577,7 @@ OPS = {
     "threshold": lambda img, p: threshold(img, p.get("value", 128)),
     "quantize": lambda img, p: quantize(img, p.get("colors", 256)),
     "som_grid": lambda img, p: som_grid(img, p.get("rows", 3), p.get("cols", 3), p.get("scale_up", 2)),
+    "candidates": lambda img, p: candidates(img, p.get("max_n", 6))[0],
     "som_boxes": lambda img, p: som_boxes(img, p.get("boxes", []), p.get("scale_up", 2)),
     "canny": lambda img, p: canny(img, p.get("low", 50), p.get("high", 150), p.get("sigma", 1.2)),
     "template_match": _ops_template_match,

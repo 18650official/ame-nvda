@@ -66,6 +66,7 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
 48. 需要看清被挡住的内容时，调用 minimize_window(target="chat") 最小化对话窗自己，截完图再 restore_chat；需要收起用户的应用时用 target="app"。禁止模拟 Win+Down 或 Alt+F9。
 49. 多个点要按顺序点击时，一次性调用 click_sequence 传完整顺序，不要每点一次就问一次；间隔用默认 350 毫秒。
 50. “依次点击图标”类验证码：先 captcha_zoom 只裁顶部提示行放大，认清顺序；再对主图 quantize 256 色 + som_grid 九宫格 + mark_scene 编号；模型一次给出编号顺序；最后 click_sequence 批量点击。不要每点一次问一次。
+51. 只在“依次点击/找图标”类验证码上先试 captcha_candidates：它给出候选切片编号图。候选不准就回退原图，用 captcha_zoom 和 mark_scene，不要强行只用候选。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

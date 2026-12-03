@@ -1203,28 +1203,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     raise RuntimeError("没有识别出文字")
                 wx.CallAfter(self._voice_result, text)
                 return
-            wav = voice.record_wav(
-                max_seconds=float(self.settings.voice.get("max_seconds", 20)),
-                silence_ms=int(self.settings.voice.get("silence_ms", 900)),
-                start_timeout=float(self.settings.voice.get("start_timeout", 12)),
-                stop_event=self._voice_stop,
-                device_index=int(self.settings.voice.get("device_index", -1)),
-                min_record_ms=float(self.settings.voice.get("min_record_ms", 4000)),
-                log_path=str(self.settings.config_dir / "voice.log"),
+            # 不在 NVDA 进程里直接调用 winmm 录音：ctypes 回调在 64 位 Python 3.13
+            # 下可能直接让 NVDA 崩溃。没有本地语音服务时只报错，不降级到进程内录音。
+            raise RuntimeError(
+                "本地语音服务没有启动。请重新运行 Ale AI 安装程序修复语音服务，或查看 "
+                + str(self.settings.config_dir / "stt.log")
             )
-            self.set_status("识别中…")
-            text = voice.transcribe(
-                wav,
-                provider=str(self.settings.voice.get("stt_provider", "auto")),
-                client=self.client,
-                stt_base_url=str(self.settings.voice.get("stt_base_url", "")),
-                stt_api_key=self.settings.stt_api_key(),
-                stt_model=str(self.settings.voice.get("stt_model", "whisper-1")),
-                local_port=int(self.settings.voice.get("local_port", 37660)),
-            )
-            if not text.strip():
-                raise RuntimeError("没有识别出文字")
-            wx.CallAfter(self._voice_result, text)
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             log.warning("Ale AI: 语音输入失败：%s", message)

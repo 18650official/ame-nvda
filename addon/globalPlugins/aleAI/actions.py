@@ -480,21 +480,32 @@ def press_keys(combo: str) -> None:
         return
     modifiers = parts[:-1]
     main = parts[-1]
-    for mod in modifiers:
-        vk = VK.get(mod)
+    pressed: list[int] = []
+    try:
+        for mod in modifiers:
+            vk = VK.get(mod)
+            if vk is None:
+                raise ValueError(f"不认识的修饰键：{mod}")
+            _key_event(vk)
+            pressed.append(vk)
+            _HELD_KEYS.add(vk)
+        vk = VK.get(main)
         if vk is None:
-            raise ValueError(f"不认识的修饰键：{mod}")
+            if len(main) == 1:
+                vk = ord(main.upper())
+            else:
+                raise ValueError(f"不认识的按键：{main}")
         _key_event(vk)
-    vk = VK.get(main)
-    if vk is None:
-        if len(main) == 1:
-            vk = ord(main.upper())
-        else:
-            raise ValueError(f"不认识的按键：{main}")
-    _key_event(vk)
-    _key_event(vk, KEYEVENTF_KEYUP)
-    for mod in reversed(modifiers):
-        _key_event(VK[mod], KEYEVENTF_KEYUP)
+        pressed.append(vk)
+        _HELD_KEYS.add(vk)
+    finally:
+        for vk in reversed(pressed):
+            try:
+                _key_event(vk, KEYEVENTF_KEYUP)
+            except Exception:
+                pass
+            _HELD_KEYS.discard(vk)
+
 
 
 def type_text(text: str) -> None:

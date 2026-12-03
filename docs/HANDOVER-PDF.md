@@ -197,7 +197,7 @@ Zotero 的经验：早期整页反色会把图片也反掉，图表颜色失真�
 ## 9. 构建与发布
 
 ```powershell
-cd D:\Dev\Rust\ALE\ale-nvda
+cd D:\Dev\Rust\ALE\ame-nvda
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```

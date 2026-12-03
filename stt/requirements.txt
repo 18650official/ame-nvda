@@ -1,0 +1,15 @@
+# 本地语音侧车（stt/server.py）的运行时依赖。
+# 安装程序把同样的包解压到 %APPDATA%\nvda\ale-ai\stt\vendor，
+# 这里给开发环境用 pip 装一份到 .venv，版本不强制钉死。
+sherpa-onnx
+sherpa-onnx-core
+numpy
+PyAudio
+opencv-python
+rapidocr-onnxruntime
+onnxruntime
+pyclipper
+shapely
+six
+PyYAML
+Pillow

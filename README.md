@@ -31,17 +31,31 @@ The add-on runs inside NVDA. A small local service (Python 3.12, sherpa-onnx Sen
 
 ## Installation
 
-1. Install the add-on: run `install-dev.ps1 -Restart`, or build `aleAI-*.nvda-addon` with `build.ps1` and open it.
-2. Prepare the local speech service:
+### End users: the installer
+
+Run `AleAI-Setup.exe`. It installs the add-on to `%APPDATA%\nvda\addons\aleAI`, the speech
+sidecar (Python 3.12 embeddable, wheels, SenseVoice model) to `%APPDATA%\nvda\ale-ai\stt`,
+writes `voice.local_python` / `voice.local_server` into `config.json`, and **starts the sidecar
+once as a self-test** — if the service cannot come up, the installer fails with the child
+process error instead of reporting success.
+
+### Developers
 
 ```powershell
-cd stt
-python install.py --model
-python install_sd.py
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup-dev.ps1   # .venv + deps + model
+powershell -NoProfile -ExecutionPolicy Bypass -File install-dev.ps1 -Restart
 ```
 
-3. Put the API key in `%USERPROFILE%\.ale-ai\key.txt`, or fill it in the settings dialog.
-4. Start NVDA. The service starts automatically and listens on `127.0.0.1:37660`.
+`tools\setup-dev.ps1` installs `requirements-dev.txt` from the Tsinghua mirror, sets
+`HF_ENDPOINT=https://hf-mirror.com`, and links `stt\models` to the copy the installer
+already downloaded. `install-dev.ps1` also writes `voice.local_server` / `voice.local_python`
+into the NVDA config so the dev layout works without guessing paths.
+
+`stt\install.py` still works if you prefer to unpack wheels by hand.
+
+The API key goes in `%USERPROFILE%\.ale-ai\key.txt` (also accepted: `DEEPSEEK_API_KEY`,
+`ALE_API_KEY`, or the settings dialog). Start NVDA; the service starts automatically and
+listens on `127.0.0.1:37660`.
 
 ## Hotkeys
 

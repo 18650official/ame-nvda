@@ -1,0 +1,12 @@
+# 开发、测试与下一阶段（PDF 阅读）用的依赖。
+# 用法：tools\setup-dev.ps1（会走清华源，HF 走 hf-mirror）
+-r stt/requirements.txt
+
+# 测试
+pytest
+
+# PDF 阶段预研：引擎按 HANDOVER-PDF.md 的选型
+# pypdfium2 渲染/取文字块，pdfminer.six 段落结构，pdfplumber 表格
+pypdfium2
+pdfminer.six
+pdfplumber

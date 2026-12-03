@@ -384,6 +384,78 @@ function Get-AleJson {
     throw $lastError
 }
 
+$script:SimpleIndexCache = @{}
+
+function Get-AleText {
+    param([string]$Url, [int]$Attempts = 2, [int]$TimeoutSec = 30, [switch]$Direct)
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $response = $null
+        try {
+            $request = New-AleWebRequest -Url $Url -Method 'GET' -Direct:$Direct
+            $request.Timeout = $TimeoutSec * 1000
+            $response = $request.GetResponse()
+            $stream = $response.GetResponseStream()
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+            try {
+                return $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+                $stream.Dispose()
+            }
+        } catch {
+            $lastError = $_
+            if ($attempt -lt $Attempts) { Start-Sleep -Seconds $attempt }
+        } finally {
+            if ($response) { $response.Close() }
+        }
+    }
+    if (-not $Direct -and (Get-AleProxyRaw -Url $Url)) {
+        return Get-AleText -Url $Url -Attempts 1 -TimeoutSec $TimeoutSec -Direct
+    }
+    return ''
+}
+
+# 直接改 files.pythonhosted.org 的域名拼镜像地址是错的：清华的 /packages 路径
+# 与 PyPI 不一致，中科大直接 403。正确做法是从镜像的 simple 索引里找同名文件。
+function Find-AleWheelInMirror {
+    param([string]$MirrorBase, [string]$Name, [string]$File)
+    $indexUrl = '{0}/simple/{1}/' -f $MirrorBase.TrimEnd('/'), $Name.ToLowerInvariant()
+    if (-not $script:SimpleIndexCache.ContainsKey($indexUrl)) {
+        $script:SimpleIndexCache[$indexUrl] = Get-AleText -Url $indexUrl -Attempts 1 -TimeoutSec 25
+    }
+    $text = $script:SimpleIndexCache[$indexUrl]
+    if (-not $text) { return '' }
+    foreach ($match in [regex]::Matches($text, 'href="([^"]+\.whl[^"]*)"')) {
+        $href = ($match.Groups[1].Value -split '#')[0]
+        if (-not $href) { continue }
+        if (($href -split '/')[-1] -ne $File) { continue }
+        if ($href -match '^https?://') { return $href }
+        try {
+            $base = New-Object System.Uri($indexUrl)
+            return (New-Object System.Uri($base, $href)).AbsoluteUri
+        } catch {
+            return ''
+        }
+    }
+    return ''
+}
+
+function Get-AleWheelUrls {
+    param([string]$Name, [string]$File, [string]$OfficialUrl)
+    $urls = New-Object System.Collections.ArrayList
+    foreach ($mirror in @('https://pypi.tuna.tsinghua.edu.cn', 'https://mirrors.aliyun.com/pypi')) {
+        try {
+            $found = Find-AleWheelInMirror -MirrorBase $mirror -Name $Name -File $File
+        } catch {
+            $found = ''
+        }
+        if ($found -and -not $urls.Contains($found)) { [void]$urls.Add($found) }
+    }
+    if ($OfficialUrl -and -not $urls.Contains($OfficialUrl)) { [void]$urls.Add($OfficialUrl) }
+    return $urls.ToArray()
+}
+
 function Test-AleUrl {
     param([string]$Url, [int]$TimeoutSec = 25, [switch]$Direct)
     $methods = New-Object System.Collections.ArrayList
@@ -730,13 +802,28 @@ function Resolve-AleWheelPlan {
                 Error = '没有适用于 Python 3.12 / Windows x64 的 wheel'
             })
         } else {
+            $officialUrl = [string]$wheel.url
+            $urls = @(Get-AleWheelUrls -Name $item.Name -File ([string]$wheel.filename) -OfficialUrl $officialUrl)
+            if ($urls.Count -eq 0) {
+                [void]$result.Add([pscustomobject]@{
+                    Name = $item.Name
+                    Version = $version
+                    File = [string]$wheel.filename
+                    Url = ''
+                    Urls = @()
+                    Size = 0
+                    Ok = $false
+                    Error = '找不到可下载的 wheel 地址'
+                })
+                continue
+            }
             [void]$result.Add([pscustomobject]@{
                 Name = $item.Name
                 Version = $version
                 File = [string]$wheel.filename
-                Url = [string]$wheel.url
-                MirrorUrl = ([string]$wheel.url -replace '^https://files\.pythonhosted\.org', 'https://pypi.tuna.tsinghua.edu.cn')
-                UstcUrl = ([string]$wheel.url -replace '^https://files\.pythonhosted\.org', 'https://mirrors.ustc.edu.cn/pypi/web')
+                # 第一个地址优先走国内镜像，失败再依次回退。
+                Url = [string]$urls[0]
+                Urls = $urls
                 Size = [long]$wheel.size
                 Ok = $true
                 Error = ''
@@ -992,7 +1079,7 @@ function Install-AleWheels {
             $span = $Weight / [double]$wheels.Count
             $base = $Start + $span * $index
             Add-AleLog $Sync ('  下载 {0} {1}：{2}' -f $wheel.Name, $wheel.Version, $wheel.File)
-            Invoke-AleDownloadFromUrls -Urls @($wheel.MirrorUrl, $wheel.UstcUrl, $wheel.Url) -Destination $file -Label ($wheel.Name + ' wheel') `
+            Invoke-AleDownloadFromUrls -Urls @($wheel.Urls) -Destination $file -Label ($wheel.Name + ' wheel') `
                 -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3 | Out-Null
             Add-AleLog $Sync ('  解压 {0}' -f $wheel.File)
             Expand-AleZip -Path $file -Destination $Plan.VendorDir -Sync $Sync
@@ -1089,6 +1176,81 @@ function Install-AleServer {
         Add-AleLog $Sync ('  已复制语音模块：{0} -> {1}' -f $name, $dest)
     }
     Add-AleProgress $Sync ($Start + $Weight) '语音服务脚本已安装'
+}
+
+function Test-AlePortOpen {
+    param([int]$Port, [string]$TargetHost = '127.0.0.1', [int]$TimeoutMs = 400)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($TargetHost, $Port)
+        if (-not $task.Wait($TimeoutMs)) { return $false }
+        return $client.Connected
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+
+# 装完必须真跑一次侧车：只看文件存在不够。嵌入式 Python 不会把脚本目录
+# 放进 sys.path，import 一失败侧车就秒退，而安装程序看起来“成功”，
+# 用户按语音键只会看到“语音服务没有启动”。
+function Test-AleVoiceService {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 j：自检语音服务'
+    Add-AleLog $Sync '步骤 j：启动一次本地语音服务，确认它能加载模型并应答端口。'
+    $port = 37660
+    $log = Join-Path $Plan.ConfigDir 'stt.log'
+    if (Test-AlePortOpen -Port $port) {
+        Add-AleLog $Sync ('  端口 {0} 已有服务在运行，跳过自检。' -f $port)
+        Add-AleProgress $Sync ($Start + $Weight) '语音服务已在运行'
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf)) {
+        throw ('语音自检失败：找不到 Python：{0}' -f $Plan.PythonExe)
+    }
+    if (-not (Test-Path -LiteralPath $Plan.ServerDest -PathType Leaf)) {
+        throw ('语音自检失败：找不到 server.py：{0}' -f $Plan.ServerDest)
+    }
+    $process = $null
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $Plan.PythonExe
+        $info.Arguments = '"{0}" --port {1}' -f $Plan.ServerDest, $port
+        $info.WorkingDirectory = $Plan.SttDir
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $deadline = (Get-Date).AddSeconds(90)
+        $ready = $false
+        while ((Get-Date) -lt $deadline) {
+            Test-AleCancelled $Sync
+            if ($process.HasExited) { break }
+            if (Test-AlePortOpen -Port $port) { $ready = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $ready) {
+            Start-Sleep -Milliseconds 300
+            $tail = ''
+            try { $tail = ([string]$stderr.Result + [string]$stdout.Result).Trim() } catch { }
+            if (-not $tail -and (Test-Path -LiteralPath $log -PathType Leaf)) {
+                $tail = @(Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue) -join ' '
+            }
+            if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+            throw ('语音服务没有启动：90 秒内端口 {0} 没有监听。错误输出：{1}' -f $port, $tail)
+        }
+        Add-AleLog $Sync ('  语音服务自检通过：端口 {0} 已监听。' -f $port)
+        Add-AleProgress $Sync ($Start + $Weight) '语音服务自检通过'
+    } finally {
+        if ($process -and -not $process.HasExited) {
+            try { $process.Kill() } catch { }
+            Add-AleLog $Sync '  自检进程已关闭；NVDA 启动时会自动拉起语音服务。'
+        }
+    }
 }
 
 function Install-AleAddon {
@@ -1323,10 +1485,11 @@ function Invoke-AleInstall {
         Install-AleWheels -Plan $Options -Sync $Sync -Start 10 -Weight 20
         Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
         Install-AleServer -Plan $Options -Sync $Sync -Start 85 -Weight 2
-        Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 8
-        Update-AleConfig -Plan $Options -Sync $Sync -Start 95 -Weight 2
-        Write-AleConsent -Plan $Options -Sync $Sync -Start 97 -Weight 2
-        Save-AleApiKey -Plan $Options -Sync $Sync -Start 99 -Weight 1
+        Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 6
+        Update-AleConfig -Plan $Options -Sync $Sync -Start 93 -Weight 2
+        Write-AleConsent -Plan $Options -Sync $Sync -Start 95 -Weight 2
+        Save-AleApiKey -Plan $Options -Sync $Sync -Start 97 -Weight 1
+        Test-AleVoiceService -Plan $Options -Sync $Sync -Start 98 -Weight 2
         Write-AleUninstaller -Plan $Options -Sync $Sync
 
         Add-AleStatus $Sync '安装完成'

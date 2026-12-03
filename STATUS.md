@@ -1,17 +1,96 @@
-﻿# 鐘舵€佹竻鍗曪紙鏇存柊锛?.1.7 鍗囩骇涓庡嵏杞斤級
+# 状态清单（更新：0.1.9 语音侧车启动修复）
 
-## 0.1.7 瀹夎鍣ㄤ慨澶嶏紙宸查獙璇侊級
+- 更新日期：2026-12-04
+- 当前版本：0.1.9
+- 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
 
-- 鍗囩骇淇濈暀 config.json 鐨勬墍鏈夐敭銆丄PI Key锛坘ey.txt 鎴?config.api.api_key锛夊拰鑱婂ぉ璁板綍锛涙柊澧炶缃敭鐢辨彃浠堕粯璁ゅ€艰ˉ榻愩€?- 鍦ㄥ畨瑁呭悜瀵奸噷鏂板～ API Key 鏃讹紝鍚屾椂鍐欏叆 key.txt 鍜?config.api.api_key锛涚暀绌哄垯鍘?Key 涓嶅姩銆?- 闅愮閫夐」锛坈onsent.json锛変細棰勫姞杞斤紱閫夐」鏈彉鍖栨椂淇濈暀鍘熷悓鎰忔椂闂淬€?- Python 鐩綍鍐欑増鏈爣璁帮紝鐗堟湰涓嶄竴鑷存椂娓呯┖閲嶈銆?- wheel 渚濊禆鍐?install-manifest.json锛岃褰曟瘡涓寘鐨勫悕绉般€佺増鏈€佹枃浠跺悕锛涙寚绾逛笉涓€鑷存椂娓呯┖ vendor 閲嶆柊瀹夎锛涙棫鐗堟湰娌℃湁璁板綍鏃堕娆″崌绾т細閲嶈涓€娆°€?- 鏃ф彃浠跺浠界Щ鍒?`%APPDATA%\nvda\ale-ai\backups`锛屼笉鍐嶇暀鍦?addons 鐩綍閲岃 NVDA 褰撴垚绗簩涓彃浠跺姞杞姐€?- 鑷姩绉昏蛋 `%APPDATA%\nvda\globalPlugins\aleAI` 鏃у紑鍙戠増锛屽垹闄?`aleAI.disabled` 鍜屾棫鐨?`aleAI.bak-*`銆?- 瀹夎瀹屾垚寮圭獥璇㈤棶鏄惁绔嬪嵆閲嶅惎 NVDA锛涘畬鎴愰〉鏄剧ず瀹夎鍚庣殑鐗堟湰锛屽苟鎻愮ず蹇呴』閲嶅惎銆?- 鐢熸垚 `uninstall.bat` 鍜?`uninstall.ps1`锛氬垹闄?addons 閲岀殑鎻掍欢銆佹棫 globalPlugins 鍓湰锛屽彲閫夊垹闄ら厤缃€佽亰澶╄褰曘€並ey 鍜屾ā鍨嬨€?- 瀹夎鍣ㄥ惎鍔ㄥけ璐ヤ細鍐?`%TEMP%\AleAI-install-crash.log`锛岄伩鍏嶉潤榛橀€€鍑恒€?- 瀹夎鍖?dry-run 閫氳繃锛屽彧鍓?Hugging Face 涓诲湴鍧€瓒呮椂鐨勭綉缁滆鍛娿€?
-# 鐘舵€佹竻鍗曪紙鏇存柊锛?.1.6 楠岃瘉鐮佹潈濞佽瘑鍒笌涓婁笅鏂囨竻绌猴級
+## 0.1.9 语音“没有在后台运行”修复（已在本机验证）
 
-## 宸插畬鎴愬苟楠岃瘉
+**根因**：安装程序用 Python 3.12 embeddable 当侧车运行时，它是 `_pth` 模式，不会把脚本
+所在目录放进 `sys.path`。`stt/server.py` 很早就 `import image_ops`，于是进程启动即
+`ModuleNotFoundError: No module named 'image_ops'` 退出，端口 37660 从来没有监听。插件按
+语音键只能报“本地语音服务没有启动”，看起来像麦克风坏了，其实是侧车根本没起来。
 
-- 楠岃瘉鐮佹潈濞佽瘑鍒?read_captcha锛氬彧妗嗛獙璇佺爜鍥撅紝鍘熷浘鍔犵孩鑹茬洸銆佺豢鑹茬洸銆佽摑鑹茬洸涓夌婊ら暅锛屽悇鏀惧ぇ 5 鍊嶃€佸姣斿害 1.3锛屽垎鍥涙鍙戠粰涓嶅甫绯荤粺鎻愮ず銆佷笉甯﹀伐鍏枫€佷笉甯﹀巻鍙茬殑鏂拌姹傦紱鎸変綅鎶曠エ锛岃繑鍥?text銆乤gree銆乧onflict銆乨iff_positions銆乿otes銆?- 楠岃瘉鐮佸喅绛栭摼锛氬洓娆′竴鑷寸洿鎺ヨ緭鍏ワ紱1-2 浣嶄笉鍚屽彧澶嶆煡閭ｅ嚑浣嶏紙verify_char锛宱cr_scene 淇濆簳锛夛紱鍥涙瀹屽叏涓嶅悓鐩存帴鍒锋柊楠岃瘉鐮併€?- 涓婁笅鏂囨竻绌猴細璇粹€滄竻绌轰笂涓嬫枃/缂撳瓨/鍘嗗彶璁板綍/瀵硅瘽鈥濈瓑鍗虫竻绌烘秷鎭€佹憳瑕併€佽緭鍏ュ巻鍙插拰鎬濊€冭褰曪紝闀挎湡褰掓。淇濈暀锛涘悓涓€鍙ュ甫鈥滆瘑鍒?杈撳叆鈥濈瓑浠诲姟鏃讹紝娓呭畬缁х画鍋氥€傝缃噷鏂板鈥滆娓呯┖涓婁笅鏂囨椂鑷姩娓呯┖鈥濆紑鍏筹紝榛樿寮€銆?- 褰撹疆鎴浘鍙繚鐣欐渶杩?2 寮狅紙prune_images锛夛紝鏃у浘绉诲嚭涓婁笅鏂囷紱妯″瀷鏃ュ織鏂板 ptok/ctok锛屽彲閲忓寲涓婁笅鏂囧崰鐢ㄣ€傚疄娴嬪崟杞害 23k-25k token銆?- 鏂囧瓧楠岃瘉鐮佽鍒欐敼涓哄厛鐪嬬粨鏋勶細0 鏄棴鍚堟き鍦嗐€丏 鏈夌洿杈瑰姞寮с€乊 鏈夊崟绔栥€乆 鏄洓鑷備氦鍙夛紱绂佹鐢ㄢ€滆鏃嬭浆鐨?0鈥濊В閲婂甫鐩磋竟鐨勫舰鐘讹紱涓よ瑙掍竴鑷存墠杈撳叆銆?- 鏈湴閫愬瓧 OCR锛歰cr_scene 鏀寔 split=N 鎴?cells锛涘疄娴?RapidOCR 瀵规壄鏇叉墜鍐欎綋楠岃瘉鐮佹暣涓插拰鍗曞瓧閮借繑鍥炵┖锛屽洜姝ゅ彧浣滃急鍙傝€冦€?- 瀹夎鍖咃細build-installer 鐜板湪鎶?image_ops.py銆乷cr.py 涓?server.py 涓€璧锋墦杩涜礋杞斤紝install.ps1 澶嶅埗鍒?stt 鐩綍锛泈heel 瑙ｆ瀽鏀寔 cp3x-abi3锛岃烦杩?Python 2 鐨?pyreadline锛屼慨鎺?opencv 琚鍒や负鈥滄病鏈?wheel鈥濈殑闃诲銆?- 瀹夎鍖?dry-run 閫氳繃锛堜粎鍓?Hugging Face 涓诲湴鍧€瓒呮椂鐨勭綉缁滆鍛婏紝浼氳蛋 hf-mirror锛夈€?- 鍗曞厓娴嬭瘯锛歝ore 16銆乮mage_ops銆乷cr_cells 4銆乮nput_release銆乻cene 5銆乻cene_mapping 9銆乻cene_tools 25锛屽叏閮ㄩ€氳繃銆?- 瀹炴満鏍锋湰锛?QDY 鍥涙鐙珛璇绘暟鍏ㄩ儴姝ｇ‘锛汼QM9 鍥涙鍏ㄩ儴姝ｇ‘锛堟棫涓绘ā鍨嬭鎴?SOM9锛夈€?
-## 浠嶉渶浜哄伐纭
+**修复**：
 
-- 鍦ㄥ共鍑€鏈哄櫒涓婅窇瀹屾暣瀹夎鍖咃細涓嬭浇 Python 3.12銆亀heel銆丼enseVoice 妯″瀷骞跺惎鍔ㄨ闊虫湇鍔°€?- 鐪熷疄缃戠珯楠岃瘉鐮佺殑杩炵画閫氳繃鐜囧拰鍒锋柊鎸夐挳瀹氫綅銆?- 澶氭樉绀哄櫒銆佽礋鍧愭爣銆丏PI 缂╂斁涓嬬殑鎴浘鏄犲皠銆?- 璇煶鏈嶅姟瀛ゅ効杩涚▼娓呯悊銆?- GitHub Release 璧勪骇涓嬭浇鏍￠獙銆?
-## 宸茬煡闄愬埗
+- `stt/server.py` 自己把 `ROOT` 插进 `sys.path`，不再依赖启动方式。
+- 安装程序新增“步骤 j：自检语音服务”：装完真的启动一次侧车，90 秒内等端口监听；失败就把
+  子进程 stderr 和 `stt.log` 末尾写进安装失败原因，不再出现“装完看起来成功、用的时候才发现坏”。
+- 插件路径解析改成多候选：配置 → `%APPDATA%\nvda\ale-ai\stt` → 插件目录 → 仓库
+  （`ame-nvda`、`ale-nvda` 都试）→ `.venv` / 系统 Python。换电脑、改仓库目录名都能找到。
+- 语音失败提示会带上 `stt.log` 末尾几行，不用再去翻文件。
+- `pick_device` 跳过远程桌面与虚拟声卡（远程音频、ToDesk、Steam、VoiceMeeter、VB-Audio…）
+  和“声音映射器”，默认优先实体麦克风。
+- wheel 下载地址不再用“把 pythonhosted 域名替换成清华/中科大”的拼法（路径不匹配，会 404/403），
+  改成从镜像 simple 索引里取真实地址；顺序为清华 → 阿里云 → 官方。
 
-- read_captcha 姣忔 4 涓姹傦紝绾?4-6 绉掞紱姣斿崟娆℃參锛屼絾姣斿～閿欓噸璇曞揩銆?- 鏈湴 OCR 瀵规壄鏇叉墜鍐欎綋楠岃瘉鐮佸熀鏈笉鍙敤銆?- 瑙嗚妯″瀷瀵逛釜鍒瓧绗︿粛鍙兘鍥涙閮介敊锛涚洰鍓嶉潬澶氭暟鎶曠エ鍜屽崟瀛楀鏌ュ厹搴曘€?- 鎴浘鍚?wx.Image 澶勭悊鍦?worker 绾跨▼锛岀悊璁轰笂闈炵嚎绋嬪畨鍏紝鐩墠瀹炴祴鍙敤銆?
+**验证（本机 Windows 11 / NVDA 2026.3.2）**：
 
+- 修复前：侧车约 0 秒退出，`ModuleNotFoundError: No module named 'image_ops'`。
+- 修复后：模型 5 秒加载完成，`READY 37660`，`{"cmd":"ping"}` 返回 `{"ok": true, "ready": true}`，
+  能列出 12 个录音设备。
+- 开发用 `.venv`（Python 3.12 + 清华源安装的依赖）跑同一份 `server.py`：模型 1.7 秒加载，同样通过。
+- `pytest tests`：45 passed。
+
+## 0.1.7 安装器修复（已验证）
+
+- 升级保留 `config.json` 的所有键、API Key（`key.txt` 或 `config.api.api_key`）和聊天记录；
+  新增设置键由插件默认值补齐。
+- 安装向导里新填 API Key 时，同时写入 `key.txt` 和 `config.api.api_key`；留空则不动原 Key。
+- 隐私选项（`consent.json`）会预加载；选项未变化时保留原同意时间。
+- Python 目录写版本标记，版本不一致时清空重装。
+- wheel 依赖写 `install-manifest.json`，记录每个包的名称、版本、文件名；指纹不一致时清空
+  `vendor` 重新安装；旧版本没有记录时首次升级会重装一次。
+- 旧插件备份移到 `%APPDATA%\nvda\ale-ai\backups`，不再留在 `addons` 目录里被 NVDA 当成第二个插件加载。
+- 自动移走 `%APPDATA%\nvda\globalPlugins\aleAI` 旧开发版，删除 `aleAI.disabled` 和旧的 `aleAI.bak-*`。
+- 安装完成弹窗询问是否立即重启 NVDA；完成页显示安装后的版本，并提示必须重启。
+- 生成 `uninstall.bat` 与 `uninstall.ps1`：删除 `addons` 里的插件、旧 `globalPlugins` 副本，
+  可选删除配置、聊天记录、Key 和模型。
+- 安装器启动失败会写 `%TEMP%\AleAI-install-crash.log`，避免静默退出。
+- 安装包 dry-run 通过，只剩 Hugging Face 主地址超时的网络警告。
+
+## 0.1.6 验证码与上下文（已验证）
+
+- 验证码权威识别 `read_captcha`：只框验证码图，原图加红色盲、绿色盲、蓝色盲三种滤镜，
+  各放大 5 倍、对比度 1.3，分四次发给不带系统提示、不带工具、不带历史的新请求；按位投票，
+  返回 `text`、`agree`、`conflict`、`diff_positions`、`votes`。
+- 验证码决策链：四次一致直接输入；1-2 位不同只复查那几位（`verify_char`，`ocr_scene` 保底）；
+  四次完全不同直接刷新验证码。
+- 上下文清空：说“清空上下文/缓存/历史记录/对话”等即清空消息、摘要、输入历史和思考记录，
+  长期归档保留；同一句带“识别/输入”等任务时，清完继续做。设置里新增“说清空上下文时自动清空”
+  开关，默认开。
+- 当轮截图只保留最近 2 张（`prune_images`），旧图移出上下文；模型日志新增 ptok/ctok，
+  可量化上下文占用。实测单轮约 23k-25k token。
+- 文字验证码规则改为先看结构：0 是闭合椭圆、D 有直边加弧、Y 有单竖、X 是四臂交叉；
+  禁止用“被旋转的 0”解释带直边的形状；两视角一致才输入。
+- 本地逐字 OCR：`ocr_scene` 支持 `split=N` 或 `cells`；实测 RapidOCR 对扭曲手写体验证码
+  整串和单字都返回空，因此只作弱参考。
+- 安装包：`build-installer` 把 `image_ops.py`、`ocr.py` 和 `server.py` 一起打进负载，
+  `install.ps1` 复制到 `stt` 目录；wheel 解析支持 cp3x-abi3，跳过 Python 2 的 `pyreadline`，
+  修掉 opencv 被误判为“没有 wheel”的阻塞。
+- 单元测试：core 16、image_ops、ocr_cells 4、input_release、scene 5、scene_mapping 9、
+  scene_tools 25，全部通过。
+- 实机样本：QDY 四次独立读数全部正确；SQM9 四次全部正确（旧主模型读成 SOM9）。
+
+## 仍需人工确认
+
+- 在 NVDA 里实按语音热键：本机只验证到“侧车能起、端口能应答”，没有在夜间真正开 NVDA 录音。
+- 真实网站验证码的连续通过率和刷新按钮定位。
+- 多显示器、负坐标、DPI 缩放下的截图映射。
+- 语音服务孤儿进程清理。
+- GitHub Release 资产下载校验。
+- 国内网络下把 PyPI 完全阻断时的安装（镜像 simple 索引取地址已修，但没有在断网环境实测）。
+
+## 已知限制
+
+- `read_captcha` 每次 4 个请求，约 4-6 秒；比单次慢，但比填错重试快。
+- 本地 OCR 对扭曲手写体验证码基本不可用。
+- 视觉模型对个别字符仍可能四次都错；目前靠多数投票和单字复查兜底。
+- 截图后 `wx.Image` 处理在 worker 线程，理论上非线程安全，目前实测可用。
+- 嵌入式 Python 的 `_pth` 模式不加载 `site`，所以任何“把包丢进 `Lib\site-packages`”的思路
+  在侧车这边都不成立；依赖只能放 `vendor` 并显式加进 `sys.path`。
+
+## 下一步
+
+PDF 阅读模块，设计与取舍见 `docs/HANDOVER-PDF.md`。先做阶段 0 的三个原型：
+WebView2 在 NVDA 里的焦点与浏览模式、双栏论文的阅读顺序、扫描页 OCR 与 AI 补版面的取舍。

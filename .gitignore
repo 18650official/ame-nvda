@@ -5,6 +5,7 @@ __pycache__/
 *.log
 *.nvda-addon
 *.zip
+.venv/
 stt/vendor/
 stt/models/
 stt/tmp/

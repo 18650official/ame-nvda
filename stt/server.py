@@ -16,6 +16,9 @@ import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+# 嵌入式 Python（python312._pth）不会把脚本目录放进 sys.path，
+# 必须自己加，否则 import image_ops / ocr 直接失败，侧车启动即退出。
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
 DEFAULT_MODEL = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
@@ -88,14 +91,35 @@ def list_devices() -> list[dict]:
         p.terminate()
 
 
+# 远程桌面、虚拟声卡和“声音映射器”常常能打开但录不到人声，只作为最后兜底。
+VIRTUAL_HINTS = (
+    "远程",
+    "remote",
+    "virtual",
+    "虚拟",
+    "todesk",
+    "steam",
+    "obs",
+    "vb-audio",
+    "voicemeeter",
+)
+MAPPER_HINTS = ("声音映射器", "sound mapper")
+
+
 def pick_device(devices: list[dict], requested: int) -> dict:
+    if not devices:
+        raise RuntimeError("没有找到任何录音设备")
     if requested is not None and requested >= 0:
         for item in devices:
             if item["index"] == requested:
                 return item
     for item in devices:
-        name = item["name"]
-        if "远程" not in name and "Remote" not in name:
+        name = item["name"].lower()
+        if not any(hint in name for hint in VIRTUAL_HINTS + MAPPER_HINTS):
+            return item
+    for item in devices:
+        name = item["name"].lower()
+        if not any(hint in name for hint in VIRTUAL_HINTS):
             return item
     return devices[0]
 

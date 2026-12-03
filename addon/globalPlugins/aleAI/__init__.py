@@ -355,33 +355,77 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     # 本地语音识别进程
     # ------------------------------------------------------------------
 
+    def _stt_roots(self) -> list[str]:
+        """按优先级列出可能放着 stt\\ 的目录。
+
+        安装版把 stt 放在 %APPDATA%\\nvda\\ale-ai，开发版放在仓库根目录；
+        换电脑后仓库文件夹可能改名（ale-nvda / ame-nvda），所以不能只写死一条路径。
+        """
+        here = os.path.dirname(os.path.abspath(__file__))
+        addon_root = os.path.dirname(os.path.dirname(here))
+        roots = [
+            str(self.settings.config_dir),
+            addon_root,
+            os.path.join(addon_root, os.pardir),
+            r"D:\Dev\Rust\ALE\ame-nvda",
+            r"D:\Dev\Rust\ALE\ale-nvda",
+            r"D:\Dev\Rust\ALE",
+        ]
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in roots:
+            path = os.path.abspath(item)
+            if path not in seen:
+                seen.add(path)
+                ordered.append(path)
+        return ordered
+
     def _stt_server_path(self) -> str:
         configured = str(self.settings.voice.get("local_server", "") or "").strip()
         if configured and os.path.isfile(configured):
             return configured
-        here = os.path.dirname(os.path.abspath(__file__))
-        candidates = [
-            os.path.join(os.path.dirname(os.path.dirname(here)), "stt", "server.py"),
-            r"D:\Dev\Rust\ALE\ale-nvda\stt\server.py",
-        ]
-        for path in candidates:
-            if os.path.isfile(path):
-                return path
+        for root in self._stt_roots():
+            candidate = os.path.join(root, "stt", "server.py")
+            if os.path.isfile(candidate):
+                return candidate
         return ""
 
-    def _stt_python(self) -> str:
+    def _stt_python(self, server: str = "") -> str:
         configured = str(self.settings.voice.get("local_python", "") or "").strip()
-        if configured and os.path.isfile(configured):
-            return configured
-        candidates = [
-            r"D:\Program Files (x86)\Python\python.exe",
-            r"C:\Program Files\Python312\python.exe",
-            shutil.which("python.exe") or "",
-        ]
+        candidates: list[str] = []
+        if configured:
+            candidates.append(configured)
+        sidecar = os.path.dirname(server) if server else ""
+        if sidecar:
+            # 安装版自带的 Python 3.12 embeddable
+            candidates.append(os.path.join(sidecar, "python", "python.exe"))
+        for root in self._stt_roots():
+            candidates.append(os.path.join(root, "stt", "python", "python.exe"))
+            candidates.append(os.path.join(root, ".venv", "Scripts", "python.exe"))
+        candidates.append(shutil.which("python.exe") or "")
         for path in candidates:
             if path and os.path.isfile(path):
                 return path
         return ""
+
+    def stt_log_tail(self, lines: int = 6) -> str:
+        """读侧车日志末尾几行。日志由子进程写，可能是 UTF-8 也可能是 GBK。"""
+        path = self.settings.config_dir / "stt.log"
+        try:
+            raw = path.read_bytes()
+        except Exception:
+            return ""
+        text = ""
+        for encoding in ("utf-8", "gbk"):
+            try:
+                text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not text:
+            text = raw.decode("utf-8", "replace")
+        items = [line.strip() for line in text.splitlines() if line.strip()]
+        return " ｜ ".join(items[-lines:])
 
     def _start_stt_server(self) -> None:
         import voice
@@ -394,10 +438,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             log.info("Ale AI: 本地语音识别已在运行")
             return
         server = self._stt_server_path()
-        python = self._stt_python()
+        python = self._stt_python(server)
         if not server or not python:
             log.warning("Ale AI: 找不到本地语音识别服务或 Python（server=%s python=%s）", server, python)
             return
+        log.info("Ale AI: 语音侧车 server=%s python=%s", server, python)
         log_path = self.settings.config_dir / "stt.log"
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1205,10 +1250,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return
             # 不在 NVDA 进程里直接调用 winmm 录音：ctypes 回调在 64 位 Python 3.13
             # 下可能直接让 NVDA 崩溃。没有本地语音服务时只报错，不降级到进程内录音。
-            raise RuntimeError(
-                "本地语音服务没有启动。请重新运行 Ale AI 安装程序修复语音服务，或查看 "
-                + str(self.settings.config_dir / "stt.log")
+            detail = self.stt_log_tail()
+            hint = "本地语音服务没有启动。请重新运行 Ale AI 安装程序修复语音服务，或查看 " + str(
+                self.settings.config_dir / "stt.log"
             )
+            if detail:
+                hint += "。日志末尾：" + detail
+            raise RuntimeError(hint)
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             log.warning("Ale AI: 语音输入失败：%s", message)

@@ -323,6 +323,8 @@ class SceneSession:
         if hold_ms < 0 or hold_ms > MAX_CLICK_HOLD_MS:
             raise RuntimeError(f"按住时长必须在 0 到 {MAX_CLICK_HOLD_MS} 毫秒之间")
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
+        if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
+            raise RuntimeError(f"点击坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内")
         if button == "left" and int(count) == 1 and int(hold_ms) == 0:
             self.actions.click_human(screen_x, screen_y)
         else:

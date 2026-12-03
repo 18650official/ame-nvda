@@ -649,9 +649,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 if self.cancel.is_set():
                     raise Cancelled()
                 if self.captcha_mode and not self._captcha_extended:
-                    deadline = started + 120
+                    deadline = started + 50
                     self._captcha_extended = True
-                    self.log_event("captcha_budget", seconds=120)
+                    self.log_event("captcha_budget", seconds=50)
                 if not self._thought_hint and (_step >= 15 or time.monotonic() - started > 30):
                     self._thought_hint = True
                     messages.append(

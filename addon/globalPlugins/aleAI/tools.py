@@ -358,6 +358,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "click_sequence",
+            "description": "按顺序连续点击多个点，一次调用完成，减少往返。points 为 [x,y] 数组或 mark_scene 的编号对象。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "delay_ms": {"type": "integer"},
+                },
+                "required": ["hash", "points"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "mark_scene",
             "description": "在截图哈希上给候选框画编号【1】【2】，返回带编号的图和“编号→图片坐标/屏幕坐标”的映射。",
             "parameters": {
@@ -1033,6 +1049,20 @@ class ToolRunner:
             f"屏幕矩形 {data['screen_rect']}。"
         )
         return self._scene_image(data, note)
+
+    def tool_click_sequence(self, args: dict[str, Any]) -> Any:
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        delay = max(150, min(1200, int(args.get("delay_ms", 350))))
+        points = list(args.get("points") or [])
+        done = []
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                raise RuntimeError("points 里每一项都要是 [x,y]")
+            session.click(hash, float(point[0]), float(point[1]))
+            done.append([float(point[0]), float(point[1])])
+            time.sleep(delay / 1000.0)
+        return {"ok": True, "clicked": done, "hash": hash, "delay_ms": delay}
 
     def tool_click_scene(self, args: dict[str, Any]) -> Any:
         session = self._scene()

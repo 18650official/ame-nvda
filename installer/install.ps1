@@ -330,7 +330,7 @@ function Get-AleProxyDisplay {
 }
 
 function New-AleWebRequest {
-    param([string]$Url, [string]$Method = 'GET')
+    param([string]$Url, [string]$Method = 'GET', [switch]$Direct)
     $request = [System.Net.HttpWebRequest]::Create($Url)
     $request.Method = $Method
     $request.UserAgent = 'AleAI-Installer/1.0'
@@ -338,18 +338,28 @@ function New-AleWebRequest {
     $request.ReadWriteTimeout = 600000
     $request.AllowAutoRedirect = $true
     $request.MaximumAutomaticRedirections = 10
+    if ($Direct) {
+        $request.Proxy = $null
+        return $request
+    }
     $proxy = Get-AleProxy -Url $Url
-    if ($proxy) { $request.Proxy = $proxy }
+    if ($proxy) {
+        $request.Proxy = $proxy
+    } else {
+        # 不跟随系统 WinINET 代理。很多机器上系统代理指向已关闭的本地端口，
+        # 会让所有 HTTPS 下载都失败；只有显式设置 HTTPS_PROXY 时才使用代理。
+        $request.Proxy = $null
+    }
     return $request
 }
 
 function Get-AleJson {
-    param([string]$Url, [int]$Attempts = 3, [int]$TimeoutSec = 40)
+    param([string]$Url, [int]$Attempts = 3, [int]$TimeoutSec = 40, [switch]$Direct)
     $lastError = $null
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         $response = $null
         try {
-            $request = New-AleWebRequest -Url $Url -Method 'GET'
+            $request = New-AleWebRequest -Url $Url -Method 'GET' -Direct:$Direct
             $request.Timeout = $TimeoutSec * 1000
             $response = $request.GetResponse()
             $stream = $response.GetResponseStream()
@@ -368,11 +378,14 @@ function Get-AleJson {
             if ($response) { $response.Close() }
         }
     }
+    if (-not $Direct -and (Get-AleProxyRaw -Url $Url)) {
+        return Get-AleJson -Url $Url -Attempts 1 -TimeoutSec $TimeoutSec -Direct
+    }
     throw $lastError
 }
 
 function Test-AleUrl {
-    param([string]$Url, [int]$TimeoutSec = 25)
+    param([string]$Url, [int]$TimeoutSec = 25, [switch]$Direct)
     $methods = New-Object System.Collections.ArrayList
     [void]$methods.Add('HEAD')
     $lastError = ''
@@ -382,7 +395,7 @@ function Test-AleUrl {
         $index++
         $response = $null
         try {
-            $request = New-AleWebRequest -Url $Url -Method $method
+            $request = New-AleWebRequest -Url $Url -Method $method -Direct:$Direct
             $request.Timeout = $TimeoutSec * 1000
             if ($method -eq 'GET') { $request.AddRange(0, 0) }
             $response = $request.GetResponse()
@@ -423,6 +436,9 @@ function Test-AleUrl {
         } finally {
             if ($response) { $response.Close() }
         }
+    }
+    if (-not $Direct -and (Get-AleProxyRaw -Url $Url)) {
+        return Test-AleUrl -Url $Url -TimeoutSec $TimeoutSec -Direct
     }
     return [pscustomobject]@{
         Ok = $false
@@ -475,7 +491,8 @@ function Invoke-AleDownload {
         [double]$Weight = 1,
         [int]$Attempts = 3,
         [int]$ConnectTimeoutSec = 60,
-        [long]$MinBytes = 0
+        [long]$MinBytes = 0,
+        [switch]$Direct
     )
     $parent = Split-Path -Parent $Destination
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
@@ -487,7 +504,7 @@ function Invoke-AleDownload {
         try {
             Test-AleCancelled $Sync
             if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
-            $request = New-AleWebRequest -Url $Url -Method 'GET'
+            $request = New-AleWebRequest -Url $Url -Method 'GET' -Direct:$Direct
             $request.Timeout = $ConnectTimeoutSec * 1000
             $response = $request.GetResponse()
             $total = [long]$response.ContentLength
@@ -587,6 +604,20 @@ function Invoke-AleDownloadFromUrls {
             Test-AleCancelled $Sync
             $lastError = $_
             Add-AleLog $Sync ('下载地址失败：{0}。原因：{1}' -f $url, $_.Exception.Message)
+            if (Get-AleProxyRaw -Url $url) {
+                try {
+                    Add-AleLog $Sync '代理下载失败，改用直连重试一次。'
+                    Invoke-AleDownload -Url $url -Destination $Destination -Label $Label -Sync $Sync `
+                        -BasePercent $BasePercent -Weight $Weight -Attempts 1 `
+                        -ConnectTimeoutSec $connectTimeout -MinBytes $MinBytes -Direct
+                    return $url
+                } catch [System.OperationCanceledException] {
+                    throw
+                } catch {
+                    $lastError = $_
+                    Add-AleLog $Sync ('直连也失败：{0}' -f $_.Exception.Message)
+                }
+            }
         }
     }
     throw ('无法下载 {0}：{1}' -f $Label, $lastError.Exception.Message)
@@ -892,9 +923,25 @@ function Test-AleWheelsMatch {
     return (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir)
 }
 
+function Test-AleWheelsFresh {
+    param($Plan, [string]$InstallerVersion)
+    if (-not $InstallerVersion) { return $false }
+    $manifest = Join-Path $Plan.SttDir 'install-manifest.json'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return $false }
+    try {
+        $data = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($manifest, [System.Text.Encoding]::UTF8))
+        if ([string]$data.installer -ne $InstallerVersion) { return $false }
+        if ([string]$data.python -ne [string]$Plan.PythonVersion) { return $false }
+    } catch {
+        return $false
+    }
+    return (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir)
+}
+
 function Save-AleInstallManifest {
     param($Plan, [string]$Fingerprint, $Wheels)
     $record = [ordered]@{
+        installer = (Get-AleAddonPackageVersion -Path $Plan.AddonSource)
         python = [string]$Plan.PythonVersion
         wheels = $Fingerprint
         wheel_list = @($Wheels | Where-Object { $_.Ok } | ForEach-Object {
@@ -909,6 +956,12 @@ function Install-AleWheels {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
     Add-AleStatus $Sync '步骤 c：下载并解压语音依赖'
     Add-AleLog $Sync '步骤 c：从 PyPI 获取 sherpa-onnx、sherpa-onnx-core、numpy、PyAudio 的 cp312 / win_amd64 wheel。'
+    $installerVersion = Get-AleAddonPackageVersion -Path $Plan.AddonSource
+    if (Test-AleWheelsFresh -Plan $Plan -InstallerVersion $installerVersion) {
+        Add-AleLog $Sync ('  依赖与当前安装版本 {0} 一致，跳过联网检查。' -f $installerVersion)
+        Add-AleProgress $Sync ($Start + $Weight) '语音依赖已是最新，已跳过'
+        return
+    }
     $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
     if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
     $fingerprint = Get-AleWheelFingerprint -Wheels $wheels

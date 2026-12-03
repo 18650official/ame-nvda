@@ -2,6 +2,7 @@
 """验证码类型与图像工程路由知识（来自论文 2611.11355 与公开的验证码形态总结）。"""
 
 CAPTCHA_TYPES = [
+    ("依次点击图标", "提示图标很小、背景干扰强", "先裁提示行放大，再 quantize 256 色 + som_grid 九宫格 + mark_scene 编号", "一次给出编号顺序，click_sequence 批量点击"),
     ("扭曲字符/算术", "噪点、干扰线、粘连", "gray → threshold → denoise → scale", "直接读字符或数字"),
     ("滑块拼图", "缺口与背景色差小", "canny 或 template_match 找缺口；scale 放大", "确认偏移后 drag_smooth，带过冲与回拉"),
     ("图标/文字按序点选", "低对比度、颜色混淆", "channel(lab/hsv)+equalize → som_boxes 编号", "让模型只回答编号序列，再按编号点击"),

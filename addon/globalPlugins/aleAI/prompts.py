@@ -65,6 +65,7 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
 47. 低对比度图标先试 quantize 256 色，再用 som_grid 九宫格选高概率区域，放大比对；同一分支超过 5 层没有结果，就 revert_scene 回父节点或兄弟节点重新规划。
 48. 需要看清被挡住的内容时，调用 minimize_window(target="chat") 最小化对话窗自己，截完图再 restore_chat；需要收起用户的应用时用 target="app"。禁止模拟 Win+Down 或 Alt+F9。
 49. 多个点要按顺序点击时，一次性调用 click_sequence 传完整顺序，不要每点一次就问一次；间隔用默认 350 毫秒。
+50. “依次点击图标”类验证码：先 captcha_zoom 只裁顶部提示行放大，认清顺序；再对主图 quantize 256 色 + som_grid 九宫格 + mark_scene 编号；模型一次给出编号顺序；最后 click_sequence 批量点击。不要每点一次问一次。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

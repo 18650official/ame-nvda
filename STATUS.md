@@ -1,8 +1,33 @@
-# 状态清单（更新：0.1.11 验证码编号闭环）
+# 状态清单（更新：0.1.12 场景层数与工具停用修复）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.11
+- 当前版本：0.1.12
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.12 裁切层数、失败停用、坐标边界（已在本机验证）
+
+实测一轮 20 步里有两处硬阻塞，都不是模型“想不明白”，是代码把它挡住了：
+
+- `crop_scene` 两次报“截图深度超过上限 3”：`SceneTree.crop` 用的是 `max_depth`（3），
+  而 `add_variant`（放大/增强）用的是 `max_variant_depth`（8）。同一个 depth 计数器两套上限，
+  于是“放大过的图不能再裁”，提示行的小图标永远放不大。
+- 连续两次场景失败后 `_scene_blocked` 把 `SCENE_TOOLS` 整体停用，**连 `click_scene` 都发不出去**。
+  验证码画在画布上、控件树里没有目标时，这就成了死锁。
+
+修复：
+
+- `scene.py` / `scene_tools.py`：裁切、放大、增强共用 `max_variant_depth`，`max_depth` 不再拦截派生层。
+- `__init__.py`：新增 `SCENE_LOOK_TOOLS`，连续失败只停用“看一眼”的工具（截图/裁切/放大/编号），
+  `click_scene`、`click_sequence`、`drag_scene`、`scroll_scene` 照常可用；失败提示也改成这个说法。
+- 坐标边界：`click`/`drag`/`scroll` 统一先 `_check_point` 再换算屏幕坐标（原来 click 是先换算后校验，
+  drag/scroll 完全不校验）；`click_sequence` 先校验全部点再开始点，避免第 3 个点越界时前两个已经点出去。
+- `prompts`：新增 58b（截屏前确认前台窗口，`read_tree` 只有个位数节点就是焦点跑偏）、
+  58c（被停用后直接用已有坐标点，不要继续截图）；58 改为“树能定位用 find_node，画布图标先编号，
+  编号两次不准允许在已放大的图上直接 click_scene”。
+
+验证：`pytest` 47 passed；`tests/test_scene_tools.py`（25 项）与 `tests/test_scene.py` 单独运行都通过；
+新增 `test_crop_after_enlarging_is_allowed` 覆盖“放大后还能再裁”；`test_scene.py` 的裁切上限断言
+改为跟随 `max_variant_depth`。
 
 ## 0.1.11 图标验证码“只放大不点击”修复（已在本机验证）
 

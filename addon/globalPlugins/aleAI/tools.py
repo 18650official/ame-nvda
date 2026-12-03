@@ -1439,10 +1439,19 @@ class ToolRunner:
         hash = str(args.get("hash") or "")
         delay = max(150, min(1200, int(args.get("delay_ms", 350))))
         points = list(args.get("points") or [])
-        done = []
-        for point in points:
+        if not points:
+            raise RuntimeError("points 不能为空")
+        # 先把所有点校验完再开始点：否则第 3 个点越界时，前两个已经点出去了。
+        node = session._node(hash)
+        for index, point in enumerate(points, start=1):
             if not isinstance(point, (list, tuple)) or len(point) < 2:
                 raise RuntimeError("points 里每一项都要是 [x,y]")
+            try:
+                session._check_point(node, float(point[0]), float(point[1]))
+            except RuntimeError as exc:
+                raise RuntimeError(f"第 {index} 个点无法点击：{exc}") from exc
+        done = []
+        for point in points:
             session.click(hash, float(point[0]), float(point[1]))
             done.append([float(point[0]), float(point[1])])
             time.sleep(delay / 1000.0)

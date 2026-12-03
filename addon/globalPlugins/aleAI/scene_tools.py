@@ -211,9 +211,17 @@ class SceneSession:
         node = self._node(hash)
         x1, y1, x2, y2 = (int(value) for value in (x1, y1, x2, y2))
         if not (0 <= x1 < x2 <= node.image_width and 0 <= y1 < y2 <= node.image_height):
-            raise RuntimeError("裁切矩形超出当前图片范围")
-        if node.depth + 1 > self.tree.max_depth:
-            raise RuntimeError(f"截图深度超过上限 {self.tree.max_depth}，只能回退或点击")
+            raise RuntimeError(
+                f"裁切矩形超出当前图片范围：{x1},{y1},{x2},{y2} 不在 "
+                f"{node.image_width}x{node.image_height} 内"
+            )
+        # 裁切和缩放/增强都是“派生一层”，共用同一个上限。
+        # 以前裁切单独用 max_depth（3），放大两次的图就再也裁不动了。
+        if node.depth + 1 > self.tree.max_variant_depth:
+            raise RuntimeError(
+                f"截图层数超过上限 {self.tree.max_variant_depth}"
+                "（裁切、放大、增强共用一层）；用 revert 回到上层，或直接 click_scene 点已有坐标"
+            )
         parent_jpeg = self._read_jpeg(node)
         cropped, _size = self.ops.crop(parent_jpeg, x1, y1, x2, y2)
         child = self.tree.crop(node.hash, (x1, y1, x2, y2))
@@ -349,9 +357,9 @@ class SceneSession:
         hold_ms = int(hold_ms)
         if hold_ms < 0 or hold_ms > MAX_CLICK_HOLD_MS:
             raise RuntimeError(f"按住时长必须在 0 到 {MAX_CLICK_HOLD_MS} 毫秒之间")
+        # 先校验图片坐标，再做屏幕映射：越界时不该先算出一个屏幕点。
+        self._check_point(node, x, y)
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
-        if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
-            raise RuntimeError(f"点击坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内")
         if button == "left" and int(count) == 1 and int(hold_ms) == 0:
             self.actions.click_human(screen_x, screen_y)
         else:
@@ -383,6 +391,8 @@ class SceneSession:
         duration_ms = int(duration_ms)
         if duration_ms < 50 or duration_ms > MAX_DRAG_MS:
             raise RuntimeError(f"拖动时长必须在 50 到 {MAX_DRAG_MS} 毫秒之间")
+        self._check_point(node, x1, y1)
+        self._check_point(node, x2, y2)
         screen_x1, screen_y1 = self.tree.point_to_screen(node.hash, float(x1), float(y1))
         screen_x2, screen_y2 = self.tree.point_to_screen(node.hash, float(x2), float(y2))
         self.actions.mouse_drag(
@@ -407,6 +417,7 @@ class SceneSession:
             raise RuntimeError(f"滚动格数必须在 -{MAX_SCROLL_CLICKS} 到 {MAX_SCROLL_CLICKS} 之间")
         if clicks == 0:
             raise RuntimeError("滚动格数不能为 0")
+        self._check_point(node, x, y)
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
         self.actions.mouse_scroll(screen_x, screen_y, clicks)
         stale = self._after_mouse()
@@ -476,6 +487,14 @@ class SceneSession:
         if node is None:
             raise RuntimeError("截图哈希不存在，请先 capture_scene")
         return node
+
+    @staticmethod
+    def _check_point(node: Any, x: float, y: float) -> None:
+        """点击/拖动/滚动前先校验图片坐标，越界要报清楚，不要先换算屏幕坐标。"""
+        if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
+            raise RuntimeError(
+                f"坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内"
+            )
 
     @staticmethod
     def _normalize_ops(ops: list[dict[str, Any]]) -> list[dict[str, Any]]:

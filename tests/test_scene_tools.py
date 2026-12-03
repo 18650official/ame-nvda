@@ -158,8 +158,9 @@ class SceneSessionTests(unittest.TestCase):
         self.assertTrue((self.dir / "scene.json").is_file())
         self.assertEqual(len(list((self.dir / "shots").glob("*.jpg"))), 3)
 
-    def test_depth_limit(self):
-        session = self.make(max_depth=2)
+    def test_derived_depth_limit(self):
+        # 裁切和放大共用 max_variant_depth；capture 本身算第 1 层。
+        session = self.make(max_variant_depth=2)
         master = session.capture()
         first = session.crop(master["hash"], 0, 0, 100, 100)
         with self.assertRaises(RuntimeError):
@@ -323,11 +324,12 @@ class SceneSessionTests(unittest.TestCase):
         self.assertEqual(node.kind, "variant")
         self.assertEqual(node.ops, ["canny", "threshold"])
 
-    def test_variant_depth_uses_its_own_limit(self):
+    def test_crop_and_process_share_variant_limit(self):
         image = FakeImageProcess()
         session = self.make(max_depth=2, max_variant_depth=4, image=image)
         master = session.capture()
         first = session.crop(master["hash"], 0, 0, 200, 150)
+        self.assertEqual(first["depth"], 2)
         variant = session.process(first["hash"], [{"op": "gray"}])
         self.assertEqual(variant["depth"], 3)
         variant = session.process(variant["hash"], [{"op": "invert"}])
@@ -335,18 +337,22 @@ class SceneSessionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             session.process(variant["hash"], [{"op": "gray"}])
 
-        # 裁切仍只受 max_depth 限制
-        with self.assertRaises(RuntimeError):
-            session.crop(first["hash"], 0, 0, 10, 10)
-
-    def test_process_crop_still_limited_by_capture_depth(self):
-        session = self.make(max_depth=2, max_variant_depth=8, image=FakeImageProcess())
-        master = session.capture()
-        first = session.crop(master["hash"], 0, 0, 200, 150)
-        # 先处理成深度 3 的变体，再裁切仍然是 max_depth=2 的禁区
-        variant = session.process(first["hash"], [{"op": "gray"}])
+        # 裁切走同一个上限，不再被更小的 max_depth 卡住
         with self.assertRaises(RuntimeError):
             session.crop(variant["hash"], 0, 0, 10, 10)
+        self.assertEqual(session.crop(first["hash"], 0, 0, 10, 10)["depth"], 3)
+
+    def test_crop_after_enlarging_is_allowed(self):
+        """放大/增强过的图还能继续裁——这就是“截图深度超过上限 3”卡住的地方。"""
+        session = self.make(max_depth=3, max_variant_depth=8, image=FakeImageProcess())
+        master = session.capture()
+        zoomed = session.crop(master["hash"], 0, 0, 400, 300)
+        self.assertEqual(zoomed["depth"], 2)
+        bigger = session.process(zoomed["hash"], [{"op": "scale", "factor": 3}])
+        self.assertEqual(bigger["depth"], 3)
+        hint = session.crop(bigger["hash"], 10, 10, 200, 80)
+        self.assertEqual(hint["depth"], 4)
+        self.assertEqual(session.crop(hint["hash"], 5, 5, 100, 40)["depth"], 5)
 
     def test_process_uses_local_sidecar_socket(self):
         import base64

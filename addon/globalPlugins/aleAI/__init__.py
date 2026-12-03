@@ -59,6 +59,17 @@ SCENE_TOOLS = {
     "drag_scene",
     "scroll_scene",
 }
+# 连续失败后只停用“看一眼”的工具，点击类照常可用。
+# 验证码画在画布上时控件树里没有目标，连点击都禁掉就彻底卡死了。
+SCENE_LOOK_TOOLS = {
+    "capture_scene",
+    "crop_scene",
+    "revert_scene",
+    "mark_scene",
+    "process_scene",
+    "captcha_zoom",
+    "captcha_candidates",
+}
 MUTATING_TOOLS = {
     "click",
     "type_text",
@@ -69,7 +80,11 @@ MUTATING_TOOLS = {
     "drag_scene",
     "scroll_scene",
 }
-SCENE_PENALTY_MESSAGE = "已连续失败两次，请改用控件树读取，不要再截图点击"
+SCENE_PENALTY_MESSAGE = (
+    "已连续失败两次：本轮不要再截图、放大或编号。"
+    "若已经有坐标，直接用 click_scene 或 click_sequence 点；"
+    "没有坐标就改用 read_tree，或 revert_scene 回上一层再裁。"
+)
 
 HOTKEY_SCRIPTS = {
     "settings": "settings",
@@ -876,7 +891,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         brief = "正在执行 " + call.name
                     self.set_status(brief)
                     self.say(brief)
-                    blocked = call.name in SCENE_TOOLS and self._scene_blocked
+                    blocked = call.name in SCENE_LOOK_TOOLS and self._scene_blocked
                     if not blocked and call.name in MUTATING_TOOLS and self.policy.want_before_action():
                         shot = self._grab("操作前截图")
                         if shot:
@@ -884,7 +899,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     log.info('Ale AI: 调用工具 %s %s', call.name, call.arguments[:200])
                     if blocked:
                         output, image = (
-                            '{"ok": false, "error": "本轮截图与鼠标工具已停用：已连续失败两次，请改用 read_tree 和 find_node"}',
+                            '{"ok": false, "error": "本轮已停用截图、放大与编号（连续失败两次）。'
+                            '点击仍然可用：用 click_scene 或 click_sequence 直接点已有坐标；'
+                            '没有坐标就先 read_tree，或 revert_scene 回上一层再裁"}',
                             None,
                         )
                         self.log_event("scene_blocked", tool=call.name)

@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon" / "globalPl
 
 from scene import SceneNode, SceneTree
 
-t = SceneTree(max_nodes=4, max_depth=2)
+t = SceneTree(max_nodes=4, max_depth=2, max_variant_depth=2)
 root = t.add_root()
 master = t.add_master((0, 0, 1920, 1080), (1280, 720))
 assert root.depth == 0 and master.depth == 1 and t.current == master.hash
@@ -90,12 +90,14 @@ try:
 except RuntimeError:
     pass
 
-# crop 仍只受 max_depth 限制，不被 max_variant_depth 放宽
-crop_limited = SceneTree(max_depth=1, max_variant_depth=8)
+# 裁切和变体共用 max_variant_depth；放大过的图仍然可以再裁
+crop_limited = SceneTree(max_depth=1, max_variant_depth=2)
 crop_master = crop_limited.add_master((0, 0, 100, 100), (100, 100))
+crop_child = crop_limited.crop(crop_master.hash, (0, 0, 50, 50))
+assert crop_child.depth == 2
 try:
-    crop_limited.crop(crop_master.hash, (0, 0, 10, 10))
-    raise SystemExit("crop depth 2 accepted with max_depth 1")
+    crop_limited.crop(crop_child.hash, (0, 0, 10, 10))
+    raise SystemExit("crop depth 3 accepted with max_variant_depth 2")
 except RuntimeError:
     pass
 

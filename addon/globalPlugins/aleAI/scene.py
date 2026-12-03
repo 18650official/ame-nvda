@@ -129,8 +129,13 @@ class SceneTree:
 
     def crop(self, parent_hash: str, rect: tuple[int, int, int, int]) -> SceneNode:
         parent = self.nodes[parent_hash]
-        if parent.depth + 1 > self.max_depth:
-            raise RuntimeError(f"截图深度超过上限 {self.max_depth}，只能回退或点击")
+        # 裁切、放大、增强都是“派生一层”，共用一个上限。
+        # 以前这里用 max_depth（3），放大两次的图就再也裁不动。
+        if parent.depth + 1 > self.max_variant_depth:
+            raise RuntimeError(
+                f"截图层数超过上限 {self.max_variant_depth}"
+                "（裁切、放大、增强共用一层）；用 revert 回到上层，或直接 click_scene"
+            )
         x1, y1, x2, y2 = rect
         if not (0 <= x1 < x2 <= parent.image_width and 0 <= y1 < y2 <= parent.image_height):
             raise RuntimeError("裁切矩形超出父图范围")
@@ -165,7 +170,7 @@ class SceneTree:
     ) -> SceneNode:
         """为处理后的图片创建变体节点：屏幕矩形与父节点完全相同。
 
-        变体深度用 max_variant_depth 限制，不占用 capture/crop 的 max_depth。
+        变体与裁切共用 max_variant_depth 限制。
         """
         parent = self.nodes.get(parent_hash)
         if parent is None:

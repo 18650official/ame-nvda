@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "vendor"))
 
 DEFAULT_MODEL = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+
+import image_ops
 RECORD_STOP = threading.Event()
 AUDIO_LOCK = threading.Lock()
 
@@ -226,6 +228,10 @@ class Server:
         if cmd == "stop_record":
             RECORD_STOP.set()
             return {"ok": True}
+        if cmd == "image":
+            raw = base64.b64decode(request.get("image_b64", ""))
+            out, meta = image_ops.apply(raw, list(request.get("ops") or []))
+            return {"ok": True, "image_b64": base64.b64encode(out).decode("ascii"), "meta": meta}
         if cmd == "transcribe":
             wav = base64.b64decode(request.get("wav_b64", ""))
             return {"ok": True, "text": self.transcribe(wav)}

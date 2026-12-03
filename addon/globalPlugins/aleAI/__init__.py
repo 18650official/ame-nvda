@@ -977,6 +977,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         i = 0
         while i < len(messages):
             m = messages[i]
+            if m.get("role") == "tool":
+                i += 1
+                continue
             if m.get("role") == "assistant" and m.get("tool_calls"):
                 ids = [c.get("id") for c in m["tool_calls"]]
                 j = i + 1

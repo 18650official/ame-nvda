@@ -334,19 +334,16 @@ def drag_smooth(
 
 
 def release_all_input() -> list[str]:
-    """强制释放所有可能按下的鼠标键和键盘键，返回释放了哪些。"""
+    """只释放本轮真正按下且仍未抬起的键和鼠标键。"""
     released: list[str] = []
-    for name, down, up in (
-        ("left", MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        ("right", MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        ("middle", MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    ):
-        try:
-            _mouse(0, 0, up)
-            released.append("mouse:" + name)
-        except Exception:
-            pass
-    _HELD_MOUSE.clear()
+    for name, up in (("left", MOUSEEVENTF_LEFTUP), ("right", MOUSEEVENTF_RIGHTUP), ("middle", MOUSEEVENTF_MIDDLEUP)):
+        if name in _HELD_MOUSE:
+            try:
+                _mouse(0, 0, up)
+                released.append("mouse:" + name)
+            except Exception:
+                pass
+            _HELD_MOUSE.discard(name)
     for vk in list(_HELD_KEYS):
         try:
             _key_event(vk, KEYEVENTF_KEYUP)
@@ -359,6 +356,7 @@ def release_all_input() -> list[str]:
     except Exception:
         pass
     return released
+
 
 def mouse_click(x: int, y: int, button: str = "left", count: int = 1, hold_ms: int = 0) -> None:
     """在屏幕坐标点击。count 为 1/2/3 表示单击/双击/三连击，hold_ms 是每次按住的时长。"""

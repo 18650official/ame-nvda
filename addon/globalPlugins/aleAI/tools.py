@@ -339,6 +339,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ocr_scene",
+            "description": "仅用于文字/字符类验证码：对截图哈希（可带裁切矩形）调用本地 CPU OCR，返回文本和置信度。图标、滑块、旋转类不要用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x1": {"type": "integer"}, "y1": {"type": "integer"},
+                    "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                },
+                "required": ["hash"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "captcha_candidates",
             "description": "仅用于“依次点击/找图标”类验证码：本地找候选图形，裁切放大拼成带编号的对照图，返回编号图和映射。失败就继续用原图。",
             "parameters": {
@@ -1012,6 +1028,32 @@ class ToolRunner:
             pass
         self.plugin.log_event("captcha_mode")
         return {"ok": True, "mode": "captcha", "budget_seconds": 120}
+
+    def tool_ocr_scene(self, args: dict[str, Any]) -> Any:
+        import base64
+        import json as _json
+        import socket
+
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        if all(key in args for key in ("x1", "y1", "x2", "y2")):
+            data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
+        else:
+            data = session.revert(hash)
+        payload = _json.dumps({"cmd": "ocr", "image_b64": base64.b64encode(data["jpeg"]).decode("ascii")}).encode() + b"\n"
+        with socket.create_connection(("127.0.0.1", 37660), timeout=30) as sock:
+            sock.settimeout(60)
+            sock.sendall(payload)
+            buffer = b""
+            while b"\n" not in buffer:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+        reply = _json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
+        if not reply.get("ok"):
+            raise RuntimeError(str(reply.get("error", "OCR 失败")))
+        return reply
 
     def tool_captcha_candidates(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

@@ -69,6 +69,7 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
 51. 只在“依次点击/找图标”类验证码上先试 captcha_candidates：它给出候选切片编号图。候选不准就回退原图，用 captcha_zoom 和 mark_scene，不要强行只用候选。
 52. 绝对不要要求用户“念出/读出/描述”图片或验证码内容，也不要建议盲人用户自己看图；这不是他们能完成的动作。看不清就换图像方法，仍失败就说明识别不了并询问是否跳过或换方式。
 53. 文字验证码：captcha_zoom 在原始分辨率上裁切并放大 4 倍，再试 quantize、灰度、threshold、denoise；仍失败按 52 处理。
+54. ocr_scene 只用于文字/字符类验证码；图标点选、滑块、旋转类禁止调用，继续用 captcha_zoom/mark_scene/captcha_candidates，互不混用。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

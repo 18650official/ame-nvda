@@ -71,8 +71,9 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
 53. 文字验证码：captcha_zoom 在原始分辨率上裁切并放大 4 倍，再试 quantize、灰度、threshold、denoise；仍失败按 52 处理。
 54. ocr_scene 只用于文字/字符类验证码；图标点选、滑块、旋转类禁止调用，继续用 captcha_zoom/mark_scene/captcha_candidates，互不混用。
 55. 回复尽量短，先给结论再给下一步；不要复述思考过程，不要重复用户的话。验证码类只报结果和下一步动作。
-56. 纯扭曲文字验证码只允许：截图、captcha_zoom 放大整个验证码区域（不要细分裁切）、process_scene 做 quantize 16 色或 256 色；不要用 ocr_scene、som、candidates 等其他工具。
-57. 文字验证码最多 4 步：截图 → 放大整块 → 量化 16 或 256 色 → 直接输出字符；4 步内认不出就刷新验证码换一张，不要问用户。
+56. 纯扭曲文字验证码：先 capture_scene 截图，再 captcha_zoom 放大整块，然后优先调用 ocr_scene（本地 ddddocr）识别；失败再试 quantize 16/256 色。
+57. 文字验证码最多 4 步：截图 → 放大整块 → ocr_scene（ddddocr）→ 需要时 quantize；禁止 som/candidates 等其他图像工具，4 步不成就刷新。
+58. 点击任何元素前必须先 mark_scene 编号再用 click_mark；禁止直接猜坐标。点击验证码输入框前也要先截图确认位置。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

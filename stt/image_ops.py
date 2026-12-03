@@ -61,6 +61,9 @@ def invert(image: Image.Image) -> Image.Image:
 
 def channel(image: Image.Image, space: str = "hsv", index: int = 0, equalize: bool = False) -> Image.Image:
     space = str(space).lower()
+    if isinstance(index, str):
+        names = {"r": 0, "g": 1, "b": 2, "h": 0, "s": 1, "v": 2, "l": 0, "a": 1}
+        index = names.get(index.lower(), 0)
     mode = {"hsv": "HSV", "lab": "LAB", "rgb": "RGB"}.get(space)
     if not mode:
         raise ValueError("space 只能是 hsv、lab、rgb")
@@ -570,7 +573,7 @@ OPS = {
     "scale": lambda img, p: scale(img, p.get("factor", 1.0), p.get("height", 0)),
     "gray": lambda img, p: to_gray(img),
     "invert": lambda img, p: invert(img),
-    "channel": lambda img, p: channel(img, p.get("space", "hsv"), p.get("index", 0), p.get("equalize", False)),
+    "channel": lambda img, p: channel(img, p.get("space") or ("rgb" if p.get("channel") in ("r","g","b") else "hsv"), p.get("index", p.get("channel", 0)), p.get("equalize", False)),
     "equalize": lambda img, p: equalize_image(img),
     "edges": lambda img, p: edges(img, p.get("mode", "sobel"), p.get("threshold", 0)),
     "denoise": lambda img, p: denoise(img, p.get("size", 3)),

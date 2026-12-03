@@ -355,6 +355,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "click_mark",
+            "description": "按 mark_scene 返回的编号点击，坐标由插件换算，避免用错哈希。",
+            "parameters": {"type": "object", "properties": {"hash": {"type": "string"}, "n": {"type": "integer"}}, "required": ["hash", "n"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "captcha_candidates",
             "description": "仅用于“依次点击/找图标”类验证码：本地找候选图形，裁切放大拼成带编号的对照图，返回编号图和映射。失败就继续用原图。",
             "parameters": {
@@ -1055,6 +1063,18 @@ class ToolRunner:
             raise RuntimeError(str(reply.get("error", "OCR 失败")))
         return reply
 
+    def tool_click_mark(self, args: dict[str, Any]) -> Any:
+        hash = str(args.get("hash") or "")
+        marks = getattr(self.plugin, "scene_marks", {}).get(hash)
+        if not marks:
+            raise RuntimeError("这个哈希没有编号，先调用 mark_scene")
+        n = int(args.get("n", 0))
+        if n < 1 or n > len(marks):
+            raise RuntimeError("编号超出范围")
+        mark = marks[n - 1]
+        self._scene().click(hash, mark["x"], mark["y"])
+        return {"ok": True, "n": n, "screen": mark.get("screen")}
+
     def tool_captcha_candidates(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()
         data = session.candidates(str(args.get("hash") or ""), int(args.get("max_n", 6)))
@@ -1090,6 +1110,8 @@ class ToolRunner:
             list(args.get("boxes") or []),
             int(args.get("scale_up", 2)),
         )
+        self.plugin.scene_marks = getattr(self.plugin, "scene_marks", {})
+        self.plugin.scene_marks[data["hash"]] = data.get("marks", [])
         note = (
             f"已生成编号图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
             f"编号映射 {data['marks']}。让模型只回答编号，然后按映射里的 x/y 调用 click_scene。"

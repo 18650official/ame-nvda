@@ -987,7 +987,10 @@ class ToolRunner:
         return {"ok": True, "restored": hwnd}
 
     def tool_enter_captcha_mode(self, _args: dict[str, Any]) -> Any:
+        import time as _time
+
         self.plugin.captcha_mode = True
+        self.plugin.captcha_deadline = _time.monotonic() + 120
         try:
             self.plugin.say("进入验证码模式")
         except Exception:

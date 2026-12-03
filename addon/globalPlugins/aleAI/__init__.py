@@ -160,6 +160,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.thoughts: list[dict] = []
         self._thought_hint = False
         self.captcha_mode = False
+        self.captcha_deadline = 0.0
         self._captcha_extended = False
         self._scene_failures = 0
         self._scene_blocked = False
@@ -648,10 +649,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             for _step in range(max_steps):
                 if self.cancel.is_set():
                     raise Cancelled()
-                if self.captcha_mode and not self._captcha_extended:
-                    deadline = started + 50
-                    self._captcha_extended = True
-                    self.log_event("captcha_budget", seconds=50)
+                if self.captcha_mode and self.captcha_deadline:
+                    if self.captcha_deadline > deadline:
+                        deadline = self.captcha_deadline
+                        self.log_event("captcha_budget", seconds=120)
                 if not self._thought_hint and (_step >= 15 or time.monotonic() - started > 30):
                     self._thought_hint = True
                     messages.append(

@@ -310,6 +310,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "minimize_window",
+            "description": "直接最小化当前前台窗口（系统 API，不模拟按键，避免触发停止）。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "enter_captcha_mode",
             "description": "确认屏幕上真的出现了验证码后调用：本轮超时延长到 120 秒，并提示进入验证码模式。下一轮需重新确认。",
             "parameters": {"type": "object", "properties": {}},
@@ -914,6 +922,16 @@ class ToolRunner:
             "点这个局部图时用新哈希。"
         )
         return self._scene_image(data, note)
+
+    def tool_minimize_window(self, _args: dict[str, Any]) -> Any:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            raise RuntimeError("没有前台窗口")
+        user32.ShowWindow(hwnd, 6)
+        return {"ok": True, "minimized": int(hwnd)}
 
     def tool_enter_captcha_mode(self, _args: dict[str, Any]) -> Any:
         self.plugin.captcha_mode = True

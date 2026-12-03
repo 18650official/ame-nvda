@@ -240,6 +240,48 @@ function Test-AleAddonPackage {
     return $result
 }
 
+function Get-AleAddonVersion {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Container)) { return '' }
+    $manifest = Join-Path $Path 'manifest.ini'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return '' }
+    try {
+        $text = [System.IO.File]::ReadAllText($manifest, [System.Text.Encoding]::UTF8)
+        if ($text -match '(?im)^\s*version\s*=\s*([^\r\n]+)') { return $Matches[1].Trim() }
+    } catch { }
+    return ''
+}
+
+function Get-AleAddonPackageVersion {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $entry = $zip.GetEntry('manifest.ini')
+            if (-not $entry) { return '' }
+            $reader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+            try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($text -match '(?im)^\s*version\s*=\s*([^\r\n]+)') { return $Matches[1].Trim() }
+        } finally {
+            $zip.Dispose()
+        }
+    } catch { }
+    return ''
+}
+
+function Get-AleStoredConfigKey {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        $data = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($data.api -and $data.api.api_key) { return [string]$data.api.api_key }
+    } catch { }
+    return ''
+}
+
 function Enable-AleTls {
     $protocols = [System.Net.SecurityProtocolType]::Tls12
     try { $protocols = $protocols -bor [System.Net.SecurityProtocolType]::Tls13 } catch { }
@@ -710,6 +752,8 @@ function New-AleInstallPlan {
     $modelsDir = Join-Path $sttDir 'models'
     $pythonDir = Join-Path $sttDir 'python'
     $serverDest = Join-Path $sttDir 'server.py'
+    $backupDir = Join-Path $configDir 'backups'
+    $legacyPluginTarget = Join-Path $appData 'nvda\globalPlugins\aleAI'
     $moduleSources = [ordered]@{}
     foreach ($name in @('image_ops.py', 'ocr.py')) {
         foreach ($candidate in @(
@@ -737,6 +781,8 @@ function New-AleInstallPlan {
         ServerDest = $serverDest
         ServerSource = $Server
         ModuleSources = $moduleSources
+        BackupDir = $backupDir
+        LegacyPluginTarget = $legacyPluginTarget
         AddonsDir = $addonsDir
         AddonTarget = $addonTarget
         AddonSource = $Addon
@@ -762,7 +808,7 @@ function Install-AleDirs {
     }
     $script:AleLogFile = $Plan.LogFile
     Add-AleLog $Sync ('步骤 a：创建配置目录与子目录。')
-    foreach ($dir in @($Plan.SttDir, $Plan.VendorDir, $Plan.ModelsDir)) {
+    foreach ($dir in @($Plan.SttDir, $Plan.VendorDir, $Plan.ModelsDir, $Plan.BackupDir)) {
         $existed = Test-Path -LiteralPath $dir
         if (-not $existed) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $state = '已创建'
@@ -792,9 +838,15 @@ function Install-AlePython {
         ('https://registry.npmmirror.com/-/binary/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion),
         ('https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion)
     )
+    $versionMarker = Join-Path $Plan.PythonDir 'ale-python-version.txt'
+    $installedPython = ''
+    if (Test-Path -LiteralPath $versionMarker -PathType Leaf) {
+        try { $installedPython = ([System.IO.File]::ReadAllText($versionMarker, [System.Text.Encoding]::UTF8)).Trim() } catch { }
+    }
     if ((Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Plan.PythonDir 'python312.zip') -PathType Leaf)) {
-        Add-AleLog $Sync ('  已存在 Python：{0}，跳过下载与解压。' -f $Plan.PythonExe)
+        (Test-Path -LiteralPath (Join-Path $Plan.PythonDir 'python312.zip') -PathType Leaf) -and
+        ($installedPython -eq $Plan.PythonVersion)) {
+        Add-AleLog $Sync ('  已存在 Python {0}：{1}，跳过下载与解压。' -f $Plan.PythonVersion, $Plan.PythonExe)
         Add-AleProgress $Sync ($Start + $Weight) 'Python 已存在，已跳过'
         return
     }
@@ -815,21 +867,61 @@ function Install-AlePython {
     if (-not (Test-Path -LiteralPath $Plan.PythonExe -PathType Leaf)) {
         throw ('Python 解压后没有找到 python.exe：{0}' -f $Plan.PythonExe)
     }
-    Add-AleLog $Sync ('  Python 已就绪：{0}' -f $Plan.PythonExe)
+    [System.IO.File]::WriteAllText($versionMarker, $Plan.PythonVersion, (New-Object System.Text.UTF8Encoding($false)))
+    Add-AleLog $Sync ('  Python 已就绪：{0}（{1}）' -f $Plan.PythonExe, $Plan.PythonVersion)
     Add-AleProgress $Sync ($Start + $Weight) 'Python 3.12 已就绪'
+}
+
+function Get-AleWheelFingerprint {
+    param($Wheels)
+    $items = @($Wheels | Where-Object { $_.Ok } | ForEach-Object { '{0}=={1}' -f ([string]$_.Name).ToLowerInvariant(), [string]$_.Version } | Sort-Object)
+    return ($items -join ';')
+}
+
+function Test-AleWheelsMatch {
+    param($Plan, [string]$Fingerprint)
+    $manifest = Join-Path $Plan.SttDir 'install-manifest.json'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return $false }
+    try {
+        $data = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($manifest, [System.Text.Encoding]::UTF8))
+        if ([string]$data.wheels -ne $Fingerprint) { return $false }
+        if ([string]$data.python -ne [string]$Plan.PythonVersion) { return $false }
+    } catch {
+        return $false
+    }
+    return (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir)
+}
+
+function Save-AleInstallManifest {
+    param($Plan, [string]$Fingerprint, $Wheels)
+    $record = [ordered]@{
+        python = [string]$Plan.PythonVersion
+        wheels = $Fingerprint
+        wheel_list = @($Wheels | Where-Object { $_.Ok } | ForEach-Object {
+                [ordered]@{ name = [string]$_.Name; version = [string]$_.Version; file = [string]$_.File }
+            })
+        updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    }
+    Write-AleJsonFile -Path (Join-Path $Plan.SttDir 'install-manifest.json') -Object $record
 }
 
 function Install-AleWheels {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
     Add-AleStatus $Sync '步骤 c：下载并解压语音依赖'
     Add-AleLog $Sync '步骤 c：从 PyPI 获取 sherpa-onnx、sherpa-onnx-core、numpy、PyAudio 的 cp312 / win_amd64 wheel。'
-    if (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir) {
-        Add-AleLog $Sync ('  依赖已存在：{0}，跳过。' -f $Plan.VendorDir)
-        Add-AleProgress $Sync ($Start + $Weight) '语音依赖已存在，已跳过'
+    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
+    if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
+    $fingerprint = Get-AleWheelFingerprint -Wheels $wheels
+    if (Test-AleWheelsMatch -Plan $Plan -Fingerprint $fingerprint) {
+        Add-AleLog $Sync ('  依赖版本与安装记录一致：{0}，跳过。' -f $Plan.VendorDir)
+        Add-AleProgress $Sync ($Start + $Weight) '语音依赖已是最新，已跳过'
         return
     }
-    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
-    if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
+    if (Test-Path -LiteralPath $Plan.VendorDir) {
+        Add-AleLog $Sync '  依赖版本不一致或缺少安装记录，清空后重新安装。'
+        Remove-Item -LiteralPath $Plan.VendorDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Path $Plan.VendorDir -Force | Out-Null
     foreach ($wheel in $wheels) {
         if ($wheel.Ok) {
             Add-AleLog $Sync ('  依赖：{0} {1} -> {2}（{3}）' -f $wheel.Name, $wheel.Version, $wheel.File, (Format-AleSize $wheel.Size))
@@ -859,6 +951,7 @@ function Install-AleWheels {
     if (-not (Test-AleWheelsInstalled -VendorDir $Plan.VendorDir)) {
         throw ('语音依赖解压后缺少必要文件，请查看 {0}' -f $Plan.VendorDir)
     }
+    Save-AleInstallManifest -Plan $Plan -Fingerprint $fingerprint -Wheels $wheels
     Add-AleLog $Sync ('  依赖已安装到：{0}' -f $Plan.VendorDir)
 }
 
@@ -956,6 +1049,32 @@ function Install-AleAddon {
         New-Item -ItemType Directory -Path $Plan.AddonsDir -Force | Out-Null
         Add-AleLog $Sync ('  已创建插件目录：{0}' -f $Plan.AddonsDir)
     }
+    $oldVersion = Get-AleAddonVersion -Path $Plan.AddonTarget
+    $newVersion = Get-AleAddonPackageVersion -Path $Plan.AddonSource
+    Add-AleLog $Sync ('  插件版本：现有 {0} -> 安装 {1}' -f $(if ($oldVersion) { $oldVersion } else { '无' }), $(if ($newVersion) { $newVersion } else { '未知' }))
+    if (-not (Test-Path -LiteralPath $Plan.BackupDir)) {
+        New-Item -ItemType Directory -Path $Plan.BackupDir -Force | Out-Null
+    }
+    foreach ($stale in @(Get-ChildItem -LiteralPath $Plan.AddonsDir -Directory -Filter 'aleAI.bak-*' -ErrorAction SilentlyContinue)) {
+        $target = Join-Path $Plan.BackupDir ('stale-' + $stale.Name)
+        try { [System.IO.Directory]::Move($stale.FullName, $target) } catch { Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        Add-AleLog $Sync ('  已移走旧备份目录：{0}' -f $stale.Name)
+    }
+    if (Test-Path -LiteralPath $Plan.LegacyPluginTarget) {
+        $legacyBackup = Join-Path $Plan.BackupDir ('legacy-globalPlugin-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        try {
+            [System.IO.Directory]::Move($Plan.LegacyPluginTarget, $legacyBackup)
+            Add-AleLog $Sync ('  发现旧的 globalPlugins 安装，已移到：{0}' -f $legacyBackup)
+        } catch {
+            Remove-Item -LiteralPath $Plan.LegacyPluginTarget -Recurse -Force -ErrorAction SilentlyContinue
+            Add-AleLog $Sync '  发现旧的 globalPlugins 安装，已删除。'
+        }
+    }
+    $disabledTarget = $Plan.AddonTarget + '.disabled'
+    if (Test-Path -LiteralPath $disabledTarget) {
+        Remove-Item -LiteralPath $disabledTarget -Recurse -Force -ErrorAction SilentlyContinue
+        Add-AleLog $Sync '  已删除旧的禁用副本 aleAI.disabled。'
+    }
     $staging = Join-Path $Plan.AddonsDir ('.aleAI-install-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging -Force | Out-Null
     $backup = ''
@@ -966,12 +1085,13 @@ function Install-AleAddon {
         }
         if (Test-Path -LiteralPath $Plan.AddonTarget) {
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-            $backup = Join-Path $Plan.AddonsDir ('aleAI.bak-' + $stamp)
+            $label = if ($oldVersion) { $oldVersion } else { 'unknown' }
+            $backup = Join-Path $Plan.BackupDir ('addon-' + $label + '-' + $stamp)
             if (Test-Path -LiteralPath $backup) {
                 $backup = $backup + '-' + [guid]::NewGuid().ToString('N').Substring(0, 4)
             }
             [System.IO.Directory]::Move($Plan.AddonTarget, $backup)
-            Add-AleLog $Sync ('  已备份原有插件：{0}' -f $backup)
+            Add-AleLog $Sync ('  已备份原有插件 {0}：{1}' -f $label, $backup)
         }
         [System.IO.Directory]::Move($staging, $Plan.AddonTarget)
     } catch {
@@ -1016,6 +1136,13 @@ function Update-AleConfig {
     if (-not $config.ContainsKey('voice') -or -not ($config['voice'] -is [hashtable])) {
         $config['voice'] = @{}
     }
+    if ($Plan.ApiKey -and $Plan.ApiKey.Trim()) {
+        if (-not $config.ContainsKey('api') -or -not ($config['api'] -is [hashtable])) {
+            $config['api'] = @{}
+        }
+        $config['api']['api_key'] = $Plan.ApiKey.Trim()
+        Add-AleLog $Sync '  已更新 config.json 中的 api.api_key。'
+    }
     $config['voice']['stt_provider'] = 'local'
     $config['voice']['local_python'] = $Plan.PythonExe
     $config['voice']['local_server'] = $Plan.ServerDest
@@ -1040,6 +1167,21 @@ function Write-AleConsent {
         accepted_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
         telemetry = $telemetry
     }
+    $existing = $null
+    if (Test-Path -LiteralPath $Plan.ConsentPath -PathType Leaf) {
+        try {
+            $existing = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($Plan.ConsentPath, [System.Text.Encoding]::UTF8))
+        } catch { }
+    }
+    if ($existing -and $existing.accepted_at -and $existing.telemetry) {
+        $same = ([bool]$existing.telemetry.usage_stats -eq $telemetry['usage_stats']) -and
+            ([bool]$existing.telemetry.crash_reports -eq $telemetry['crash_reports']) -and
+            ([bool]$existing.telemetry.model_feedback -eq $telemetry['model_feedback'])
+        if ($same) {
+            $record['accepted_at'] = [string]$existing.accepted_at
+            Add-AleLog $Sync '  隐私选项未变化，保留原同意时间。'
+        }
+    }
     Write-AleJsonFile -Path $Plan.ConsentPath -Object $record
     Add-AleLog $Sync ('  已写入同意记录：{0}（匿名统计={1}，崩溃报告={2}，回答评分={3}）' -f `
             $Plan.ConsentPath, $telemetry['usage_stats'], $telemetry['crash_reports'], $telemetry['model_feedback'])
@@ -1061,6 +1203,52 @@ function Save-AleApiKey {
         Add-AleLog $Sync '  未填写 API Key，已保留原有 key.txt（如有）；可稍后在 NVDA 设置里填写。'
     }
     Add-AleProgress $Sync ($Start + $Weight) 'API Key 已处理'
+}
+
+function Write-AleUninstaller {
+    param($Plan, $Sync)
+    $batPath = Join-Path $Plan.ConfigDir 'uninstall.bat'
+    $psPath = Join-Path $Plan.ConfigDir 'uninstall.ps1'
+    $bat = @'
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1"
+'@
+    $ps = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$addon = Join-Path $env:APPDATA 'nvda\addons\aleAI'
+$legacy = Join-Path $env:APPDATA 'nvda\globalPlugins\aleAI'
+$data = Join-Path $env:APPDATA 'nvda\ale-ai'
+Write-Host ''
+Write-Host '卸载 Ale AI NVDA 插件'
+Write-Host '请先退出 NVDA（按 NVDA+Q 选择退出），然后按回车继续。'
+[void](Read-Host)
+if (Get-Process -Name nvda -ErrorAction SilentlyContinue) {
+    Write-Host '检测到 NVDA 仍在运行，请先退出后再运行本脚本。'
+    [void](Read-Host)
+    exit 1
+}
+foreach ($path in @($addon, ($addon + '.disabled'), $legacy)) {
+    if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path) { Write-Host ('无法删除：' + $path) } else { Write-Host ('已删除：' + $path) }
+    }
+}
+Get-ChildItem -LiteralPath (Join-Path $env:APPDATA 'nvda\addons') -Directory -Filter 'aleAI.bak-*' -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+}
+$purge = Read-Host '是否同时删除配置、聊天记录、API Key 和语音模型？输入 y 删除，直接回车保留'
+if ($purge -eq 'y') {
+    Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host '配置和模型已删除。'
+} else {
+    Write-Host ('配置和聊天记录保留在：' + $data)
+}
+Write-Host '插件已卸载，请重新启动 NVDA。'
+[void](Read-Host)
+'@
+    [System.IO.File]::WriteAllText($batPath, $bat.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($psPath, $ps.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    Add-AleLog $Sync ('  已写入卸载脚本：{0} 和 {1}' -f $batPath, $psPath)
 }
 
 function Invoke-AleInstall {
@@ -1086,6 +1274,7 @@ function Invoke-AleInstall {
         Update-AleConfig -Plan $Options -Sync $Sync -Start 95 -Weight 2
         Write-AleConsent -Plan $Options -Sync $Sync -Start 97 -Weight 2
         Save-AleApiKey -Plan $Options -Sync $Sync -Start 99 -Weight 1
+        Write-AleUninstaller -Plan $Options -Sync $Sync
 
         Add-AleStatus $Sync '安装完成'
         Add-AleLog $Sync '全部步骤已完成。'
@@ -1297,7 +1486,7 @@ function Invoke-AleDryRun {
 
     $wheelPlan = @()
     try {
-        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
+        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
         foreach ($wheel in $wheelPlan) {
             if (-not $wheel.Ok) {
                 $script:DryBlocking++
@@ -1730,11 +1919,36 @@ function Complete-AleInstallUi {
     $script:Installing = $false
     $sync = $script:Sync
     if ($sync.Success) {
-        $script:FinishText.Text = ("插件已安装到：`r`n{0}`r`n`r`n本地语音服务目录：`r`n{1}" -f $script:BasePlan.AddonTarget, $script:BasePlan.SttDir)
+        $installedVersion = Get-AleAddonVersion -Path $script:BasePlan.AddonTarget
+        if (-not $installedVersion) { $installedVersion = '未知' }
+        $script:FinishText.Text = ("插件已更新到 {0}：`r`n{1}`r`n`r`n本地语音服务目录：`r`n{2}`r`n`r`n必须重启 NVDA 才会加载新版本；配置、API Key 和聊天记录已保留。" -f $installedVersion, $script:BasePlan.AddonTarget, $script:BasePlan.SttDir)
+        $running = @(Get-Process -Name 'nvda' -ErrorAction SilentlyContinue).Count -gt 0
+        if ($running) {
+            $script:BtnLaunch.Content = '重启 NVDA 使更新生效'
+        } else {
+            $script:BtnLaunch.Content = '启动 NVDA'
+        }
         $script:BtnLaunch.IsEnabled = $true
         Show-AlePage 'Finish' '安装完成'
         $script:LaunchStatus.Text = ''
         $script:InstallProgress.Value = 100
+        try { Raise-AleLiveRegion $script:FinishText } catch { }
+        try { $script:BtnLaunch.Focus() | Out-Null } catch { }
+        if ($running) {
+            try {
+                $choice = [System.Windows.MessageBox]::Show(
+                    '插件已更新，必须重启 NVDA 才会加载新版本。现在重启 NVDA 吗？',
+                    'Ale AI 安装完成',
+                    [System.Windows.MessageBoxButton]::YesNo,
+                    [System.Windows.MessageBoxImage]::Question)
+                if ($choice -eq [System.Windows.MessageBoxResult]::Yes) {
+                    Start-Process -FilePath $script:NvdaPath -ArgumentList '-r' | Out-Null
+                    $script:LaunchStatus.Text = '已请求重启 NVDA，稍等几秒即可使用新版本。'
+                    $script:BtnLaunch.IsEnabled = $false
+                    Raise-AleLiveRegion $script:LaunchStatus
+                }
+            } catch { }
+        }
     } elseif ($sync.Cancelled) {
         $script:ErrorTitle.Text = '安装已取消'
         $script:ErrorText.Text = '安装过程已停止。已写入的文件会保留；再次运行安装程序可以继续完成，已完成的步骤会自动跳过。'
@@ -1932,10 +2146,26 @@ function Start-AleWizard {
 
     $script:LicenseText.Text = Get-AleLicenseText -PayloadRoot $script:BasePlan.PayloadRoot
     $script:LicenseText.CaretIndex = 0
+    $existingConsent = $null
+    if (Test-Path -LiteralPath $script:BasePlan.ConsentPath -PathType Leaf) {
+        try {
+            $existingConsent = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($script:BasePlan.ConsentPath, [System.Text.Encoding]::UTF8))
+        } catch { }
+    }
+    if ($existingConsent -and $existingConsent.telemetry) {
+        $script:ChkUsage.IsChecked = [bool]$existingConsent.telemetry.usage_stats
+        $script:ChkCrash.IsChecked = [bool]$existingConsent.telemetry.crash_reports
+        $script:ChkFeedback.IsChecked = [bool]$existingConsent.telemetry.model_feedback
+    }
     $savedKey = Get-AleSavedKey
+    $keySource = '%USERPROFILE%\.ale-ai\key.txt'
+    if (-not $savedKey) {
+        $savedKey = Get-AleStoredConfigKey -Path $script:BasePlan.ConfigPath
+        $keySource = 'config.json'
+    }
     if ($savedKey) {
         $script:TxtApiKey.Text = $savedKey
-        $script:KeyHint.Text = '已从 %USERPROFILE%\.ale-ai\key.txt 读取 Key。'
+        $script:KeyHint.Text = ('已从 {0} 读取 Key，留空不会覆盖它。' -f $keySource)
     } else {
         $script:KeyHint.Text = '没有找到已保存的 Key，可以留空并勾选“稍后填写”。'
     }
@@ -1947,6 +2177,13 @@ function Start-AleWizard {
         Show-AlePage 'Error' '无法继续'
     } else {
         $script:NvdaStatusText.Text = ('已检测到 NVDA：{0}（来源：{1}）' -f $script:Nvda.Path, $script:Nvda.Source)
+        $oldAddonVersion = Get-AleAddonVersion -Path $script:BasePlan.AddonTarget
+        $newAddonVersion = Get-AleAddonPackageVersion -Path $script:BasePlan.AddonSource
+        if ($oldAddonVersion) {
+            $script:NvdaStatusText.Text += ('。已安装插件 {0}，将替换为 {1}；配置、Key 和聊天记录保留。' -f $oldAddonVersion, $newAddonVersion)
+        } else {
+            $script:NvdaStatusText.Text += ('。未发现已安装插件，将安装 {0}。' -f $newAddonVersion)
+        }
         try {
             $driveRoot = [System.IO.Path]::GetPathRoot($script:BasePlan.ConfigDir)
             $drive = New-Object System.IO.DriveInfo($driveRoot)
@@ -2000,4 +2237,24 @@ if ($DryRun -or $Check) {
     exit $exitCode
 }
 
-Start-AleWizard -PayloadRoot $script:PayloadRoot -Addon $AddonPath -Server $ServerPath -Python $PythonVersion
+try {
+    $startLog = Join-Path ([System.IO.Path]::GetTempPath()) 'AleAI-install-start.log'
+    Add-Content -LiteralPath $startLog -Value ('[{0}] 启动安装，负载 {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $script:PayloadRoot) -Encoding UTF8
+} catch { }
+
+try {
+    Start-AleWizard -PayloadRoot $script:PayloadRoot -Addon $AddonPath -Server $ServerPath -Python $PythonVersion
+} catch {
+    $crash = Join-Path ([System.IO.Path]::GetTempPath()) 'AleAI-install-crash.log'
+    try {
+        Add-Content -LiteralPath $crash -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $_.Exception.ToString()) -Encoding UTF8
+    } catch { }
+    $message = ('安装程序启动失败：{0}`r`n`r`n日志：{1}' -f $_.Exception.Message, $crash)
+    try {
+        Add-Type -AssemblyName PresentationFramework
+        [System.Windows.MessageBox]::Show($message, 'Ale AI 安装失败') | Out-Null
+    } catch {
+        Write-Host $message
+    }
+    exit 1
+}

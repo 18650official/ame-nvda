@@ -1,3 +1,19 @@
+# 状态清单（更新：0.1.7 升级与卸载）
+
+## 0.1.7 安装器修复（已验证）
+
+- 升级保留 config.json 的所有键、API Key（key.txt 或 config.api.api_key）和聊天记录；新增设置键由插件默认值补齐。
+- 在安装向导里新填 API Key 时，同时写入 key.txt 和 config.api.api_key；留空则原 Key 不动。
+- 隐私选项（consent.json）会预加载；选项未变化时保留原同意时间。
+- Python 目录写版本标记，版本不一致时清空重装。
+- wheel 依赖写 install-manifest.json，记录每个包的名称、版本、文件名；指纹不一致时清空 vendor 重新安装；旧版本没有记录时首次升级会重装一次。
+- 旧插件备份移到 `%APPDATA%\nvda\ale-ai\backups`，不再留在 addons 目录里被 NVDA 当成第二个插件加载。
+- 自动移走 `%APPDATA%\nvda\globalPlugins\aleAI` 旧开发版，删除 `aleAI.disabled` 和旧的 `aleAI.bak-*`。
+- 安装完成弹窗询问是否立即重启 NVDA；完成页显示安装后的版本，并提示必须重启。
+- 生成 `uninstall.bat` 和 `uninstall.ps1`：删除 addons 里的插件、旧 globalPlugins 副本，可选删除配置、聊天记录、Key 和模型。
+- 安装器启动失败会写 `%TEMP%\AleAI-install-crash.log`，避免静默退出。
+- 安装包 dry-run 通过，只剩 Hugging Face 主地址超时的网络警告。
+
 # 状态清单（更新：0.1.6 验证码权威识别与上下文清空）
 
 ## 已完成并验证

@@ -1354,10 +1354,20 @@ class ToolRunner:
     def tool_captcha_candidates(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()
         data = session.candidates(str(args.get("hash") or ""), int(args.get("max_n", 6)))
-        note = (
-            f"候选对照图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
-            "图中编号对应候选；确认后按原图坐标点击。若候选不对，回退原图继续用 captcha_zoom/mark_scene。"
-        )
+        marks = list(data.get("marks") or [])
+        if marks:
+            self.plugin.scene_marks = getattr(self.plugin, "scene_marks", {})
+            self.plugin.scene_marks[data["hash"]] = marks
+            note = (
+                f"已自动编号 {len(marks)} 个候选，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
+                f"编号映射 {marks}。只回答编号，然后 click_mark(hash, n) 点击；"
+                "坐标由插件换算，不要自己填。"
+            )
+        else:
+            note = (
+                f"没有检测到候选，图 {data['hash']}。可以调大 max_n 重试，"
+                "或回原图用 captcha_zoom 裁出图标区，再 mark_scene（不传 boxes 会自动找候选）。"
+            )
         return self._scene_image(data, note)
 
     def tool_captcha_zoom(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
@@ -1375,7 +1385,8 @@ class ToolRunner:
         )
         note = (
             f"验证码区域已放大：新哈希 {data['hash']}，尺寸 {data['width']}x{data['height']}，"
-            f"屏幕矩形 {data['screen_rect']}。可以在这一层用 mark_scene 编号。"
+            f"屏幕矩形 {data['screen_rect']}。已经能看清就不要再放大："
+            "直接 mark_scene（不传 boxes 会自动找候选）拿编号，再 click_mark。"
         )
         return self._scene_image(data, note)
 
@@ -1388,9 +1399,10 @@ class ToolRunner:
         )
         self.plugin.scene_marks = getattr(self.plugin, "scene_marks", {})
         self.plugin.scene_marks[data["hash"]] = data.get("marks", [])
+        marks = data.get("marks") or []
         note = (
-            f"已生成编号图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
-            f"编号映射 {data['marks']}。让模型只回答编号，然后按映射里的 x/y 调用 click_scene。"
+            f"已编号 {len(marks)} 个框，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
+            f"编号映射 {marks}。只回答编号，然后 click_mark(hash, n) 点击，坐标由插件换算。"
         )
         return self._scene_image(data, note)
 

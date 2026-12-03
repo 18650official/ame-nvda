@@ -257,16 +257,34 @@ class SceneSession:
         self.stale.discard(child.hash)
         self._persist()
         self._cleanup_files()
-        return self._payload(child, processed)
+        data = self._payload(child, processed)
+        results = meta.get("results")
+        if results:
+            # 让上层拿到分析型操作的数据（例如 candidates 的候选框坐标）。
+            data["results"] = results
+        return data
 
     def candidates(self, hash: str, max_n: int = 6) -> dict[str, Any]:
-        data = self.process(hash, [{"op": "candidates", "max_n": int(max_n)}])
-        return data
+        """自动找候选：先在原图上检测，再把候选框编号画回原图。
+
+        之前只返回候选对照图，坐标被丢掉了，模型看得见编号却点不到，
+        只能反复放大。现在编号仍然落在原图节点上，mark 会顺带给出
+        图片坐标和屏幕坐标，click_mark 可以直接用。
+        """
+        probe = self.process(hash, [{"op": "candidates", "max_n": int(max_n)}])
+        boxes: list[list[int]] = []
+        for item in probe.get("results") or []:
+            if item.get("op") == "candidates":
+                boxes = [list(box) for box in item.get("boxes") or []]
+        if not boxes:
+            return probe
+        return self.mark(hash, boxes)
 
     def mark(self, hash: str, boxes: list, scale_up: int = 2) -> dict[str, Any]:
         boxes = [[int(v) for v in box[:4]] for box in boxes or []]
         if not boxes:
-            raise RuntimeError("没有要标记的候选框")
+            # 不给框就自动找候选，免得模型因为「不知道坐标」干脆不用编号。
+            return self.candidates(hash)
         data = self.process(
             hash,
             [{"op": "som_boxes", "boxes": boxes, "scale_up": int(scale_up)}],

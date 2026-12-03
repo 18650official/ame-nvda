@@ -42,6 +42,17 @@ except ValueError as exc:
 else:
     raise AssertionError("空的 crop 参数应当报错")
 
+# candidates 必须把候选框坐标回传，否则编号只看得见、点不到。
+data, meta = image_ops.apply(raw, [{"op": "candidates", "max_n": 3}])
+result = (meta.get("results") or [{}])[0]
+assert result.get("op") == "candidates", meta
+assert isinstance(result.get("boxes"), list), meta
+assert result["boxes"], "这张测试图至少应该检测到一个候选框"
+assert all(len(box) == 4 for box in result["boxes"]), result["boxes"]
+for x1, y1, x2, y2 in result["boxes"]:
+    assert 0 <= x1 < x2 <= 120, (x1, x2)
+    assert 0 <= y1 < y2 <= 80, (y1, y2)
+
 data, meta = image_ops.apply(data, [{"op": "gray"}])
 assert Image.open(io.BytesIO(data)).mode == "RGB"
 

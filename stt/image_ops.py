@@ -611,6 +611,20 @@ def _ops_crop(image: Image.Image, params: dict[str, Any]) -> Image.Image:
     return crop(image, x1, y1, x2, y2)
 
 
+def _ops_candidates(image: Image.Image, params: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
+    """返回候选对照图，同时把候选框回传，否则编号只看得见、点不到。
+
+    注意 cv2 的 stats 是 (x, y, w, h)，这里统一转成 som_boxes/mark 要的
+    (x1, y1, x2, y2)，不然编号框会画偏、点击坐标也会错。
+    """
+    sheet, boxes = candidates(image, int(params.get("max_n", 6)))
+    rects = []
+    for box in boxes:
+        x, y, w, h = [int(v) for v in box[:4]]
+        rects.append([x, y, x + w, y + h])
+    return sheet, {"boxes": rects}
+
+
 OPS = {
     "crop": _ops_crop,
     "scale": lambda img, p: scale(img, p.get("factor", 1.0), p.get("height", 0)),
@@ -625,7 +639,7 @@ OPS = {
     "colorblind": lambda img, p: colorblind(img, p.get("mode", "deutan"), p.get("strength", 1.0)),
     "contrast": lambda img, p: contrast(img, p.get("factor", 1.3)),
     "som_grid": lambda img, p: som_grid(img, p.get("rows", 3), p.get("cols", 3), p.get("scale_up", 2)),
-    "candidates": lambda img, p: candidates(img, p.get("max_n", 6))[0],
+    "candidates": _ops_candidates,
     "som_boxes": lambda img, p: som_boxes(img, p.get("boxes", []), p.get("scale_up", 2)),
     "canny": lambda img, p: canny(img, p.get("low", 50), p.get("high", 150), p.get("sigma", 1.2)),
     "template_match": _ops_template_match,
@@ -649,6 +663,11 @@ def apply(data: bytes, ops: list[dict[str, Any]]) -> tuple[bytes, dict[str, Any]
             raise ValueError("不支持的图像操作：" + name)
         output = OPS[name](image, op)
         applied.append(name)
+        if isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], dict):
+            # 既产生新图、又带回数据（例如 candidates 的候选框坐标）。
+            image, extra = output
+            results.append({"op": name, **extra})
+            continue
         if isinstance(output, dict):
             # 分析型操作（例如 template_match）不产生新图，把结果放进 meta。
             results.append({"op": name, **output})

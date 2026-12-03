@@ -155,10 +155,16 @@ def som_boxes(image: Image.Image, boxes: list[list[int]], scale_up: int = 2) -> 
     out = image.copy()
     draw = ImageDraw.Draw(out)
     font = _font(20)
+    label_fmt = "[{}]"
+    try:
+        if font.getlength("【1】") > 0:
+            label_fmt = "【{}】"
+    except Exception:
+        pass
     for index, box in enumerate(boxes, start=1):
         x1, y1, x2, y2 = [int(v) * scale_up for v in box[:4]]
         draw.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=3)
-        draw.text((x1 + 4, y1 + 2), str(index), font=font, fill=(255, 255, 0))
+        draw.text((x1 + 4, y1 + 2), label_fmt.format(index), font=font, fill=(255, 255, 0))
     return out
 
 

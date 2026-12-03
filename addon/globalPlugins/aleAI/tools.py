@@ -310,6 +310,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "mark_scene",
+            "description": "在截图哈希上给候选框画编号【1】【2】，返回带编号的图和“编号→图片坐标/屏幕坐标”的映射。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "boxes": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                    "scale_up": {"type": "integer"},
+                },
+                "required": ["hash", "boxes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "process_scene",
             "description": (
                 "对场景截图做图像处理，结果保存为共享同一屏幕矩形的变体节点，返回新哈希和图。"
@@ -871,6 +887,19 @@ class ToolRunner:
             "点这个局部图时用新哈希。"
         )
         return self._scene_image(data, note)
+
+    def tool_mark_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        data = session.mark(
+            str(args.get("hash") or ""),
+            list(args.get("boxes") or []),
+            int(args.get("scale_up", 2)),
+        )
+        note = (
+            f"已生成编号图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
+            f"编号映射 {data['marks']}。让模型只回答编号，然后按映射里的 x/y 调用 click_scene。"
+        )
+        return _scene_image(data, note)
 
     def tool_process_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

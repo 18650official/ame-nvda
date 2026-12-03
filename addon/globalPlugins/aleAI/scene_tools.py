@@ -259,6 +259,32 @@ class SceneSession:
         self._cleanup_files()
         return self._payload(child, processed)
 
+    def mark(self, hash: str, boxes: list, scale_up: int = 2) -> dict[str, Any]:
+        boxes = [[int(v) for v in box[:4]] for box in boxes or []]
+        if not boxes:
+            raise RuntimeError("没有要标记的候选框")
+        data = self.process(
+            hash,
+            [{"op": "som_boxes", "boxes": boxes, "scale_up": int(scale_up)}],
+        )
+        node = self.tree.nodes[data["hash"]]
+        marks = []
+        for index, box in enumerate(boxes, start=1):
+            cx = (box[0] + box[2]) / 2.0 * int(scale_up)
+            cy = (box[1] + box[3]) / 2.0 * int(scale_up)
+            sx, sy = self.tree.image_to_screen(node, cx, cy)
+            marks.append(
+                {
+                    "n": index,
+                    "x": int(round(cx)),
+                    "y": int(round(cy)),
+                    "screen": [sx, sy],
+                    "box": box,
+                }
+            )
+        data["marks"] = marks
+        return data
+
     def revert(self, hash: str = "") -> dict[str, Any]:
         """回到上一级；给定哈希时回到指定节点。"""
         target = str(hash or "").strip()

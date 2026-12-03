@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import captcha_knowledge
 import skills
 
 NVDA_BASICS = [
@@ -81,6 +82,7 @@ def build(settings: Any) -> str:
         "回答按键问题时，必须从上表里找；找不到就直说不知道，不要编造快捷键。"
     )
     lines.append(skills.as_text())
+    lines.append(captcha_knowledge.as_text())
     lines.append("Electron 应用（QQ 9.7+、微信等）经验：")
     lines.append("- 先用 read_tree(scope=window) 看整体；地标键 D 切换地标，E 找输入框，B 找按钮。")
     lines.append("- 联系人或会话列表：先把焦点放到整个列表，按 Enter 进入内部，再用上下键选具体项。")

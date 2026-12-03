@@ -57,4 +57,107 @@ try:
 except ValueError:
     pass
 
+# ---------------------------------------------------------------------------
+# Canny
+# ---------------------------------------------------------------------------
+
+rect = Image.new("L", (120, 90), 0)
+ImageDraw.Draw(rect).rectangle([20, 20, 80, 60], fill=255)
+edges = image_ops.canny(rect)
+assert edges.mode == "L", edges.mode
+edge_arr = np.asarray(edges)
+white = int((edge_arr > 200).sum())
+dark = int((edge_arr < 20).sum())
+assert white > 50, white
+assert white < edge_arr.size * 0.25, (white, edge_arr.size)
+assert dark > edge_arr.size * 0.7, (dark, edge_arr.size)
+
+# ---------------------------------------------------------------------------
+# 模板匹配：从原图裁出的 20x20 小块必须回到原坐标
+# ---------------------------------------------------------------------------
+
+rng = np.random.default_rng(20261203)
+haystack = Image.new("L", (160, 120))
+haystack.putdata(rng.integers(0, 256, 160 * 120, dtype=np.uint8).tolist())
+needle = haystack.crop((53, 31, 73, 51))
+hay_buf, needle_buf = io.BytesIO(), io.BytesIO()
+haystack.save(hay_buf, format="PNG")
+needle.save(needle_buf, format="PNG")
+hay_png, needle_png = hay_buf.getvalue(), needle_buf.getvalue()
+
+match = image_ops.template_match(hay_png, needle_png)
+assert match["x"] == 53 and match["y"] == 31, match
+assert match["score"] > 0.99, match
+match_pil = image_ops.template_match(haystack, needle)
+assert match_pil["x"] == 53 and match_pil["y"] == 31, match_pil
+in_region = image_ops.template_match(hay_png, needle_png, region=(40, 20, 100, 70))
+assert in_region["x"] == 53 and in_region["y"] == 31, in_region
+try:
+    image_ops.template_match(needle_png, hay_png)
+    raise SystemExit("larger needle accepted")
+except ValueError:
+    pass
+
+# ---------------------------------------------------------------------------
+# 拼图：同高、分列、红字标签
+# ---------------------------------------------------------------------------
+
+tile_a = Image.new("RGB", (120, 80), (40, 90, 160))
+tile_b = Image.new("RGB", (60, 40), (200, 120, 40))
+tile_c = Image.new("RGB", (40, 40), (30, 160, 90))
+grid = image_ops.montage([tile_a, tile_b, tile_c], labels=["A", "B", "C"], cols=2)
+assert grid.mode == "RGB"
+assert grid.size == (720, 528), grid.size
+grid_arr = np.asarray(grid)
+red_label = int(
+    ((grid_arr[:, :, 0] > 200) & (grid_arr[:, :, 1] < 90) & (grid_arr[:, :, 2] < 90)).sum()
+)
+assert red_label > 40, red_label
+assert image_ops.montage([tile_a]).size == (360, 240)
+
+# ---------------------------------------------------------------------------
+# 覆盖框：图像尺寸不变，像素只在框内变化
+# ---------------------------------------------------------------------------
+
+base = Image.new("RGB", (100, 80), (10, 20, 30))
+boxed = image_ops.overlay_boxes(base, [[20, 20, 60, 50]], color=(255, 0, 0), labels=["X"])
+assert boxed.size == base.size
+changed = np.any(np.asarray(base) != np.asarray(boxed), axis=2)
+ys, xs = np.nonzero(changed)
+assert len(xs) > 0
+assert xs.min() >= 20 and xs.max() <= 60, (xs.min(), xs.max())
+assert ys.min() >= 20 and ys.max() <= 50, (ys.min(), ys.max())
+
+# ---------------------------------------------------------------------------
+# OPS 注册与参数解析
+# ---------------------------------------------------------------------------
+
+for op_name in ("canny", "template_match", "montage", "overlay_boxes"):
+    assert op_name in image_ops.OPS, op_name
+
+data, meta = image_ops.apply(raw, [{"op": "canny", "low": 40, "high": 120, "sigma": 1.0}])
+assert (meta["width"], meta["height"]) == (120, 80), meta
+
+import base64
+
+needle_b64 = base64.b64encode(needle_png).decode("ascii")
+data, meta = image_ops.apply(
+    hay_png, [{"op": "template_match", "needle_b64": needle_b64, "region": [0, 0, 160, 120]}]
+)
+assert meta["results"][0]["x"] == 53 and meta["results"][0]["y"] == 31, meta
+assert meta["results"][0]["score"] > 0.99, meta
+
+data, meta = image_ops.apply(
+    raw,
+    [
+        {
+            "op": "overlay_boxes",
+            "boxes": [[10, 10, 50, 40]],
+            "color": [255, 0, 0],
+            "labels": ["A"],
+        }
+    ],
+)
+assert (meta["width"], meta["height"]) == (120, 80), meta
+
 print("image_ops tests OK")

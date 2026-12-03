@@ -310,6 +310,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "process_scene",
+            "description": (
+                "对场景截图做图像处理，结果保存为共享同一屏幕矩形的变体节点，返回新哈希和图。"
+                "ops 是操作数组，例如 [{\"op\":\"canny\",\"low\":50,\"high\":150}]、"
+                "[{\"op\":\"threshold\",\"value\":120}]、[{\"op\":\"overlay_boxes\",\"boxes\":[[x1,y1,x2,y2]],"
+                "\"labels\":[\"A\"]}]。可用操作：crop、scale、gray、invert、channel、equalize、edges、"
+                "denoise、threshold、som_grid、som_boxes、canny、template_match、montage、overlay_boxes。"
+                "处理后的变体坐标仍用同一哈希映射屏幕坐标。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string", "description": "父截图哈希"},
+                    "ops": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "图像操作数组，每个元素必须包含 op 字段",
+                    },
+                },
+                "required": ["hash", "ops"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "click_scene",
             "description": (
                 "在场景图片坐标上点击，自动换算成屏幕坐标。支持左/右/中键、单击/双击/三连击和长按。"
@@ -813,6 +839,8 @@ class ToolRunner:
             "height": data.get("height"),
             "screen_rect": data.get("screen_rect"),
             "depth": data.get("depth"),
+            "kind": data.get("kind"),
+            "ops": data.get("ops"),
             "stale": data.get("stale", False),
         }
         return _json(payload), jpeg
@@ -841,6 +869,20 @@ class ToolRunner:
             f"已裁切并附在下一轮消息里。新哈希 {data['hash']}，"
             f"图片 {data['width']}x{data['height']}，屏幕矩形 {data['screen_rect']}。"
             "点这个局部图时用新哈希。"
+        )
+        return self._scene_image(data, note)
+
+    def tool_process_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        ops = args.get("ops")
+        if not isinstance(ops, list) or not ops:
+            raise RuntimeError("ops 必须是非空数组")
+        data = session.process(hash, ops)
+        note = (
+            f"已处理并保存为变体 {data['hash']}，图片 {data['width']}x{data['height']}，"
+            f"屏幕矩形 {data['screen_rect']}，操作 {data.get('ops')}。"
+            "变体与父图共享屏幕坐标，可直接 click_scene/drag_scene。"
         )
         return self._scene_image(data, note)
 

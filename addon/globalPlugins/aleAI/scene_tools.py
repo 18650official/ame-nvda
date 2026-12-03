@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import socket
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +22,9 @@ MIN_TARGET_HEIGHT = 120
 MAX_CLICK_HOLD_MS = 10000
 MAX_DRAG_MS = 10000
 MAX_SCROLL_CLICKS = 20
+IMAGE_PORT = 37660
+MAX_IMAGE_OPS = 24
+IMAGE_TIMEOUT = 30.0
 
 
 def _wx():
@@ -63,6 +68,31 @@ def _wx_dump(image: Any) -> bytes:
             pass
 
 
+def _local_image_request(
+    payload: dict[str, Any], port: int = IMAGE_PORT, timeout: float = IMAGE_TIMEOUT
+) -> dict[str, Any]:
+    """把一条 JSON 命令发给本地语音/图像服务（127.0.0.1:37660）。"""
+    line = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=5.0) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(line)
+        buffer = b""
+        while b"\n" not in buffer:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    if b"\n" not in buffer:
+        raise RuntimeError("本地图像服务没有返回完整结果")
+    try:
+        reply = json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("本地图像服务返回的不是 JSON") from exc
+    if not isinstance(reply, dict):
+        raise RuntimeError("本地图像服务返回格式无效")
+    return reply
+
+
 class WxImageOps:
     """用 wx 缩放、裁剪 JPEG。只在 NVDA 运行时使用。"""
 
@@ -103,18 +133,24 @@ class SceneSession:
         target_height: int = 720,
         *,
         max_nodes: int | None = None,
+        max_variant_depth: int = 8,
         capture: Callable[[str], Any] | None = None,
         ops: Any | None = None,
         actions: Any | None = None,
+        image: Callable[[bytes, list[dict[str, Any]]], tuple[bytes, dict[str, Any]]] | None = None,
+        image_port: int = IMAGE_PORT,
     ) -> None:
         self.config_dir = Path(config_dir)
         self.shots_dir = self.config_dir / "shots"
         self.scene_path = self.config_dir / "scene.json"
         self.max_depth = max(1, int(max_depth))
+        self.max_variant_depth = max(1, int(max_variant_depth))
         self.target_height = max(MIN_TARGET_HEIGHT, int(target_height))
+        self.image_port = int(image_port)
         self._capture_callable = capture
         self._ops = ops
         self._actions = actions
+        self._image = image
         self.stale: set[str] = set()
         self.shots_dir.mkdir(parents=True, exist_ok=True)
         self.tree = self._load_tree(max_nodes)
@@ -136,11 +172,19 @@ class SceneSession:
             self._actions = actions_mod
         return self._actions
 
-    def configure(self, max_depth: int | None = None, target_height: int | None = None) -> None:
+    def configure(
+        self,
+        max_depth: int | None = None,
+        target_height: int | None = None,
+        max_variant_depth: int | None = None,
+    ) -> None:
         """设置页保存后同步深度和缩放高度。"""
         if max_depth is not None:
             self.max_depth = max(1, int(max_depth))
             self.tree.max_depth = self.max_depth
+        if max_variant_depth is not None:
+            self.max_variant_depth = max(1, int(max_variant_depth))
+            self.tree.max_variant_depth = self.max_variant_depth
         if target_height is not None:
             self.target_height = max(MIN_TARGET_HEIGHT, int(target_height))
 
@@ -182,6 +226,38 @@ class SceneSession:
         self._persist()
         self._cleanup_files()
         return self._payload(child, cropped)
+
+    def process(self, hash: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
+        """对场景截图做图像处理，结果保存成共享屏幕坐标的变体节点。"""
+        node = self._node(hash)
+        if node.depth + 1 > self.tree.max_variant_depth:
+            raise RuntimeError(
+                f"截图变体深度超过上限 {self.tree.max_variant_depth}，只能回退或点击"
+            )
+        normalized = self._normalize_ops(ops)
+        jpeg = self._read_jpeg(node)
+        processed, meta = self._run_image(jpeg, normalized)
+        if not processed:
+            raise RuntimeError("图像处理没有返回图片")
+        try:
+            width, height = int(meta.get("width", 0)), int(meta.get("height", 0))
+        except Exception:  # noqa: BLE001
+            width = height = 0
+        if width <= 0 or height <= 0:
+            width, height = self.ops.size(processed)
+        applied = meta.get("ops")
+        if not isinstance(applied, list) or not applied:
+            applied = [str(op.get("op", "")) for op in normalized]
+        child = self.tree.add_variant(node.hash, (width, height), "", [str(value) for value in applied])
+        if child.hash not in self.tree.nodes:
+            raise RuntimeError("场景节点过多，新变体已被淘汰，请重新 capture_scene")
+        filename = self._file_name(child.hash)
+        (self.shots_dir / filename).write_bytes(processed)
+        child.file = filename
+        self.stale.discard(child.hash)
+        self._persist()
+        self._cleanup_files()
+        return self._payload(child, processed)
 
     def revert(self, hash: str = "") -> dict[str, Any]:
         """回到上一级；给定哈希时回到指定节点。"""
@@ -345,6 +421,57 @@ class SceneSession:
             raise RuntimeError("截图哈希不存在，请先 capture_scene")
         return node
 
+    @staticmethod
+    def _normalize_ops(ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(ops, (list, tuple)) or not ops:
+            raise RuntimeError("图像处理至少需要一个操作")
+        if len(ops) > MAX_IMAGE_OPS:
+            raise RuntimeError(f"图像处理最多 {MAX_IMAGE_OPS} 个操作")
+        normalized: list[dict[str, Any]] = []
+        for item in ops:
+            if isinstance(item, str):
+                item = {"op": item}
+            if not isinstance(item, dict):
+                raise RuntimeError("每个图像操作必须是对象或操作名")
+            name = str(item.get("op", "")).strip()
+            if not name:
+                raise RuntimeError("图像操作缺少 op 名称")
+            normalized.append({**item, "op": name})
+        return normalized
+
+    def _run_image(
+        self, jpeg: bytes, ops: list[dict[str, Any]]
+    ) -> tuple[bytes, dict[str, Any]]:
+        if self._image is not None:
+            return self._image(jpeg, ops)
+        return self._default_image_process(jpeg, ops)
+
+    def _default_image_process(
+        self, jpeg: bytes, ops: list[dict[str, Any]]
+    ) -> tuple[bytes, dict[str, Any]]:
+        payload = {
+            "cmd": "image",
+            "image_b64": base64.b64encode(jpeg).decode("ascii"),
+            "ops": ops,
+        }
+        try:
+            reply = _local_image_request(payload, self.image_port)
+        except (OSError, socket.timeout) as exc:
+            raise RuntimeError(
+                f"本地图像服务没有启动（127.0.0.1:{self.image_port}），请确认语音服务正在运行"
+            ) from exc
+        if not reply.get("ok"):
+            raise RuntimeError(str(reply.get("error") or "本地图像处理失败"))
+        encoded = str(reply.get("image_b64") or "")
+        if not encoded:
+            raise RuntimeError("本地图像服务没有返回图片")
+        try:
+            processed = base64.b64decode(encoded)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("本地图像服务返回的图片无法解码") from exc
+        meta = reply.get("meta")
+        return processed, dict(meta) if isinstance(meta, dict) else {}
+
     def _read_jpeg(self, node: Any) -> bytes:
         if not node.file:
             raise RuntimeError("这张截图没有保存图片，请重新 capture_scene")
@@ -362,6 +489,8 @@ class SceneSession:
             "screen_rect": [int(node.left), int(node.top), int(node.width), int(node.height)],
             "jpeg": jpeg,
             "depth": int(node.depth),
+            "kind": str(getattr(node, "kind", "capture") or "capture"),
+            "ops": [str(value) for value in getattr(node, "ops", []) or []],
             "stale": node.hash in self.stale,
         }
 
@@ -372,12 +501,20 @@ class SceneSession:
         tree = None
         if self.scene_path.is_file():
             try:
-                tree = scene.SceneTree.load(self.scene_path, max_depth=self.max_depth)
+                tree = scene.SceneTree.load(
+                    self.scene_path,
+                    max_depth=self.max_depth,
+                    max_variant_depth=self.max_variant_depth,
+                )
             except Exception:  # noqa: BLE001
                 tree = None
         if tree is None or not tree.root:
-            tree = scene.SceneTree(max_depth=self.max_depth)
+            tree = scene.SceneTree(
+                max_depth=self.max_depth,
+                max_variant_depth=self.max_variant_depth,
+            )
         tree.max_depth = self.max_depth
+        tree.max_variant_depth = self.max_variant_depth
         if max_nodes is not None:
             tree.max_nodes = max(1, int(max_nodes))
         return tree

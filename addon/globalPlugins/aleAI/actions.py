@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from typing import Any
@@ -172,6 +173,164 @@ def _button_flags(button: str) -> tuple[int, int]:
 
 
 _HELD_KEYS: set[int] = set()
+_HELD_MOUSE: set[str] = set()
+
+
+def _check_button(button: str) -> str:
+    name = str(button or "left").lower()
+    if name not in ("left", "right", "middle"):
+        raise ValueError("按钮只能是 left、right 或 middle")
+    return name
+
+
+def mouse_hold(x: int, y: int, button: str = "left") -> None:
+    """把鼠标移到 (x,y)、按下指定键并保持按住（用 mouse_release 释放）。"""
+    name = _check_button(button)
+    down, _up = _button_flags(name)
+    move_mouse(int(x), int(y))
+    time.sleep(0.03)
+    _mouse(0, 0, down)
+    _HELD_MOUSE.add(name)
+
+
+def mouse_release(button: str = "left") -> None:
+    """释放 mouse_hold 按住的鼠标键。"""
+    name = _check_button(button)
+    _down, up = _button_flags(name)
+    try:
+        _mouse(0, 0, up)
+    finally:
+        _HELD_MOUSE.discard(name)
+
+
+def bezier_points(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    control_offset: int = -40,
+    steps: int = 24,
+) -> list[tuple[int, int]]:
+    """返回一条二次贝塞尔曲线的点：起点/终点精确，控制点带一点垂直弧度。"""
+    start_x, start_y = int(x1), int(y1)
+    end_x, end_y = int(x2), int(y2)
+    steps = max(1, min(240, int(steps)))
+    control_x = (start_x + end_x) / 2.0
+    control_y = (start_y + end_y) / 2.0 + float(control_offset)
+    points: list[tuple[int, int]] = []
+    for index in range(steps + 1):
+        if index == 0:
+            points.append((start_x, start_y))
+            continue
+        if index == steps:
+            points.append((end_x, end_y))
+            continue
+        ratio = index / steps
+        inverse = 1.0 - ratio
+        x = inverse * inverse * start_x + 2 * inverse * ratio * control_x + ratio * ratio * end_x
+        y = inverse * inverse * start_y + 2 * inverse * ratio * control_y + ratio * ratio * end_y
+        points.append((int(round(x)), int(round(y))))
+    return points
+
+
+def _drag_polyline(
+    points: list[tuple[int, int]], duration_ms: int = 500, button: str = "left"
+) -> None:
+    """按住指定键沿折线移动，按总时长分配步数，最后精确落到终点。"""
+    duration_ms = int(duration_ms)
+    if duration_ms < 50 or duration_ms > MAX_DRAG_MS:
+        raise ValueError(f"拖动时长必须在 50 到 {MAX_DRAG_MS} 毫秒之间")
+    name = _check_button(button)
+    down, up = _button_flags(name)
+    path = [(int(x), int(y)) for x, y in points]
+    if len(path) < 2:
+        raise ValueError("拖动至少需要两个点")
+    start_x, start_y = path[0]
+    end_x, end_y = path[-1]
+    lengths: list[float] = []
+    total = 0.0
+    for index in range(1, len(path)):
+        previous_x, previous_y = path[index - 1]
+        current_x, current_y = path[index]
+        length = math.hypot(current_x - previous_x, current_y - previous_y)
+        lengths.append(length)
+        total += length
+    if total <= 0:
+        total = 0.0
+
+    move_mouse(start_x, start_y)
+    time.sleep(0.03)
+    _mouse(0, 0, down)
+    _HELD_MOUSE.add(name)
+    try:
+        steps = max(2, min(120, duration_ms // 20))
+        delay = duration_ms / 1000.0 / steps
+        for step in range(1, steps + 1):
+            if total <= 0:
+                move_mouse(end_x, end_y)
+            else:
+                distance = total * step / steps
+                walked = 0.0
+                current_x, current_y = end_x, end_y
+                for index, length in enumerate(lengths, start=1):
+                    if distance <= walked + length or index == len(lengths):
+                        ratio = 0.0 if length <= 0 else (distance - walked) / length
+                        ratio = max(0.0, min(1.0, ratio))
+                        previous_x, previous_y = path[index - 1]
+                        segment_end_x, segment_end_y = path[index]
+                        current_x = int(round(previous_x + (segment_end_x - previous_x) * ratio))
+                        current_y = int(round(previous_y + (segment_end_y - previous_y) * ratio))
+                        break
+                    walked += length
+                move_mouse(current_x, current_y)
+            time.sleep(delay)
+        # 浮点步进可能差一个像素，补一次精确终点。
+        move_mouse(end_x, end_y)
+    finally:
+        _mouse(0, 0, up)
+        _HELD_MOUSE.discard(name)
+
+
+def drag_path(
+    points: list[tuple[int, int]], duration_ms: int = 500, button: str = "left"
+) -> None:
+    """按住鼠标沿给定屏幕坐标点拖动，中间按折线插值，最后在 finally 释放。"""
+    if not isinstance(points, (list, tuple)) or len(points) < 2:
+        raise ValueError("拖动路径至少需要两个点")
+    normalized: list[tuple[int, int]] = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError("每个拖动点必须是 (x, y)")
+        normalized.append((int(point[0]), int(point[1])))
+    _drag_polyline(normalized, duration_ms, button)
+
+
+def drag_smooth(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    duration_ms: int = 600,
+    overshoot_px: int = 0,
+) -> None:
+    """沿贝塞尔弧线拖动；overshoot_px > 0 时先冲过终点再回到终点后释放。"""
+    start_x, start_y = int(x1), int(y1)
+    end_x, end_y = int(x2), int(y2)
+    overshoot = max(0, int(overshoot_px))
+    points = bezier_points(start_x, start_y, end_x, end_y)
+    if overshoot > 0:
+        dx, dy = end_x - start_x, end_y - start_y
+        distance = math.hypot(dx, dy)
+        if distance > 0:
+            unit_x, unit_y = dx / distance, dy / distance
+        else:
+            unit_x, unit_y = 1.0, 0.0
+        beyond = (
+            int(round(end_x + unit_x * overshoot)),
+            int(round(end_y + unit_y * overshoot)),
+        )
+        points = points + [beyond, (end_x, end_y)]
+    _drag_polyline(points, duration_ms, "left")
 
 
 def release_all_input() -> list[str]:
@@ -187,6 +346,7 @@ def release_all_input() -> list[str]:
             released.append("mouse:" + name)
         except Exception:
             pass
+    _HELD_MOUSE.clear()
     for vk in list(_HELD_KEYS):
         try:
             _key_event(vk, KEYEVENTF_KEYUP)
@@ -216,16 +376,21 @@ def mouse_click(x: int, y: int, button: str = "left", count: int = 1, hold_ms: i
     move_mouse(int(x), int(y))
     time.sleep(0.03)
     down, up = _button_flags(button)
+    pressed = False
     try:
         for index in range(count):
             _mouse(0, 0, down)
+            pressed = True
             if hold_ms:
                 time.sleep(hold_ms / 1000.0)
             _mouse(0, 0, up)
+            pressed = False
             if index + 1 < count:
                 time.sleep(0.06)
     finally:
-        _mouse(0, 0, up)
+        if pressed:
+            _mouse(0, 0, up)
+        _HELD_MOUSE.discard(str(button).lower())
 
 
 def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
@@ -254,6 +419,7 @@ def mouse_drag(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 500) -> No
             time.sleep(delay)
     finally:
         _mouse(0, 0, MOUSEEVENTF_LEFTUP)
+        _HELD_MOUSE.discard("left")
 
 
 def mouse_scroll(x: int, y: int, clicks: int) -> None:

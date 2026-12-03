@@ -135,6 +135,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.settings.config_dir,
             max_depth=int(self.settings.screenshot.get("max_depth", 3)),
             target_height=int(self.settings.screenshot.get("target_height", 720)),
+            max_variant_depth=int(self.settings.screenshot.get("max_variant_depth", 8)),
+            image_port=int(self.settings.voice.get("local_port", 37660)),
             capture=self._scene_capture,
         )
         self.runner = tools_mod.ToolRunner(self, self.scene_session)
@@ -1146,6 +1148,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if getattr(self, "scene_session", None) is not None:
             self.scene_session.configure(
                 max_depth=int(self.settings.screenshot.get("max_depth", 3)),
+                max_variant_depth=int(self.settings.screenshot.get("max_variant_depth", 8)),
                 target_height=int(self.settings.screenshot.get("target_height", 720)),
             )
         self._apply_hotkeys()

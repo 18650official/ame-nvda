@@ -77,6 +77,23 @@ class FakeCapture:
         return self.jpeg, self.rect, self.size
 
 
+class FakeImageProcess:
+    """模拟本地 sidecar 的 image 命令，返回同尺寸“处理后”图片。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def __call__(self, jpeg: bytes, ops: list[dict]) -> tuple[bytes, dict]:
+        self.calls.append((jpeg, ops))
+        width, height = jpeg_size(jpeg)
+        names = [str(op.get("op", "")) for op in ops]
+        return fake_jpeg(width, height, "processed"), {
+            "width": width,
+            "height": height,
+            "ops": names,
+        }
+
+
 class SceneSessionTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -88,15 +105,27 @@ class SceneSessionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def make(self, max_depth=3, target_height=720, max_nodes=None, capture=None):
+    def make(
+        self,
+        max_depth=3,
+        target_height=720,
+        max_nodes=None,
+        capture=None,
+        max_variant_depth=8,
+        image=None,
+        image_port=37660,
+    ):
         return SceneSession(
             self.dir,
             max_depth=max_depth,
             target_height=target_height,
             max_nodes=max_nodes,
+            max_variant_depth=max_variant_depth,
             capture=capture or self.capture,
             ops=self.ops,
             actions=self.actions,
+            image=image,
+            image_port=image_port,
         )
 
     # ------------------------------------------------------------------
@@ -247,10 +276,159 @@ class SceneSessionTests(unittest.TestCase):
 
     def test_configure_updates_depth(self):
         session = self.make(max_depth=2)
-        session.configure(max_depth=3, target_height=480)
+        session.configure(max_depth=3, max_variant_depth=9, target_height=480)
         self.assertEqual(session.max_depth, 3)
         self.assertEqual(session.tree.max_depth, 3)
+        self.assertEqual(session.max_variant_depth, 9)
+        self.assertEqual(session.tree.max_variant_depth, 9)
         self.assertEqual(session.target_height, 480)
+
+    def test_process_creates_variant_with_same_screen_rect(self):
+        image = FakeImageProcess()
+        session = self.make(image=image)
+        master = session.capture()
+        first = session.crop(master["hash"], 100, 100, 300, 200)
+
+        data = session.process(first["hash"], [{"op": "canny", "low": 40}, {"op": "threshold"}])
+        self.assertEqual(data["kind"], "variant")
+        self.assertEqual(data["ops"], ["canny", "threshold"])
+        self.assertEqual(data["depth"], first["depth"] + 1)
+        self.assertEqual(data["screen_rect"], first["screen_rect"])
+        self.assertEqual((data["width"], data["height"]), (200, 100))
+        self.assertIn("processed", data["jpeg"].decode("ascii"))
+        self.assertEqual(image.calls[0][1][0]["op"], "canny")
+        self.assertEqual(session.tree.current, data["hash"])
+        node = session.tree.nodes[data["hash"]]
+        self.assertEqual(node.kind, "variant")
+        self.assertEqual(node.ops, ["canny", "threshold"])
+        self.assertEqual(session.tree.master, master["hash"])
+        self.assertTrue((session.shots_dir / f"{data['hash']}.jpg").is_file())
+
+        # 变体共享父图的屏幕映射
+        self.assertEqual(
+            session.point(data["hash"], 0, 0),
+            session.point(first["hash"], 0, 0),
+        )
+        self.assertEqual(
+            session.point(data["hash"], 199, 99),
+            session.point(first["hash"], 199, 99),
+        )
+
+        # 变体持久化后 kind/ops 仍在
+        reloaded = self.make(image=image)
+        node = reloaded.tree.nodes[data["hash"]]
+        self.assertEqual(node.kind, "variant")
+        self.assertEqual(node.ops, ["canny", "threshold"])
+
+    def test_variant_depth_uses_its_own_limit(self):
+        image = FakeImageProcess()
+        session = self.make(max_depth=2, max_variant_depth=4, image=image)
+        master = session.capture()
+        first = session.crop(master["hash"], 0, 0, 200, 150)
+        variant = session.process(first["hash"], [{"op": "gray"}])
+        self.assertEqual(variant["depth"], 3)
+        variant = session.process(variant["hash"], [{"op": "invert"}])
+        self.assertEqual(variant["depth"], 4)
+        with self.assertRaises(RuntimeError):
+            session.process(variant["hash"], [{"op": "gray"}])
+
+        # 裁切仍只受 max_depth 限制
+        with self.assertRaises(RuntimeError):
+            session.crop(first["hash"], 0, 0, 10, 10)
+
+    def test_process_crop_still_limited_by_capture_depth(self):
+        session = self.make(max_depth=2, max_variant_depth=8, image=FakeImageProcess())
+        master = session.capture()
+        first = session.crop(master["hash"], 0, 0, 200, 150)
+        # 先处理成深度 3 的变体，再裁切仍然是 max_depth=2 的禁区
+        variant = session.process(first["hash"], [{"op": "gray"}])
+        with self.assertRaises(RuntimeError):
+            session.crop(variant["hash"], 0, 0, 10, 10)
+
+    def test_process_uses_local_sidecar_socket(self):
+        import base64
+        import json
+        import socket
+        import threading
+
+        received: dict = {}
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = int(server.getsockname()[1])
+
+        def handle() -> None:
+            conn, _addr = server.accept()
+            try:
+                buffer = b""
+                while b"\n" not in buffer:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                request = json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
+                received["request"] = request
+                width, height = jpeg_size(base64.b64decode(request["image_b64"]))
+                reply = {
+                    "ok": True,
+                    "image_b64": base64.b64encode(fake_jpeg(width, height, "socket")).decode(),
+                    "meta": {
+                        "width": width,
+                        "height": height,
+                        "ops": [op.get("op") for op in request["ops"]],
+                    },
+                }
+                conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=handle, daemon=True)
+        thread.start()
+        try:
+            session = self.make(image_port=port)
+            master = session.capture()
+            data = session.process(master["hash"], [{"op": "gray"}])
+        finally:
+            thread.join(timeout=3)
+            server.close()
+
+        self.assertEqual(received["request"]["cmd"], "image")
+        self.assertEqual(received["request"]["ops"], [{"op": "gray"}])
+        self.assertEqual(
+            jpeg_size(base64.b64decode(received["request"]["image_b64"])), (1280, 720)
+        )
+        self.assertEqual(data["kind"], "variant")
+        self.assertEqual(data["ops"], ["gray"])
+        self.assertIn("socket", data["jpeg"].decode("ascii"))
+
+    def test_process_rejects_bad_ops(self):
+        session = self.make(image=FakeImageProcess())
+        master = session.capture()
+        for value in ([], "gray", [{}], [{"name": "gray"}]):
+            with self.assertRaises(RuntimeError):
+                session.process(master["hash"], value)
+        with self.assertRaises(RuntimeError):
+            session.process("missing", [{"op": "gray"}])
+
+    def test_loads_legacy_scene_without_kind_and_ops(self):
+        import json
+
+        session = self.make()
+        master = session.capture()
+        first = session.crop(master["hash"], 10, 10, 110, 110)
+        data = json.loads((self.dir / "scene.json").read_text(encoding="utf-8"))
+        for node_data in data["nodes"].values():
+            node_data.pop("kind", None)
+            node_data.pop("ops", None)
+        data.pop("max_variant_depth", None)
+        (self.dir / "scene.json").write_text(json.dumps(data), encoding="utf-8")
+
+        reloaded = self.make(max_variant_depth=8)
+        self.assertEqual(reloaded.tree.nodes[master["hash"]].kind, "capture")
+        self.assertEqual(reloaded.tree.nodes[first["hash"]].kind, "capture")
+        self.assertEqual(reloaded.tree.nodes[first["hash"]].ops, [])
+        self.assertEqual(reloaded.tree.max_variant_depth, 8)
 
 
 class MousePrimitiveTests(unittest.TestCase):
@@ -263,14 +441,19 @@ class MousePrimitiveTests(unittest.TestCase):
         self.events: list[tuple] = []
         self._original_mouse = actions._mouse
         self._original_move = actions.move_mouse
+        self._original_absolute = actions._absolute
         actions._mouse = lambda dx, dy, flags, data=0: self.events.append(
             ("mouse", dx, dy, flags, data)
         )
         actions.move_mouse = lambda x, y: self.events.append(("move", x, y))
+        actions._absolute = lambda x, y: (int(x), int(y))
+        actions._HELD_MOUSE.clear()
 
     def tearDown(self) -> None:
         self.actions._mouse = self._original_mouse
         self.actions.move_mouse = self._original_move
+        self.actions._absolute = self._original_absolute
+        self.actions._HELD_MOUSE.clear()
 
     def test_mouse_click_flags_and_limits(self):
         actions = self.actions
@@ -318,6 +501,62 @@ class MousePrimitiveTests(unittest.TestCase):
         self.assertEqual(self.events[-1][4], -120)
         with self.assertRaises(ValueError):
             actions.mouse_scroll(0, 0, 21)
+
+    def test_drag_path_presses_once_and_ends_exactly(self):
+        actions = self.actions
+        points = [(10, 10), (50, 20), (90, 60)]
+        actions.drag_path(points, duration_ms=100)
+        downs = [e for e in self.events if e[0] == "mouse" and e[3] == actions.MOUSEEVENTF_LEFTDOWN]
+        ups = [e for e in self.events if e[0] == "mouse" and e[3] == actions.MOUSEEVENTF_LEFTUP]
+        moves = [e[1:] for e in self.events if e[0] == "move"]
+        self.assertEqual(len(downs), 1)
+        self.assertEqual(len(ups), 1)
+        self.assertGreaterEqual(len(moves), 3)
+        self.assertEqual(moves[0], (10, 10))
+        self.assertEqual(moves[-1], (90, 60))
+        self.assertTrue(any(x > 50 and y > 10 for x, y in moves), moves)
+        with self.assertRaises(ValueError):
+            actions.drag_path([(0, 0)])
+        with self.assertRaises(ValueError):
+            actions.drag_path([(0, 0), (1, 1)], duration_ms=10)
+
+    def test_bezier_points_start_end_and_arc(self):
+        actions = self.actions
+        points = actions.bezier_points(0, 0, 100, 0, control_offset=-40, steps=10)
+        self.assertEqual(points[0], (0, 0))
+        self.assertEqual(points[-1], (100, 0))
+        self.assertEqual(len(points), 11)
+        middle = points[5]
+        self.assertNotEqual(middle[1], 0)
+        self.assertLess(middle[1], 0)
+        self.assertEqual(actions.bezier_points(3, 7, 3, 7, steps=1), [(3, 7), (3, 7)])
+
+    def test_drag_smooth_overshoots_then_returns(self):
+        actions = self.actions
+        actions.drag_smooth(0, 0, 100, 0, duration_ms=100, overshoot_px=30)
+        moves = [e[1:] for e in self.events if e[0] == "move"]
+        downs = [e for e in self.events if e[0] == "mouse" and e[3] == actions.MOUSEEVENTF_LEFTDOWN]
+        ups = [e for e in self.events if e[0] == "mouse" and e[3] == actions.MOUSEEVENTF_LEFTUP]
+        self.assertEqual(len(downs), 1)
+        self.assertEqual(len(ups), 1)
+        self.assertTrue(any(x > 100 for x, _y in moves), moves)
+        self.assertEqual(moves[-1], (100, 0))
+
+    def test_mouse_hold_and_release_flags(self):
+        actions = self.actions
+        actions.mouse_hold(11, 22, button="right")
+        self.assertIn(("move", 11, 22), self.events)
+        self.assertEqual(self.events[-1][3], actions.MOUSEEVENTF_RIGHTDOWN)
+        self.assertIn("right", actions._HELD_MOUSE)
+
+        self.events.clear()
+        actions.mouse_release("right")
+        self.assertEqual(self.events, [("mouse", 0, 0, actions.MOUSEEVENTF_RIGHTUP, 0)])
+        self.assertNotIn("right", actions._HELD_MOUSE)
+        with self.assertRaises(ValueError):
+            actions.mouse_hold(0, 0, button="wheel")
+        with self.assertRaises(ValueError):
+            actions.mouse_release("wheel")
 
 
 if __name__ == "__main__":

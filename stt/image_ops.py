@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import base64
 import io
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 
 def _open(data: bytes) -> Image.Image:
@@ -161,6 +162,339 @@ def som_boxes(image: Image.Image, boxes: list[list[int]], scale_up: int = 2) -> 
     return out
 
 
+def _sobel(array: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """3x3 Sobel 梯度，返回 (gx, gy)，边界按边缘复制。"""
+    padded = np.pad(array.astype(np.float32), 1, mode="edge")
+    gx = (
+        padded[:-2, 2:]
+        + 2 * padded[1:-1, 2:]
+        + padded[2:, 2:]
+        - padded[:-2, :-2]
+        - 2 * padded[1:-1, :-2]
+        - padded[2:, :-2]
+    )
+    gy = (
+        padded[2:, :-2]
+        + 2 * padded[2:, 1:-1]
+        + padded[2:, 2:]
+        - padded[:-2, :-2]
+        - 2 * padded[:-2, 1:-1]
+        - padded[:-2, 2:]
+    )
+    return gx, gy
+
+
+def canny(image: Image.Image, low: int = 50, high: int = 150, sigma: float = 1.2) -> Image.Image:
+    """Canny 边缘检测：高斯模糊、Sobel、非极大值抑制、双阈值 + 简单滞后。
+
+    只用 numpy + Pillow。返回 L 模式图片，边缘为 255、背景为 0。
+    """
+    low = max(0, min(255, int(low)))
+    high = max(0, min(255, int(high)))
+    if high < low:
+        low, high = high, low
+    sigma = max(0.0, float(sigma))
+    gray = image.convert("L")
+    if sigma > 0:
+        blurred = gray.filter(ImageFilter.GaussianBlur(radius=sigma))
+    else:
+        blurred = gray
+    array = np.asarray(blurred, dtype=np.float32)
+
+    gx, gy = _sobel(array)
+    magnitude = np.hypot(gx, gy)
+    angle = np.degrees(np.arctan2(gy, gx)) % 180.0
+
+    padded = np.pad(magnitude, 1, mode="constant")
+    center = padded[1:-1, 1:-1]
+    left = padded[1:-1, :-2]
+    right = padded[1:-1, 2:]
+    up = padded[:-2, 1:-1]
+    down = padded[2:, 1:-1]
+    up_left = padded[:-2, :-2]
+    down_right = padded[2:, 2:]
+    up_right = padded[:-2, 2:]
+    down_left = padded[2:, :-2]
+
+    keep = np.zeros_like(magnitude, dtype=bool)
+    horizontal = ((angle >= 0.0) & (angle < 22.5)) | (angle >= 157.5)
+    diagonal_down = (angle >= 22.5) & (angle < 67.5)
+    vertical = (angle >= 67.5) & (angle < 112.5)
+    diagonal_up = (angle >= 112.5) & (angle < 157.5)
+    keep |= horizontal & (center >= left) & (center >= right)
+    keep |= diagonal_down & (center >= up_left) & (center >= down_right)
+    keep |= vertical & (center >= up) & (center >= down)
+    keep |= diagonal_up & (center >= up_right) & (center >= down_left)
+    suppressed = np.where(keep, magnitude, 0.0)
+
+    strong = suppressed >= float(high)
+    weak = (suppressed >= float(low)) & ~strong
+    edges = strong.copy()
+    # 滞后：从强边缘出发，把 8 邻域内连通的弱边缘也点亮。
+    stack = [(int(y), int(x)) for y, x in zip(*np.nonzero(strong))]
+    height, width = edges.shape
+    while stack:
+        y, x = stack.pop()
+        for dy in (-1, 0, 1):
+            ny = y + dy
+            if ny < 0 or ny >= height:
+                continue
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx = x + dx
+                if nx < 0 or nx >= width:
+                    continue
+                if weak[ny, nx] and not edges[ny, nx]:
+                    edges[ny, nx] = True
+                    stack.append((ny, nx))
+    return Image.fromarray((edges.astype(np.uint8) * 255), mode="L")
+
+
+def _as_image(value: Any, name: str = "图片") -> Image.Image:
+    """接受 PIL 图片或编码后的字节（PNG/JPEG 等）。"""
+    if isinstance(value, Image.Image):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _open(bytes(value))
+    raise TypeError(f"{name}必须是 PIL 图片或图片字节")
+
+
+def _decode_b64_image(value: Any) -> Image.Image:
+    """解码 data URL 或纯 base64 图片，给 OPS/侧车参数用。"""
+    if isinstance(value, Image.Image):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _open(bytes(value))
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("data:"):
+            text = text.split(",", 1)[-1]
+        try:
+            return _open(base64.b64decode(text, validate=False))
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("图片 base64 无法解码") from exc
+    raise TypeError("图片必须是 PIL 图片、bytes 或 base64 字符串")
+
+
+def _region_box(region: Any, width: int, height: int) -> tuple[int, int, int, int]:
+    """把 region 解析成 (x1, y1, x2, y2) 并校验在图片内。"""
+    if isinstance(region, dict):
+        x1 = region.get("x1", region.get("x", 0))
+        y1 = region.get("y1", region.get("y", 0))
+        x2 = region.get("x2", int(x1) + int(region.get("width", width)))
+        y2 = region.get("y2", int(y1) + int(region.get("height", height)))
+    else:
+        values = list(region)
+        if len(values) != 4:
+            raise ValueError("region 必须是 x1,y1,x2,y2 四个整数")
+        x1, y1, x2, y2 = values
+    x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), int(x2), int(y2)
+    x2, y2 = min(int(width), x2), min(int(height), y2)
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("region 超出图片范围或为空")
+    return x1, y1, x2, y2
+
+
+def template_match(
+    haystack_bytes_or_image: Any,
+    needle_image_or_bytes: Any,
+    region: Any = None,
+) -> dict[str, Any]:
+    """零均值归一化互相关（NCC）模板匹配，只用 numpy 滑窗。
+
+    返回最佳匹配的 ``{"x": int, "y": int, "score": float}``；坐标是 haystack
+    （或 region 内部坐标加 region 左上角）的像素坐标。模板比搜索区域大时报错。
+    """
+    haystack = _as_image(haystack_bytes_or_image, "haystack").convert("L")
+    needle = _as_image(needle_image_or_bytes, "needle").convert("L")
+    offset_x = offset_y = 0
+    if region is not None:
+        x1, y1, x2, y2 = _region_box(region, haystack.width, haystack.height)
+        haystack = haystack.crop((x1, y1, x2, y2))
+        offset_x, offset_y = x1, y1
+
+    hay = np.asarray(haystack, dtype=np.float64)
+    needle_array = np.asarray(needle, dtype=np.float64)
+    hay_h, hay_w = hay.shape
+    needle_h, needle_w = needle_array.shape
+    if needle_w > hay_w or needle_h > hay_h:
+        raise ValueError("模板比搜索区域大，无法匹配")
+    count = float(needle_h * needle_w)
+
+    centered = needle_array - needle_array.mean()
+    needle_norm = float(np.sqrt(np.sum(centered * centered)))
+    if needle_norm < 1e-6:
+        raise ValueError("模板没有明暗变化，无法匹配")
+
+    # 积分图求滑窗和、滑窗平方和，避免重复求和。
+    integral = np.pad(hay.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)), mode="constant")
+    integral_sq = np.pad(
+        (hay * hay).cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)), mode="constant"
+    )
+    window_sum = (
+        integral[needle_h:, needle_w:]
+        - integral[:-needle_h, needle_w:]
+        - integral[needle_h:, :-needle_w]
+        + integral[:-needle_h, :-needle_w]
+    )
+    window_sum_sq = (
+        integral_sq[needle_h:, needle_w:]
+        - integral_sq[:-needle_h, needle_w:]
+        - integral_sq[needle_h:, :-needle_w]
+        + integral_sq[:-needle_h, :-needle_w]
+    )
+    window_mean = window_sum / count
+    window_var = np.maximum(window_sum_sq - count * window_mean * window_mean, 0.0)
+
+    windows = np.lib.stride_tricks.sliding_window_view(hay, (needle_h, needle_w))
+    # needle 已经零均值，所以 sum(window * needle) 等于 sum((window-mean)*needle)。
+    # optimize=False 逐元素累加，避免 optimize=True 把滑窗视图复制成超大临时数组。
+    numerator = np.einsum("ijkl,kl->ij", windows, centered, optimize=False)
+    denominator = np.sqrt(window_var * (needle_norm * needle_norm))
+    scores = np.divide(
+        numerator,
+        denominator,
+        out=np.zeros_like(numerator),
+        where=denominator > 1e-6,
+    )
+    scores = np.clip(scores, -1.0, 1.0)
+    best_y, best_x = np.unravel_index(int(np.argmax(scores)), scores.shape)
+    return {
+        "x": int(best_x) + offset_x,
+        "y": int(best_y) + offset_y,
+        "score": float(scores[best_y, best_x]),
+    }
+
+
+def montage(
+    images: list[bytes],
+    labels: list[str] | None = None,
+    cols: int | None = None,
+    height: int = 240,
+) -> Image.Image:
+    """把多张图缩到同一高度，排成带标签的网格（标签用红字）。"""
+    if not images:
+        raise ValueError("montage 至少需要一张图片")
+    height = max(1, int(height))
+    items: list[Image.Image] = []
+    for value in images:
+        image = _as_image(value).convert("RGB")
+        if image.height <= 0 or image.width <= 0:
+            raise ValueError("montage 图片尺寸无效")
+        new_width = max(1, int(round(image.width * height / image.height)))
+        items.append(image.resize((new_width, height), Image.LANCZOS))
+
+    total = len(items)
+    if cols is None:
+        cols = max(1, int(np.ceil(np.sqrt(total))))
+    cols = max(1, min(total, int(cols)))
+    rows = int(np.ceil(total / cols))
+    cell_width = max(image.width for image in items)
+    has_labels = bool(labels)
+    label_texts = ["" for _ in items]
+    if has_labels:
+        label_texts = [str(labels[index]) if index < len(labels) else "" for index in range(total)]
+    label_height = 24 if has_labels else 0
+    cell_height = height + label_height
+
+    canvas = Image.new("RGB", (cols * cell_width, rows * cell_height), (28, 28, 28))
+    draw = ImageDraw.Draw(canvas)
+    font = _font(max(12, min(18, label_height - 6))) if label_height else None
+    for index, image in enumerate(items):
+        row, col = divmod(index, cols)
+        cell_x = col * cell_width
+        cell_y = row * cell_height
+        if has_labels:
+            draw.rectangle(
+                [cell_x, cell_y, cell_x + cell_width - 1, cell_y + label_height - 1],
+                fill=(18, 18, 18),
+            )
+            if label_texts[index] and font is not None:
+                draw.text((cell_x + 5, cell_y + 3), label_texts[index], font=font, fill=(255, 40, 40))
+        paste_x = cell_x + (cell_width - image.width) // 2
+        paste_y = cell_y + label_height + (height - image.height) // 2
+        canvas.paste(image, (paste_x, paste_y))
+    return canvas
+
+
+def _parse_color(color: Any) -> tuple[int, int, int]:
+    if color is None:
+        return (255, 0, 0)
+    if isinstance(color, str):
+        try:
+            return tuple(int(v) for v in ImageColor.getrgb(color)[:3])  # type: ignore[return-value]
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("颜色无法识别：" + color) from exc
+    if isinstance(color, (list, tuple)) and len(color) >= 3:
+        return tuple(max(0, min(255, int(v))) for v in color[:3])  # type: ignore[return-value]
+    raise ValueError("颜色必须是 RGB 三元组或颜色名")
+
+
+def overlay_boxes(
+    image: Image.Image,
+    boxes: list[list[int]],
+    color: Any = (255, 0, 0),
+    labels: list[str] | None = None,
+) -> Image.Image:
+    """在图片上画矩形和标签，不缩放图片。
+
+    只在矩形内部合成，保证框外的像素完全不变（标签超出框时会被裁掉）。
+    """
+    if not boxes:
+        return image.convert("RGB")
+    rgb = image.convert("RGB")
+    width, height = rgb.width, rgb.height
+    rgb_color = _parse_color(color)
+    label_texts = [str(labels[index]) if labels is not None and index < len(labels) else "" for index in range(len(boxes))]
+    overlay = rgb.copy()
+    draw = ImageDraw.Draw(overlay)
+    mask = Image.new("L", (width, height), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    font = _font(15)
+    for index, box in enumerate(boxes):
+        values = list(box)
+        if len(values) < 4:
+            raise ValueError("每个框必须包含 x1,y1,x2,y2")
+        x1, y1, x2, y2 = (int(v) for v in values[:4])
+        x1, x2 = sorted((max(0, min(width - 1, x1)), max(0, min(width - 1, x2))))
+        y1, y2 = sorted((max(0, min(height - 1, y1)), max(0, min(height - 1, y2))))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        draw.rectangle([x1, y1, x2, y2], outline=rgb_color, width=2)
+        mask_draw.rectangle([x1, y1, x2, y2], fill=255)
+        if label_texts[index]:
+            draw.text((x1 + 3, y1 + 2), label_texts[index], font=font, fill=rgb_color)
+    return Image.composite(overlay, rgb, mask)
+
+
+def _ops_montage(image: Image.Image, params: dict[str, Any]) -> Image.Image:
+    values = params.get("images") or []
+    items: list[Any] = [_decode_b64_image(value) for value in values]
+    if params.get("include_current") or not items:
+        items.insert(0, image)
+    labels = params.get("labels")
+    if labels is not None:
+        labels = [str(value) for value in labels]
+        if len(labels) == len(items) - 1 and params.get("include_current"):
+            labels.insert(0, "now")
+    return montage(
+        items,
+        labels,
+        params.get("cols"),
+        params.get("height", 240),
+    )
+
+
+def _ops_template_match(image: Image.Image, params: dict[str, Any]) -> dict[str, Any]:
+    needle = params.get("needle")
+    if needle is None:
+        needle = params.get("needle_b64", params.get("template", params.get("template_b64")))
+    if needle is None:
+        raise ValueError("template_match 需要 needle 或 needle_b64 参数")
+    return template_match(image, _decode_b64_image(needle), params.get("region"))
+
+
 OPS = {
     "crop": lambda img, p: crop(img, p["x1"], p["y1"], p["x2"], p["y2"]),
     "scale": lambda img, p: scale(img, p.get("factor", 1.0), p.get("height", 0)),
@@ -173,16 +507,34 @@ OPS = {
     "threshold": lambda img, p: threshold(img, p.get("value", 128)),
     "som_grid": lambda img, p: som_grid(img, p.get("rows", 3), p.get("cols", 3), p.get("scale_up", 2)),
     "som_boxes": lambda img, p: som_boxes(img, p.get("boxes", []), p.get("scale_up", 2)),
+    "canny": lambda img, p: canny(img, p.get("low", 50), p.get("high", 150), p.get("sigma", 1.2)),
+    "template_match": _ops_template_match,
+    "montage": _ops_montage,
+    "overlay_boxes": lambda img, p: overlay_boxes(
+        img,
+        p.get("boxes", []),
+        p.get("color", (255, 0, 0)),
+        p.get("labels"),
+    ),
 }
 
 
 def apply(data: bytes, ops: list[dict[str, Any]]) -> tuple[bytes, dict[str, Any]]:
     image = _open(data)
     applied = []
+    results: list[dict[str, Any]] = []
     for op in ops or []:
         name = str(op.get("op", "")).strip()
         if name not in OPS:
             raise ValueError("不支持的图像操作：" + name)
-        image = OPS[name](image, op)
+        output = OPS[name](image, op)
         applied.append(name)
-    return _dump(image), {"width": image.width, "height": image.height, "ops": applied}
+        if isinstance(output, dict):
+            # 分析型操作（例如 template_match）不产生新图，把结果放进 meta。
+            results.append({"op": name, **output})
+            continue
+        image = output
+    meta: dict[str, Any] = {"width": image.width, "height": image.height, "ops": applied}
+    if results:
+        meta["results"] = results
+    return _dump(image), meta

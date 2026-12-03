@@ -82,6 +82,7 @@ DEFAULTS: dict[str, Any] = {
         "before_actions": True,
         "on_error": True,
         "max_depth": 3,
+        "max_variant_depth": 8,
         "target_height": 720,
     },
     "behavior": {

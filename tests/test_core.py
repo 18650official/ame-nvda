@@ -180,6 +180,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(s.api["model"], "deepseek-flash")
         self.assertEqual(s.hotkeys["chat"], "kb:NVDA+alt+v")
         self.assertEqual(s.hotkeys["voice"], "kb:NVDA+alt+space")
+        self.assertEqual(s.screenshot["max_depth"], 3)
+        self.assertEqual(s.screenshot["max_variant_depth"], 8)
         s.set("api", "model", "deepseek-v4-pro")
         s.save()
         again = settings_mod.Settings(Path(tmp))

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,8 @@ class SceneNode:
     created: float
     file: str = ""
     children: list[str] = field(default_factory=list)
+    kind: str = "capture"
+    ops: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,17 +45,35 @@ class SceneNode:
             "created": self.created,
             "file": self.file,
             "children": self.children,
+            "kind": self.kind,
+            "ops": self.ops,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SceneNode":
-        return cls(**data)
+        allowed = {item.name for item in fields(cls)}
+        payload = {key: value for key, value in (data or {}).items() if key in allowed}
+        # 兼容旧版 scene.json：没有 kind/ops 时按 capture 处理。
+        if not payload.get("kind"):
+            payload["kind"] = "capture"
+        if payload.get("ops") is None:
+            payload["ops"] = []
+        else:
+            payload["ops"] = [str(value) for value in payload["ops"]]
+        return cls(**payload)
 
 
 class SceneTree:
-    def __init__(self, max_nodes: int = 100, max_depth: int = 3, root_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        max_nodes: int = 100,
+        max_depth: int = 3,
+        root_dir: Path | None = None,
+        max_variant_depth: int = 8,
+    ) -> None:
         self.max_nodes = max_nodes
         self.max_depth = max_depth
+        self.max_variant_depth = max(1, int(max_variant_depth))
         self.root_dir = Path(root_dir) if root_dir else Path(".")
         self.nodes: dict[str, SceneNode] = {}
         self.queue: list[str] = []  # 按创建时间，最老在前
@@ -127,6 +147,49 @@ class SceneTree:
             image_height=y2 - y1,
             depth=parent.depth + 1,
             created=time.time(),
+            kind="crop",
+        )
+        parent.children.append(node.hash)
+        self.nodes[node.hash] = node
+        self.queue.append(node.hash)
+        self.current = node.hash
+        self._evict()
+        return node
+
+    def add_variant(
+        self,
+        parent_hash: str,
+        image_size: tuple[int, int],
+        file: str,
+        ops: list[str],
+    ) -> SceneNode:
+        """为处理后的图片创建变体节点：屏幕矩形与父节点完全相同。
+
+        变体深度用 max_variant_depth 限制，不占用 capture/crop 的 max_depth。
+        """
+        parent = self.nodes.get(parent_hash)
+        if parent is None:
+            raise RuntimeError("截图哈希不存在")
+        depth = parent.depth + 1
+        if depth > self.max_variant_depth:
+            raise RuntimeError(f"截图变体深度超过上限 {self.max_variant_depth}，只能回退或点击")
+        iw, ih = int(image_size[0]), int(image_size[1])
+        if iw <= 0 or ih <= 0:
+            raise RuntimeError("变体图片尺寸无效")
+        node = SceneNode(
+            hash=self._new_hash(),
+            parent=parent_hash,
+            left=parent.left,
+            top=parent.top,
+            width=parent.width,
+            height=parent.height,
+            image_width=iw,
+            image_height=ih,
+            depth=depth,
+            created=time.time(),
+            file=file,
+            kind="variant",
+            ops=[str(value) for value in (ops or [])],
         )
         parent.children.append(node.hash)
         self.nodes[node.hash] = node
@@ -199,6 +262,7 @@ class SceneTree:
         return {
             "max_nodes": self.max_nodes,
             "max_depth": self.max_depth,
+            "max_variant_depth": self.max_variant_depth,
             "root": self.root,
             "master": self.master,
             "current": self.current,
@@ -214,8 +278,8 @@ class SceneTree:
         tmp.replace(path)
 
     @classmethod
-    def load(cls, path: Path, max_depth: int = 3) -> "SceneTree":
-        tree = cls(max_depth=max_depth)
+    def load(cls, path: Path, max_depth: int = 3, max_variant_depth: int = 8) -> "SceneTree":
+        tree = cls(max_depth=max_depth, max_variant_depth=max_variant_depth)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:

@@ -666,7 +666,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         }
                     )
                 self.set_status("思考中…")
-                result = self.client.chat(messages, tools=tools_mod.TOOL_SCHEMAS)
+                result = self.client.chat(self._sanitize_messages(messages), tools=tools_mod.TOOL_SCHEMAS)
                 self.log_event(
                     "model",
                     step=_step,
@@ -971,6 +971,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.log_event("release_input", released=released)
         except Exception as exc:
             self.log_event("release_input_failed", error=str(exc)[:200])
+
+    def _sanitize_messages(self, messages: list) -> list:
+        out = []
+        i = 0
+        while i < len(messages):
+            m = messages[i]
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                ids = [c.get("id") for c in m["tool_calls"]]
+                j = i + 1
+                tools = {}
+                while j < len(messages) and messages[j].get("role") == "tool":
+                    tools[messages[j].get("tool_call_id")] = messages[j]
+                    j += 1
+                if all(ids) and all(k in tools for k in ids):
+                    out.append(m)
+                    out.extend(tools[k] for k in ids)
+                i = j
+                continue
+            out.append(m)
+            i += 1
+        return out
 
     def _farewell(self) -> str:
         shot = None

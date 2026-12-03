@@ -310,6 +310,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "captcha_zoom",
+            "description": "验证码模式：对截图里的验证码区域裁切并放大 3 倍，返回新哈希和高清图。先用它放大提示区，再编号辨认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x1": {"type": "integer"},
+                    "y1": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                    "factor": {"type": "number"},
+                },
+                "required": ["hash", "x1", "y1", "x2", "y2"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "mark_scene",
             "description": "在截图哈希上给候选框画编号【1】【2】，返回带编号的图和“编号→图片坐标/屏幕坐标”的映射。",
             "parameters": {
@@ -887,6 +906,25 @@ class ToolRunner:
             "点这个局部图时用新哈希。"
         )
         return self._scene_image(data, note)
+
+    def tool_captcha_zoom(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
+        session = self._scene()
+        cropped = session.crop(
+            str(args.get("hash") or ""),
+            int(args["x1"]),
+            int(args["y1"]),
+            int(args["x2"]),
+            int(args["y2"]),
+        )
+        factor = float(args.get("factor", 3.0))
+        data = session.process(
+            cropped["hash"], [{"op": "scale", "factor": max(1.5, min(4.0, factor))}]
+        )
+        note = (
+            f"验证码区域已放大：新哈希 {data['hash']}，尺寸 {data['width']}x{data['height']}，"
+            f"屏幕矩形 {data['screen_rect']}。可以在这一层用 mark_scene 编号。"
+        )
+        return _scene_image(data, note)
 
     def tool_mark_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

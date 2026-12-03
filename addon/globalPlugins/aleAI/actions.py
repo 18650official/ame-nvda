@@ -354,11 +354,6 @@ def release_all_input() -> list[str]:
         except Exception:
             pass
     _HELD_KEYS.clear()
-    for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C, 0x2D):
-        try:
-            _key_event(vk, KEYEVENTF_KEYUP)
-        except Exception:
-            pass
     try:
         ctypes.windll.user32.BlockInput(False)
     except Exception:

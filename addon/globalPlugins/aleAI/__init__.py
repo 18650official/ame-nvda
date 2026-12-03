@@ -799,7 +799,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     else:
                         _t0 = time.monotonic()
                         output, image = self.runner.run(call.name, call.arguments)
-                        self.log_event("tool", name=call.name, ms=round((time.monotonic() - _t0) * 1000), ok=('"ok": false' not in output), brief=str((call.arguments or {}).get('brief', ''))[:80])
+                        self.log_event("tool", name=call.name, ms=round((time.monotonic() - _t0) * 1000), ok=('"ok": false' not in output), brief=str((call.arguments.get('brief', '') if isinstance(call.arguments, dict) else ''))[:80])
                         if call.name in SCENE_TOOLS:
                             if '"ok": false' in output:
                                 self._scene_failures += 1

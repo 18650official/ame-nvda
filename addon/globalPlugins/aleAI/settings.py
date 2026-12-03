@@ -52,7 +52,7 @@ DEFAULTS: dict[str, Any] = {
         "local_python": "",
         "local_server": "",
         "max_seconds": 30,
-        "silence_ms": 4000,
+        "silence_ms": 1500,
         "start_timeout": 12,
         "auto_send": False,
     },
@@ -171,6 +171,14 @@ class Settings:
                 changed = True
         except Exception:
             ctx["target"] = 0.25
+            changed = True
+        voice = self.data.setdefault("voice", {})
+        try:
+            if int(voice.get("silence_ms", 1500)) > 1500:
+                voice["silence_ms"] = 1500
+                changed = True
+        except Exception:
+            voice["silence_ms"] = 1500
             changed = True
         tools = self.data.setdefault("tools", {})
         if not tools.get("everything_enabled"):

@@ -83,6 +83,18 @@ class SettingsDialog(wx.Dialog):
         self.SetSize((720, 720))
         self.SetMinSize((560, 480))
         ui_theme.apply_dark(self)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._close_accel_id = wx.NewIdRef()
+        self.SetAcceleratorTable(
+            wx.AcceleratorTable(
+                [
+                    (wx.ACCEL_NORMAL, wx.WXK_ESCAPE, int(self._close_accel_id)),
+                    (wx.ACCEL_CTRL, ord("W"), int(self._close_accel_id)),
+                ]
+            )
+        )
+        self.Bind(wx.EVT_MENU, self._close_window, id=int(self._close_accel_id))
+        self._bind_close_keys(self)
         self.Centre()
 
     # ---------- 构建 ----------
@@ -217,6 +229,31 @@ class SettingsDialog(wx.Dialog):
             for key, value in values.items():
                 self.settings.set(section, key, value)
         self.settings.save()
+
+    def _bind_close_keys(self, widget: wx.Window) -> None:
+        try:
+            widget.Bind(wx.EVT_KEY_DOWN, self._on_any_key)
+            for child in widget.GetChildren():
+                self._bind_close_keys(child)
+        except Exception:
+            pass
+
+    def _on_any_key(self, event: wx.KeyEvent) -> None:
+        key = event.GetKeyCode()
+        if key == wx.WXK_ESCAPE or (key == ord("W") and event.ControlDown()):
+            self.Destroy()
+            return
+        event.Skip()
+
+    def _close_window(self, _event: wx.CommandEvent) -> None:
+        self.Destroy()
+
+    def _on_char_hook(self, event: wx.KeyEvent) -> None:
+        key = event.GetKeyCode()
+        if key == wx.WXK_ESCAPE or (key == ord("W") and event.ControlDown()):
+            self.Destroy()
+            return
+        event.Skip()
 
     def _on_save(self, _event: wx.CommandEvent) -> None:
         self._apply_to_settings()

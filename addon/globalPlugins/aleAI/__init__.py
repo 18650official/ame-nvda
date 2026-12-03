@@ -1053,9 +1053,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._voice_stop.clear()
         try:
             self.set_status("请说话…")
-            self.say("请说话")
             self.earcon("start")
-            time.sleep(1.2)
+            self.set_status("请说话…")
+            time.sleep(0.15)
             port = int(self.settings.voice.get("local_port", 37660))
             if voice.local_available(port):
                 reply = voice.local_record(
@@ -1175,6 +1175,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         dialog.Bind(wx.EVT_CLOSE, _closed)
         dialog.Show()
         dialog.Raise()
+
+    @scriptHandler.script(
+        gesture="kb:escape",
+        description="关闭 Ale AI 设置窗口；窗口不在前台时交还给 NVDA",
+        category="Ale AI",
+    )
+    def script_close_settings(self, gesture: Any) -> None:
+        window = getattr(self, "settings_window", None)
+        if window is not None:
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                foreground = user32.GetForegroundWindow()
+                root = user32.GetAncestor(foreground, 2) if foreground else 0
+                if window.IsShown() and root == window.GetHandle():
+                    window.Destroy()
+                    return
+            except Exception:
+                pass
+        gesture.send()
 
     @scriptHandler.script(description="打开 Ale AI 对话窗口", category="Ale AI")
     def script_chat(self, gesture: Any) -> None:

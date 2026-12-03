@@ -638,6 +638,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             wrapup_mode = False
             self._thought_hint = False
             self._emergency_retry = False
+            self._tool_retry = False
             self._scene_failures = 0
             self._scene_blocked = False
             self._scene_warned = False
@@ -675,6 +676,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     finish=result.finish_reason,
                 )
                 if not result.tool_calls:
+                    if (
+                        not result.tool_calls
+                        and not self._tool_retry
+                        and any(word in _user_text for word in ("截图", "标记", "验证码", "图片", "看看", "屏幕"))
+                    ):
+                        self._tool_retry = True
+                        self.log_event("tool_retry_nudge", step=_step)
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "你刚才没有调用任何工具。请先调用 capture_scene 截图，再做后续处理；禁止编造截图哈希。",
+                            }
+                        )
+                        continue
                     if result.finish_reason == "length" and not self._emergency_retry:
                         self._emergency_retry = True
                         self.log_event("length_retry", step=_step)

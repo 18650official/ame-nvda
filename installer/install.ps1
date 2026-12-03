@@ -613,7 +613,7 @@ function Resolve-AleWheelPlan {
         $seen[$key] = $true
         try {
             $json = $null
-            foreach ($pypiBase in @('https://pypi.tuna.tsinghua.edu.cn/pypi', 'https://pypi.org/pypi')) {
+            foreach ($pypiBase in @('https://pypi.tuna.tsinghua.edu.cn/pypi', 'https://mirrors.ustc.edu.cn/pypi', 'https://pypi.org/pypi')) {
                 try {
                     $json = Get-AleJson -Url ('{0}/{1}/json' -f $pypiBase, [Uri]::EscapeDataString($item.Name))
                     break
@@ -656,6 +656,7 @@ function Resolve-AleWheelPlan {
                 File = [string]$wheel.filename
                 Url = [string]$wheel.url
                 MirrorUrl = ([string]$wheel.url -replace '^https://files\.pythonhosted\.org', 'https://pypi.tuna.tsinghua.edu.cn')
+                UstcUrl = ([string]$wheel.url -replace '^https://files\.pythonhosted\.org', 'https://mirrors.ustc.edu.cn/pypi/web')
                 Size = [long]$wheel.size
                 Ok = $true
                 Error = ''
@@ -768,6 +769,7 @@ function Install-AlePython {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
     Add-AleStatus $Sync '步骤 b：准备 Python 3.12 运行环境'
     $pythonUrls = @(
+        ('https://mirrors.tuna.tsinghua.edu.cn/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion),
         ('https://registry.npmmirror.com/-/binary/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion),
         ('https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $Plan.PythonVersion)
     )
@@ -807,7 +809,7 @@ function Install-AleWheels {
         Add-AleProgress $Sync ($Start + $Weight) '语音依赖已存在，已跳过'
         return
     }
-    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio'))
+    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless'))
     if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
     foreach ($wheel in $wheels) {
         if ($wheel.Ok) {
@@ -826,7 +828,7 @@ function Install-AleWheels {
             $span = $Weight / [double]$wheels.Count
             $base = $Start + $span * $index
             Add-AleLog $Sync ('  下载 {0} {1}：{2}' -f $wheel.Name, $wheel.Version, $wheel.File)
-            Invoke-AleDownloadFromUrls -Urls @($wheel.MirrorUrl, $wheel.Url) -Destination $file -Label ($wheel.Name + ' wheel') `
+            Invoke-AleDownloadFromUrls -Urls @($wheel.MirrorUrl, $wheel.UstcUrl, $wheel.Url) -Destination $file -Label ($wheel.Name + ' wheel') `
                 -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3 | Out-Null
             Add-AleLog $Sync ('  解压 {0}' -f $wheel.File)
             Expand-AleZip -Path $file -Destination $Plan.VendorDir -Sync $Sync
@@ -1259,6 +1261,7 @@ function Invoke-AleDryRun {
     Write-AleDry ''
     Write-AleDry 'URL 检查（HEAD，失败时用 Range GET 兜底）：'
     $pythonUrls = @(
+        ('https://mirrors.tuna.tsinghua.edu.cn/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion),
         ('https://registry.npmmirror.com/-/binary/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion),
         ('https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip' -f $plan.PythonVersion)
     )
@@ -1266,7 +1269,7 @@ function Invoke-AleDryRun {
 
     $wheelPlan = @()
     try {
-        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio'))
+        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless'))
         foreach ($wheel in $wheelPlan) {
             if (-not $wheel.Ok) {
                 $script:DryBlocking++

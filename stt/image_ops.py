@@ -8,6 +8,11 @@ import io
 from typing import Any
 
 import numpy as np
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 
@@ -191,6 +196,14 @@ def _sobel(array: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def canny(image: Image.Image, low: int = 50, high: int = 150, sigma: float = 1.2) -> Image.Image:
+    if cv2 is not None:
+        arr = np.asarray(image.convert("L"))
+        out = cv2.Canny(arr, int(low), int(high))
+        return Image.fromarray(out)
+    return _canny_numpy(image, low, high, sigma)
+
+
+def _canny_numpy(image: Image.Image, low: int = 50, high: int = 150, sigma: float = 1.2) -> Image.Image:
     """Canny 边缘检测：高斯模糊、Sobel、非极大值抑制、双阈值 + 简单滞后。
 
     只用 numpy + Pillow。返回 L 模式图片，边缘为 255、背景为 0。

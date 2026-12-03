@@ -310,9 +310,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "minimize_window",
-            "description": "直接最小化当前前台窗口（系统 API，不模拟按键，避免触发停止）。",
+            "name": "restore_chat",
+            "description": "把 Ale AI 对话窗从最小化恢复出来。",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "minimize_window",
+            "description": "最小化窗口。target=app 最小化用户原来的应用；target=chat 最小化对话窗自己（当对话框挡住内容时用）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["app", "chat"]},
+                },
+            },
         },
     },
     {
@@ -923,22 +936,39 @@ class ToolRunner:
         )
         return self._scene_image(data, note)
 
-    def tool_minimize_window(self, _args: dict[str, Any]) -> Any:
+    def tool_minimize_window(self, args: dict[str, Any]) -> Any:
         import ctypes
 
         user32 = ctypes.windll.user32
-        target = getattr(self.plugin, "user_foreground", None)
-        hwnd = int(getattr(target, "windowHandle", 0) or 0)
+        target = str(args.get("target", "app")).lower()
         chat = 0
         try:
             if self.plugin.window is not None:
                 chat = int(self.plugin.window.GetHandle())
         except Exception:
             chat = 0
+        if target == "chat":
+            if not chat:
+                raise RuntimeError("对话窗还没有打开")
+            user32.ShowWindow(chat, 6)
+            return {"ok": True, "minimized": chat, "target": "chat"}
+        app = getattr(self.plugin, "user_foreground", None)
+        hwnd = int(getattr(app, "windowHandle", 0) or 0)
         if not hwnd or hwnd == chat:
-            raise RuntimeError("找不到要最小化的应用窗口，不能最小化对话窗")
+            raise RuntimeError("找不到要最小化的应用窗口")
         user32.ShowWindow(hwnd, 6)
-        return {"ok": True, "minimized": hwnd}
+        return {"ok": True, "minimized": hwnd, "target": "app"}
+
+    def tool_restore_chat(self, _args: dict[str, Any]) -> Any:
+        import ctypes
+
+        if self.plugin.window is None:
+            raise RuntimeError("对话窗还没有打开")
+        hwnd = int(self.plugin.window.GetHandle())
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 9)
+        user32.SetForegroundWindow(hwnd)
+        return {"ok": True, "restored": hwnd}
 
     def tool_enter_captcha_mode(self, _args: dict[str, Any]) -> Any:
         self.plugin.captcha_mode = True

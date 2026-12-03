@@ -15,8 +15,9 @@ $tmp = Join-Path $env:TEMP ("ale-addon-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Copy-Item (Join-Path $addon '*') $tmp -Recurse -Force
-    # 不把 __pycache__ 打进去
-    Get-ChildItem $tmp -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+    # 不把 __pycache__ 和 .pyc 打进去
+    Get-ChildItem $tmp -Recurse -Directory -Filter '__pycache__' -Force | Remove-Item -Recurse -Force
+    Get-ChildItem $tmp -Recurse -File | Where-Object { $_.Extension -in '.pyc', '.pyo' } | Remove-Item -Force
     $zip = [IO.Path]::ChangeExtension($Out, '.zip')
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $zip -Force

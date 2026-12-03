@@ -390,6 +390,29 @@ def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
     mouse_click(x, y, button=button, count=2 if double else 1)
 
 
+def click_human(x: int, y: int, jitter: int = 2, duration_ms: int = 180) -> None:
+    """像人一样先把指针沿贝塞尔曲线移到目标，再按下/抬起。"""
+    import random
+    start = ctypes.wintypes.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(start))
+    tx = int(x) + random.randint(-jitter, jitter)
+    ty = int(y) + random.randint(-jitter, jitter)
+    points = bezier_points(start.x, start.y, tx, ty, steps=max(8, duration_ms // 15))
+    delay = duration_ms / 1000.0 / max(1, len(points))
+    for px, py in points:
+        move_mouse(px, py)
+        time.sleep(delay)
+    time.sleep(random.uniform(0.04, 0.09))
+    down, up = _button_flags("left")
+    _HELD_MOUSE.add("left")
+    try:
+        _mouse(0, 0, down)
+        time.sleep(random.uniform(0.05, 0.12))
+    finally:
+        _mouse(0, 0, up)
+        _HELD_MOUSE.discard("left")
+
+
 def mouse_drag(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 500) -> None:
     """按住左键从 (x1,y1) 拖到 (x2,y2)，中间分多步移动。"""
     duration_ms = int(duration_ms)

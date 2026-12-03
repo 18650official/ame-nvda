@@ -323,9 +323,10 @@ class SceneSession:
         if hold_ms < 0 or hold_ms > MAX_CLICK_HOLD_MS:
             raise RuntimeError(f"按住时长必须在 0 到 {MAX_CLICK_HOLD_MS} 毫秒之间")
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
-        self.actions.mouse_click(
-            screen_x, screen_y, button=button, count=count, hold_ms=hold_ms
-        )
+        if button == "left" and int(count) == 1 and int(hold_ms) == 0:
+            self.actions.click_human(screen_x, screen_y)
+        else:
+            self.actions.mouse_click(screen_x, screen_y, button=button, count=count, hold_ms=hold_ms)
         stale = self._after_mouse()
         return {
             "ok": True,

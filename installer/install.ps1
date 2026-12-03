@@ -591,7 +591,12 @@ function Select-AleWheel {
     }
     if (-not $releaseProperty) { return $null }
     $files = @($releaseProperty.Value | Where-Object { $_.filename -like '*.whl' })
-    foreach ($pattern in @('(?i)cp312.*win_amd64', '(?i)py3-none-any', '(?i)py3-none-win_amd64')) {
+    foreach ($pattern in @(
+            '(?i)cp312.*win_amd64',
+            '(?i)cp3\d+-abi3.*win_amd64',
+            '(?i)py3-none-any',
+            '(?i)py3-none-win_amd64',
+            '(?i)cp3\d+-abi3.*any')) {
         $match = $files | Where-Object { $_.filename -match $pattern } | Select-Object -First 1
         if ($match) { return $match }
     }
@@ -611,6 +616,8 @@ function Resolve-AleWheelPlan {
         $key = ([string]$item.Name).ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
+        # pyreadline 只支持 Python 2，Python 3.12 用 pyreadline3，别再当缺失依赖。
+        if ($key -eq 'pyreadline') { continue }
         try {
             $json = $null
             foreach ($pypiBase in @('https://pypi.tuna.tsinghua.edu.cn/pypi', 'https://mirrors.ustc.edu.cn/pypi', 'https://pypi.org/pypi')) {
@@ -703,6 +710,17 @@ function New-AleInstallPlan {
     $modelsDir = Join-Path $sttDir 'models'
     $pythonDir = Join-Path $sttDir 'python'
     $serverDest = Join-Path $sttDir 'server.py'
+    $moduleSources = [ordered]@{}
+    foreach ($name in @('image_ops.py', 'ocr.py')) {
+        foreach ($candidate in @(
+                (Join-Path $PayloadRoot $name),
+                (Join-Path (Split-Path -Parent $Server) $name))) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $moduleSources[$name] = (Resolve-Path -LiteralPath $candidate).Path
+                break
+            }
+        }
+    }
     $addonsDir = Join-Path $appData 'nvda\addons'
     $addonTarget = Join-Path $addonsDir 'aleAI'
 
@@ -718,6 +736,7 @@ function New-AleInstallPlan {
         PythonExe = (Join-Path $pythonDir 'python.exe')
         ServerDest = $serverDest
         ServerSource = $Server
+        ModuleSources = $moduleSources
         AddonsDir = $addonsDir
         AddonTarget = $addonTarget
         AddonSource = $Addon
@@ -914,6 +933,15 @@ function Install-AleServer {
     Copy-Item -LiteralPath $Plan.ServerSource -Destination $Plan.ServerDest -Force
     $size = (Get-Item -LiteralPath $Plan.ServerDest).Length
     Add-AleLog $Sync ('  已复制 server.py：{0} -> {1}（{2}）' -f $Plan.ServerSource, $Plan.ServerDest, (Format-AleSize $size))
+    foreach ($name in @('image_ops.py', 'ocr.py')) {
+        $source = $Plan.ModuleSources[$name]
+        if (-not $source -or -not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw ('安装包中缺少语音模块：{0}' -f $name)
+        }
+        $dest = Join-Path $Plan.SttDir $name
+        Copy-Item -LiteralPath $source -Destination $dest -Force
+        Add-AleLog $Sync ('  已复制语音模块：{0} -> {1}' -f $name, $dest)
+    }
     Add-AleProgress $Sync ($Start + $Weight) '语音服务脚本已安装'
 }
 

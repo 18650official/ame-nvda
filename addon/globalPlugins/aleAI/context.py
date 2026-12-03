@@ -255,6 +255,53 @@ class ContextManager:
             message.setdefault("_ts", time.time())
 
 
+CLEAR_VERBS = ("清空", "清除", "删除", "重置", "忘掉", "重新开始")
+CLEAR_NOUNS = ("上下文", "缓存", "历史记录", "历史", "对话记录", "对话", "聊天", "会话", "记忆", "记录")
+CLEAR_BLOCKERS = ("浏览器", "网页历史", "下载记录", "文件记录", "播放记录")
+
+
+def is_clear_request(text: str) -> bool:
+    """判断一句话是不是明确的“清空上下文/缓存”指令，避免把提问误当指令。"""
+    compact = "".join(
+        ch for ch in str(text or "") if not ch.isspace() and ch not in "，。！？、,.!?；;：:"
+    )
+    if not compact or len(compact) > 60:
+        return False
+    if compact.endswith("吗") or any(
+        word in compact for word in ("怎么", "如何", "为什么", "能不能", "要不要")
+    ):
+        return False
+    if any(word in compact for word in CLEAR_BLOCKERS):
+        return False
+    if not any(verb in compact for verb in CLEAR_VERBS):
+        return False
+    return any(noun in compact for noun in CLEAR_NOUNS)
+
+
+def prune_images(messages: list[dict[str, Any]], keep: int = 2) -> int:
+    """只保留最近 keep 张截图消息，返回移走的数量。
+
+    一轮验证码常会截十几张近似图；留着会让模型在碎片之间反复比较，
+    把早先的错误读法当成依据。详情在文字里，图可以随时重新截。
+    """
+    if keep < 0:
+        keep = 0
+    indices = []
+    for index, message in enumerate(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "image_url" for part in content
+        ):
+            indices.append(index)
+    if len(indices) <= keep:
+        return 0
+    for index in reversed(indices[:-keep]):
+        del messages[index]
+    return len(indices) - keep
+
+
 def _content_text(message: dict[str, Any]) -> str:
     content = message.get("content", "")
     if isinstance(content, list):

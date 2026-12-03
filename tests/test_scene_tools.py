@@ -58,6 +58,9 @@ class FakeActions:
     def mouse_click(self, x, y, button="left", count=1, hold_ms=0) -> None:
         self.calls.append(("click", x, y, button, count, hold_ms))
 
+    def click_human(self, x, y, jitter=2, duration_ms=180) -> None:
+        self.calls.append(("click", x, y, "left", 1, 0))
+
     def mouse_drag(self, x1, y1, x2, y2, duration_ms=500) -> None:
         self.calls.append(("drag", x1, y1, x2, y2, duration_ms))
 

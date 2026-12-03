@@ -26,6 +26,7 @@ FIELDS: list[tuple[str, str, str, str, Any]] = [
     ("context", "target", "压缩目标水位（0.1 到 0.5）", "float", None),
     ("context", "retention_days", "归档保留天数", "int", None),
     ("context", "archive_dir", "归档目录（可空）", "text", None),
+    ("context", "clear_on_request", "说“清空上下文”时自动清空", "bool", None),
     ("speech", "speak_answers", "朗读 AI 回答", "bool", None),
     ("speech", "earcons", "播放提示音", "bool", None),
     ("voice", "input_source", "输入来源（phone 预留）", "choice", ["pc", "phone"]),

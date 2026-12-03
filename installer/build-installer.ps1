@@ -40,6 +40,10 @@ $script:RepoRoot = Split-Path -Parent $script:InstallerDir
 $script:InstallScript = Join-Path $script:InstallerDir 'install.ps1'
 $script:LicenseFile = Join-Path $script:InstallerDir 'LICENSE.txt'
 $script:ServerFile = Join-Path $script:RepoRoot 'stt\server.py'
+$script:ServerModules = @(
+    (Join-Path $script:RepoRoot 'stt\image_ops.py'),
+    (Join-Path $script:RepoRoot 'stt\ocr.py')
+)
 $script:IExpressPath = Join-Path $env:SystemRoot 'System32\iexpress.exe'
 $script:CreatedBuildDir = $false
 
@@ -277,6 +281,11 @@ function Invoke-Build {
     if (-not (Test-Path -LiteralPath $script:ServerFile -PathType Leaf)) {
         throw ('缺少 stt\server.py，安装包需要它作为本地语音服务。')
     }
+    foreach ($module in $script:ServerModules) {
+        if (-not (Test-Path -LiteralPath $module -PathType Leaf)) {
+            throw ('缺少语音服务模块：{0}' -f $module)
+        }
+    }
     Assert-PowerShellSyntax -Path $script:InstallScript
     Write-Step ('install.ps1 语法检查通过（{0} 行）' -f (@(Get-Content -LiteralPath $script:InstallScript).Count))
 
@@ -307,6 +316,11 @@ function Invoke-Build {
     }
     Copy-Item -LiteralPath $script:ServerFile -Destination (Join-Path $script:StageDir 'server.py') -Force
     Write-Step ('已暂存 server.py：{0}' -f $script:ServerFile)
+    foreach ($module in $script:ServerModules) {
+        $name = Split-Path -Leaf $module
+        Copy-Item -LiteralPath $module -Destination (Join-Path $script:StageDir $name) -Force
+        Write-Step ('已暂存语音模块：{0}' -f $name)
+    }
 
     $stageIcon = Join-Path $script:StageDir 'aleai.ico'
     $haveIcon = Resolve-StageIcon -StageIcon $stageIcon
@@ -315,6 +329,10 @@ function Invoke-Build {
     [void]$files.Add(@{ Name = 'install.ps1'; Path = $stageInstall })
     [void]$files.Add(@{ Name = 'aleAI.nvda-addon'; Path = $stageAddon })
     [void]$files.Add(@{ Name = 'server.py'; Path = (Join-Path $script:StageDir 'server.py') })
+    foreach ($module in $script:ServerModules) {
+        $name = Split-Path -Leaf $module
+        [void]$files.Add(@{ Name = $name; Path = (Join-Path $script:StageDir $name) })
+    }
     [void]$files.Add(@{ Name = 'LICENSE.txt'; Path = (Join-Path $script:StageDir 'LICENSE.txt') })
     if ($haveIcon) {
         [void]$files.Add(@{ Name = 'aleai.ico'; Path = $stageIcon })

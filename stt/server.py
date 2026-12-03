@@ -232,6 +232,15 @@ class Server:
             raw = base64.b64decode(request.get("image_b64", ""))
             import ocr
             return {"ok": True, **ocr.recognize(raw)}
+        if cmd == "ocr_chars":
+            raw = base64.b64decode(request.get("image_b64", ""))
+            import ocr
+            cells = request.get("cells") or None
+            count = request.get("count")
+            return {
+                "ok": True,
+                **ocr.recognize_cells(raw, int(count) if count else None, cells),
+            }
         if cmd == "image":
             raw = base64.b64decode(request.get("image_b64", ""))
             out, meta = image_ops.apply(raw, list(request.get("ops") or []))

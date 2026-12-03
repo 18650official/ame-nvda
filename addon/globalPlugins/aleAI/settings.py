@@ -21,7 +21,7 @@ DEFAULTS: dict[str, Any] = {
         "base_url": "https://api.deepseek.com/v1",
         "api_key": "",
         "model": "deepseek-flash",
-        "vision_model": "deepseek-flash",
+        "vision_model": "deepseek-chat",
         "temperature": 0.2,
         "max_tokens": 2000,
         "timeout": 90,
@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
         "retention_days": 30,
         "archive_dir": "",
         "persist": True,
+        "clear_on_request": True,
     },
     "speech": {
         "speak_answers": True,

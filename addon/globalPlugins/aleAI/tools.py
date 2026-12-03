@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+from collections import Counter
 from typing import Any
 
 import actions
@@ -12,8 +14,30 @@ import screen
 import tree
 
 
+# 权威识别用的提示词：不给上下文、不给工具，只读字符。
+CAPTCHA_READ_PROMPT = (
+    "图中的验证码由大写字母和数字组成，不区分大小写。"
+    "逐位读出，注意区分 Y 和 X、D 和 0。只回答字符，不要解释。"
+)
+
+
 def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False)
+
+
+# 易混字符的结构差异，给 verify_char 当默认判断依据。
+CHAR_HINTS: dict[tuple[str, ...], str] = {
+    ("0", "D"): "0 是闭合椭圆，整圈都是弧，没有直边；D 有一条直边加一段弧，直边和弧相接处是尖角。",
+    ("D", "O"): "O 是完整闭合的椭圆，没有直边；D 有一条直边加一段弧。",
+    ("O", "Q"): "Q 有一条穿出外圈右下的短撇；O 是完整闭合的椭圆，没有尾巴。",
+    ("X", "Y"): "Y 在交叉点下面还有一条单竖；X 是四条臂交叉，交叉点下面没有单独的竖。",
+    ("4", "A"): "4 有一条横杠、顶部开口；A 有尖顶和封闭的三角。",
+    ("8", "B"): "8 是两个封闭圈上下叠；B 有一条直边加两个封闭圈。",
+    ("5", "S"): "5 顶部有横杠和直角；S 上下都是弧。",
+    ("2", "Z"): "2 顶部是弧、底部是横线；Z 顶部和底部都是直线。",
+    ("1", "I"): "1 顶部有斜起笔、底部有横线；I 是上下带横线的单竖。",
+    ("6", "G"): "6 下方是封闭圈、上方是弧；G 是开口的圆加右侧短横。",
+}
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -340,13 +364,72 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ocr_scene",
-            "description": "仅用于文字/字符类验证码：对截图哈希（可带裁切矩形）调用本地 CPU OCR，返回文本和置信度。图标、滑块、旋转类不要用。",
+            "description": (
+                "仅用于文字/字符类验证码：对截图哈希（可带裁切矩形）调用本地 CPU OCR，返回文本和置信度。"
+                "带 split=N 时按 N 个字符切开逐个识别，返回每个字的读数和候选；"
+                "逐字结果只用于交叉验证，不能直接决定，识别以你自己看整图的结构为准。图标、滑块、旋转类不要用。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "hash": {"type": "string"},
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
                     "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                    "split": {"type": "integer", "minimum": 2, "maximum": 8, "description": "字符个数；给了就逐字识别"},
+                    "cells": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "integer"}},
+                        "description": "可选：每个字的裁切框 [[x1,y1,x2,y2],...]",
+                    },
+                },
+                "required": ["hash"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_char",
+            "description": (
+                "对验证码里一个拿不准的字符要第二意见：把那个字裁出来，交给视觉模型按结构在候选字符里选一个。"
+                "0/D、O/Q、X/Y、4/A、8/B 这类易混组合，在输入前用；整串不要每个字都问。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "split": {"type": "integer", "minimum": 2, "maximum": 8, "description": "验证码一共几个字；给了就按等分格取字"},
+                    "index": {"type": "integer", "minimum": 1, "description": "第几个字，从 1 开始"},
+                    "x1": {"type": "integer"}, "y1": {"type": "integer"},
+                    "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "候选字符，2-4 个，例如 [\"D\",\"0\"]",
+                    },
+                    "question": {"type": "string", "description": "可选：额外的判断提示"},
+                },
+                "required": ["hash", "options"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_captcha",
+            "description": (
+                "文字验证码的权威读数：只把验证码区域交给不带上下文的新请求，"
+                "用原图加红/绿/蓝色盲滤镜分别读一次，返回多数一致的字符串。"
+                "hash 可以直接是裁好的验证码小图；也可以再给 x1/y1/x2/y2 从大图里裁。"
+                "输入验证码前用它做最终校准。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hash": {"type": "string"},
+                    "x1": {"type": "integer"}, "y1": {"type": "integer"},
+                    "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                    "count": {"type": "integer", "minimum": 2, "maximum": 8, "description": "验证码字符个数"},
                 },
                 "required": ["hash"],
             },
@@ -1035,7 +1118,15 @@ class ToolRunner:
         except Exception:
             pass
         self.plugin.log_event("captcha_mode")
-        return {"ok": True, "mode": "captcha", "budget_seconds": 120}
+        return {
+            "ok": True,
+            "mode": "captcha",
+            "budget_seconds": 120,
+            "rule": (
+                "文字验证码第一步先调用 read_captcha：agree 为真就直接输入，不再细看；"
+                "只有 1-2 位不同就复查那几位；conflict 为真就刷新验证码，不要猜。"
+            ),
+        }
 
     def tool_ocr_scene(self, args: dict[str, Any]) -> Any:
         import base64
@@ -1048,7 +1139,20 @@ class ToolRunner:
             data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
         else:
             data = session.revert(hash)
-        payload = _json.dumps({"cmd": "ocr", "image_b64": base64.b64encode(data["jpeg"]).decode("ascii")}).encode() + b"\n"
+        split = args.get("split")
+        cells = args.get("cells")
+        command: dict[str, Any] = {
+            "image_b64": base64.b64encode(data["jpeg"]).decode("ascii"),
+        }
+        if split or cells:
+            command["cmd"] = "ocr_chars"
+            if split:
+                command["count"] = max(2, min(8, int(split)))
+            if cells:
+                command["cells"] = cells
+        else:
+            command["cmd"] = "ocr"
+        payload = _json.dumps(command).encode() + b"\n"
         with socket.create_connection(("127.0.0.1", 37660), timeout=30) as sock:
             sock.settimeout(60)
             sock.sendall(payload)
@@ -1061,7 +1165,179 @@ class ToolRunner:
         reply = _json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
         if not reply.get("ok"):
             raise RuntimeError(str(reply.get("error", "OCR 失败")))
+        if command["cmd"] == "ocr_chars":
+            reply["note"] = "逐字 OCR 只作交叉验证：和你读的不一致时，回到整串干净视图复查那个字的结构，不要直接采用 OCR。"
         return reply
+
+    def _vision_client(self) -> Any:
+        from providers import ChatClient
+
+        api = getattr(self.plugin, "settings", None)
+        api = dict(api.data.get("api", {})) if api is not None else {}
+        return ChatClient(
+            base_url=str(api.get("base_url") or ""),
+            api_key=str(api.get("api_key") or ""),
+            model=str(api.get("vision_model") or "deepseek-chat"),
+            timeout=40,
+            proxy=str(api.get("proxy") or ""),
+            temperature=0.0,
+            max_tokens=40,
+        )
+
+    def _vision_text(self, jpeg: bytes, prompt: str, max_tokens: int = 24) -> tuple[str, str]:
+        """不带系统提示、不带工具，只发一张图和一句话，返回归一化后的字符。"""
+        from providers import image_part
+
+        client = self._vision_client()
+        result = client.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        image_part(jpeg),
+                    ],
+                }
+            ],
+            max_tokens=max_tokens,
+            temperature=0.0,
+        )
+        raw = str(result.content or "")
+        text = "".join(re.findall(r"[A-Za-z0-9]", raw)).upper()
+        return text, client.model
+
+    def tool_read_captcha(self, args: dict[str, Any]) -> Any:
+        """原图加三种色盲滤镜，各自在不带上下文的新请求里读一次，取多数。"""
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        count = int(args.get("count") or 0)
+        if all(key in args for key in ("x1", "y1", "x2", "y2")):
+            data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
+        else:
+            data = session.image(hash)
+        height = int(data.get("height") or 0)
+        if height and height < 300:
+            pre_scale = [{"op": "scale", "factor": 2.0}, {"op": "scale", "factor": 2.5}]
+        elif height and height < 600:
+            pre_scale = [{"op": "scale", "factor": 2.0}]
+        else:
+            pre_scale = []
+        variants = [("原图", [])]
+        variants.extend(
+            [
+                ("红色盲", [{"op": "colorblind", "mode": "protan"}]),
+                ("绿色盲", [{"op": "colorblind", "mode": "deutan"}]),
+                ("蓝色盲", [{"op": "colorblind", "mode": "tritan"}]),
+            ]
+        )
+        reads: dict[str, str] = {}
+        model = ""
+        errors: list[str] = []
+        for label, head in variants:
+            ops = list(head) + list(pre_scale) + [{"op": "contrast", "factor": 1.3}]
+            try:
+                jpeg, _meta = session.apply_image(data["jpeg"], ops)
+                value, model = self._vision_text(jpeg, CAPTCHA_READ_PROMPT)
+            except Exception as exc:  # noqa: BLE001
+                value = ""
+                errors.append(f"{label}: {exc}")
+            reads[label] = value
+        values = [value for value in reads.values() if value]
+        if count:
+            same_length = [value for value in values if len(value) == count]
+            values = same_length or values
+        if not values:
+            detail = "；".join(errors[:2]) if errors else "四次请求都没有返回字符"
+            raise RuntimeError("权威识别失败：" + detail)
+        counter = Counter(values)
+        text, hits = counter.most_common(1)[0]
+        agree = len(values) >= 2 and len(set(values)) == 1
+        diff_positions: list[int] = []
+        if not agree and len({len(value) for value in values}) == 1 and len(values) >= 2:
+            diff_positions = [
+                index + 1
+                for index in range(len(values[0]))
+                if len({value[index] for value in values}) > 1
+            ]
+        conflict = (not agree) and (hits <= 1 or hits * 2 <= len(values))
+        if not agree and not conflict and len({len(value) for value in values}) == 1:
+            text = "".join(
+                Counter(value[index] for value in values).most_common(1)[0][0]
+                for index in range(len(values[0]))
+            )
+        return {
+            "ok": True,
+            "text": text,
+            "agree": agree,
+            "conflict": conflict,
+            "diff_positions": diff_positions,
+            "votes": dict(counter),
+            "reads": reads,
+            "model": model,
+            "note": (
+                "四次独立读数一致时直接输入，不用再细看；只有个别位不同就复查那一位；"
+                "conflict 为真说明四次完全不同，不要猜，刷新验证码重来。"
+            ),
+        }
+
+    def tool_verify_char(self, args: dict[str, Any]) -> Any:
+        """把单个可疑字符交给视觉模型做第二意见，降低主模型自说自话的概率。"""
+        from providers import image_part
+
+        session = self._scene()
+        hash = str(args.get("hash") or "")
+        options = [str(item).strip() for item in (args.get("options") or []) if str(item).strip()]
+        options = [item[:2] for item in options][:4]
+        if len(options) < 2:
+            raise RuntimeError("options 至少给两个候选字符，例如 [\"D\",\"0\"]")
+        split = int(args.get("split") or 0)
+        if split >= 2:
+            width, height = session.image_size(hash)
+            index = max(1, min(split, int(args.get("index") or 1)))
+            band = width / split
+            margin = max(2, int(band * 0.05))
+            left = max(0, int(band * (index - 1)) - margin)
+            right = min(width, int(band * index) + margin)
+            data = session.crop(hash, left, 0, right, height)
+        else:
+            if not all(key in args for key in ("x1", "y1", "x2", "y2")):
+                raise RuntimeError("要么给 split/index，要么给 x1/y1/x2/y2")
+            data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
+        pair = tuple(sorted(item.upper() for item in options))
+        hint = str(args.get("question") or "").strip()
+        if not hint:
+            hint = CHAR_HINTS.get(
+                pair,
+                "先看外圈有没有直的边、交叉点下面有没有单独的竖线，再在候选里选。",
+            )
+        prompt = (
+            f"这是一个验证码里的单个字符，候选是：{'、'.join(options)}。"
+            f"{hint} 只回答其中一个字符，不要解释。"
+        )
+        client = self._vision_client()
+        result = client.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        image_part(data["jpeg"]),
+                    ],
+                }
+            ],
+            max_tokens=40,
+            temperature=0.0,
+        )
+        answer = str(result.content or "").strip()
+        if not answer:
+            raise RuntimeError("视觉模型没有给出答案，换一种裁切再试一次")
+        return {
+            "ok": True,
+            "answer": answer,
+            "options": options,
+            "model": client.model,
+            "note": "这是第二意见；和你的结构判断冲突时，重新裁大一点再问一次，仍冲突就刷新。",
+        }
 
     def tool_click_mark(self, args: dict[str, Any]) -> Any:
         hash = str(args.get("hash") or "")
@@ -1130,6 +1406,11 @@ class ToolRunner:
             f"屏幕矩形 {data['screen_rect']}，操作 {data.get('ops')}。"
             "变体与父图共享屏幕坐标，可直接 click_scene/drag_scene。"
         )
+        if getattr(self.plugin, "captcha_mode", False):
+            if data["width"] > 1600 or data["height"] > 1600:
+                note += " 这张图已经放大过头，细节不会增加，只会在模糊的笔画上猜；回整串视图看结构。"
+            elif data["width"] < 120 or data["height"] < 60:
+                note += " 这块裁得太小，脱离上下文容易把直边看成弧；先回整串视图，只在单字有疑问时才看这么大。"
         return self._scene_image(data, note)
 
     def tool_revert_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:

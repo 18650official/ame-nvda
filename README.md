@@ -17,6 +17,8 @@ The add-on runs inside NVDA. A small local service (Python 3.12, sherpa-onnx Sen
 - NVDA user guide search (bundled index) for shortcut and feature questions.
 - Quantified screenshot policy: before/after mutating actions, on errors, configurable limits.
 - Context management: compress at 80% to 20%, archive older turns, 30-day retention.
+- Explicit context reset: say "clear context" (清空上下文/缓存/历史记录) to drop messages, summary and history; toggle in settings; long-term archive is kept.
+- Text-captcha reader: four fresh-context vision passes (original plus red/green/blue colorblind filters), majority vote with agreement and conflict flags; retry only the differing characters, refresh on total disagreement.
 
 ## Requirements
 

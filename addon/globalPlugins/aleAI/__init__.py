@@ -252,6 +252,40 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except Exception:
             log.info("Ale AI: %s", text)
 
+    def _is_clear_request(self, text: str) -> bool:
+        """识别“清空上下文/缓存”这类明确指令，避免被普通提问误触发。"""
+        if not bool(self.settings.context.get("clear_on_request", True)):
+            return False
+        return context_mod.is_clear_request(text)
+
+    def _has_task_intent(self, text: str) -> bool:
+        """清空指令里还带着别的任务时，清完继续做，不把后半句吞掉。"""
+        words = (
+            "识别", "输入", "填入", "填写", "登录", "点击", "打开",
+            "刷新", "读取", "处理", "继续", "试试", "看看",
+        )
+        return any(word in text for word in words)
+
+    def _clear_context(self, announce: bool = True) -> None:
+        self.context.reset()
+        self._save_history([])
+        self.thoughts = []
+        self.captcha_mode = False
+        try:
+            thinking = self.settings.config_dir / "thinking.jsonl"
+            if thinking.exists():
+                thinking.unlink()
+        except OSError:
+            pass
+        try:
+            self.context.save_state(self._state_path)
+        except Exception:
+            pass
+        self.log_event("clear_context")
+        self._append_chat("system", "上下文已清空，长期归档保留。")
+        if announce:
+            self.say("上下文已清空")
+
     def _load_history(self) -> list[str]:
         try:
             return list(json.loads((self.settings.config_dir / "history.json").read_text(encoding="utf-8")))[-30:]
@@ -616,6 +650,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if self.busy:
             self.say("正在处理上一条，请稍等")
             return
+        if self._is_clear_request(text):
+            self.ensure_window(show=False)
+            continuing = self._has_task_intent(text)
+            self._clear_context(announce=not continuing)
+            if not continuing:
+                return
         self.ensure_window(show=True)
         if self.window is not None:
             self.window.set_busy(True)
@@ -673,7 +713,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         }
                     )
                 self.set_status("思考中…")
+                pruned = context_mod.prune_images(messages, keep=2)
+                if pruned:
+                    self.log_event("prune_images", count=pruned)
                 result = self.client.chat(self._sanitize_messages(messages), tools=tools_mod.TOOL_SCHEMAS)
+                usage = result.usage or {}
                 self.log_event(
                     "model",
                     step=_step,
@@ -681,6 +725,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     content_len=len(result.content or ""),
                     tools=len(result.tool_calls),
                     finish=result.finish_reason,
+                    ptok=int(usage.get("prompt_tokens") or 0),
+                    ctok=int(usage.get("completion_tokens") or 0),
                 )
                 if not result.tool_calls:
                     if (
@@ -800,7 +846,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     else:
                         _t0 = time.monotonic()
                         output, image = self.runner.run(call.name, call.arguments)
-                        self.log_event("tool", name=call.name, ms=round((time.monotonic() - _t0) * 1000), ok=('"ok": false' not in output), brief=str((call.arguments.get('brief', '') if isinstance(call.arguments, dict) else ''))[:80])
+                        ok = '"ok": false' not in output
+                        detail: dict[str, Any] = {
+                            "name": call.name,
+                            "ms": round((time.monotonic() - _t0) * 1000),
+                            "ok": ok,
+                        }
+                        brief = ""
+                        try:
+                            parsed = json.loads(call.arguments) if isinstance(call.arguments, str) else call.arguments
+                            if isinstance(parsed, dict):
+                                brief = str(parsed.get("brief", "") or "")
+                        except Exception:
+                            brief = ""
+                        if brief:
+                            detail["brief"] = brief[:80]
+                        if call.name in SCENE_TOOLS:
+                            detail["args"] = str(call.arguments)[:200]
+                        if not ok:
+                            detail["error"] = output[:240]
+                        self.log_event("tool", **detail)
                         if call.name in SCENE_TOOLS:
                             if '"ok": false' in output:
                                 self._scene_failures += 1

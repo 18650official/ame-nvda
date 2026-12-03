@@ -53,6 +53,34 @@ def to_gray(image: Image.Image) -> Image.Image:
     return image.convert("L")
 
 
+COLORBLIND_MATRICES = {
+    "protan": ((0.567, 0.433, 0.0), (0.558, 0.442, 0.0), (0.0, 0.242, 0.758)),
+    "deutan": ((0.625, 0.375, 0.0), (0.7, 0.3, 0.0), (0.0, 0.3, 0.7)),
+    "tritan": ((0.95, 0.05, 0.0), (0.0, 0.433, 0.567), (0.0, 0.475, 0.525)),
+}
+
+
+def colorblind(image: Image.Image, mode: str = "deutan", strength: float = 1.0) -> Image.Image:
+    """色盲模拟：压低容易混在一起的颜色，让笔画和背景分开。"""
+    key = str(mode or "deutan").lower()
+    matrix = COLORBLIND_MATRICES.get(key)
+    if matrix is None:
+        raise ValueError("colorblind 的 mode 只能是 protan、deutan、tritan")
+    strength = max(0.0, min(1.0, float(strength)))
+    base = np.asarray(image.convert("RGB"), dtype=np.float32)
+    mapped = base @ np.array(matrix, dtype=np.float32).T
+    if strength < 1.0:
+        mapped = base * (1.0 - strength) + mapped * strength
+    return Image.fromarray(np.clip(mapped, 0, 255).astype(np.uint8), "RGB")
+
+
+def contrast(image: Image.Image, factor: float = 1.3) -> Image.Image:
+    """按倍数拉对比度；验证码放大后常需要 1.2-1.5。"""
+    from PIL import ImageEnhance
+
+    return ImageEnhance.Contrast(image.convert("RGB")).enhance(max(0.1, min(4.0, float(factor))))
+
+
 def invert(image: Image.Image) -> Image.Image:
     if image.mode == "L":
         return Image.eval(image, lambda v: 255 - v)
@@ -579,6 +607,8 @@ OPS = {
     "denoise": lambda img, p: denoise(img, p.get("size", 3)),
     "threshold": lambda img, p: threshold(img, p.get("value", 128)),
     "quantize": lambda img, p: quantize(img, p.get("colors", 256)),
+    "colorblind": lambda img, p: colorblind(img, p.get("mode", "deutan"), p.get("strength", 1.0)),
+    "contrast": lambda img, p: contrast(img, p.get("factor", 1.3)),
     "som_grid": lambda img, p: som_grid(img, p.get("rows", 3), p.get("cols", 3), p.get("scale_up", 2)),
     "candidates": lambda img, p: candidates(img, p.get("max_n", 6))[0],
     "som_boxes": lambda img, p: som_boxes(img, p.get("boxes", []), p.get("scale_up", 2)),

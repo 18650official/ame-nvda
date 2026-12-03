@@ -154,6 +154,41 @@ class ContextTests(unittest.TestCase):
         os.utime(files[0], (old, old))
         self.assertEqual(cm.purge_old(), 1)
 
+    def test_clear_request_detection(self):
+        self.assertTrue(context.is_clear_request("清空上下文"))
+        self.assertTrue(context.is_clear_request("请帮我清除缓存。"))
+        self.assertTrue(context.is_clear_request("重新开始对话"))
+        self.assertTrue(context.is_clear_request("清空之前所有的历史记录"))
+        self.assertTrue(context.is_clear_request("请帮我识别现在的验证码，识别之前请你清空之前所有的历史记录。"))
+        self.assertFalse(context.is_clear_request("怎么清空上下文？"))
+        self.assertFalse(context.is_clear_request("清空上下文吗"))
+        self.assertFalse(context.is_clear_request("清空浏览器历史"))
+        self.assertFalse(context.is_clear_request("今天天气怎么样"))
+        self.assertFalse(context.is_clear_request(""))
+
+    def test_prune_images_keeps_latest(self):
+        messages = [
+            {"role": "user", "content": "开始"},
+            {"role": "user", "content": [{"type": "text", "text": "图1"}, {"type": "image_url", "image_url": {"url": "a"}}]},
+            {"role": "assistant", "content": "看到图1"},
+            {"role": "user", "content": [{"type": "text", "text": "图2"}, {"type": "image_url", "image_url": {"url": "b"}}]},
+            {"role": "user", "content": [{"type": "text", "text": "图3"}, {"type": "image_url", "image_url": {"url": "c"}}]},
+        ]
+        removed = context.prune_images(messages, keep=2)
+        self.assertEqual(removed, 1)
+        urls = [
+            part["image_url"]["url"]
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if part.get("type") == "image_url"
+        ]
+        self.assertEqual(urls, ["b", "c"])
+        # 文字消息不能被误删
+        self.assertEqual(messages[0]["content"], "开始")
+        self.assertEqual(context.prune_images(messages, keep=2), 0)
+        self.assertEqual(context.prune_images(messages, keep=0), 2)
+
     def test_state_roundtrip_drops_tool_history(self):
         cm = context.ContextManager(archive_dir=self.archive)
         cm.add_user("你好")

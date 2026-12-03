@@ -301,6 +301,11 @@ class SceneSession:
 
     # ---------- 坐标与鼠标 ----------
 
+    def image_size(self, hash: str) -> tuple[int, int]:
+        """返回截图哈希对应图片的像素尺寸。"""
+        node = self._node(hash)
+        return int(node.image_width), int(node.image_height)
+
     def point(self, hash: str, x: float, y: float) -> tuple[int, int]:
         """图片坐标换算成屏幕坐标。"""
         node = self._node(hash)
@@ -504,6 +509,15 @@ class SceneSession:
             raise RuntimeError("本地图像服务返回的图片无法解码") from exc
         meta = reply.get("meta")
         return processed, dict(meta) if isinstance(meta, dict) else {}
+
+    def image(self, hash: str) -> dict[str, Any]:
+        """取回某个哈希的原图，不改变当前节点。"""
+        node = self._node(hash)
+        return self._payload(node, self._read_jpeg(node))
+
+    def apply_image(self, jpeg: bytes, ops: list[dict[str, Any]]) -> tuple[bytes, dict[str, Any]]:
+        """只做图像变换，不建场景节点；给临时预览/识别用。"""
+        return self._run_image(jpeg, ops)
 
     def _read_jpeg(self, node: Any) -> bytes:
         if not node.file:

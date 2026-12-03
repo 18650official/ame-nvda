@@ -156,7 +156,6 @@ class ChatClient:
         payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
-            "thinking": {"type": "enabled"},
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             "stream": False,

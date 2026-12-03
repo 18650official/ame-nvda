@@ -18,9 +18,9 @@ CONFIG_FILE_NAME = "config.json"
 
 DEFAULTS: dict[str, Any] = {
     "api": {
-        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "base_url": "https://api.deepseek.com/v1",
         "api_key": "",
-        "model": "glm-5.3-flash",
+        "model": "deepseek-flash",
         "vision_model": "deepseek-flash",
         "temperature": 0.2,
         "max_tokens": 2000,

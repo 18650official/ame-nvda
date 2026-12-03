@@ -906,7 +906,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             brief = ""
                         if brief:
                             detail["brief"] = brief[:80]
-                        if call.name in SCENE_TOOLS:
+                        # 失败时一定要带上参数，否则事后查日志不知道模型传了什么。
+                        if call.name in SCENE_TOOLS or not ok:
                             detail["args"] = str(call.arguments)[:200]
                         if not ok:
                             detail["error"] = output[:240]

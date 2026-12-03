@@ -1358,7 +1358,7 @@ class ToolRunner:
             f"候选对照图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
             "图中编号对应候选；确认后按原图坐标点击。若候选不对，回退原图继续用 captcha_zoom/mark_scene。"
         )
-        return _scene_image(data, note)
+        return self._scene_image(data, note)
 
     def tool_captcha_zoom(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()
@@ -1377,7 +1377,7 @@ class ToolRunner:
             f"验证码区域已放大：新哈希 {data['hash']}，尺寸 {data['width']}x{data['height']}，"
             f"屏幕矩形 {data['screen_rect']}。可以在这一层用 mark_scene 编号。"
         )
-        return _scene_image(data, note)
+        return self._scene_image(data, note)
 
     def tool_mark_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()
@@ -1392,7 +1392,7 @@ class ToolRunner:
             f"已生成编号图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
             f"编号映射 {data['marks']}。让模型只回答编号，然后按映射里的 x/y 调用 click_scene。"
         )
-        return _scene_image(data, note)
+        return self._scene_image(data, note)
 
     def tool_process_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

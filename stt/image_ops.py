@@ -596,8 +596,23 @@ def _ops_template_match(image: Image.Image, params: dict[str, Any]) -> dict[str,
     return template_match(image, _decode_b64_image(needle), params.get("region"))
 
 
+def _ops_crop(image: Image.Image, params: dict[str, Any]) -> Image.Image:
+    """crop 同时接受 x1,y1,x2,y2、x,y,width,height 和嵌套的 region。
+
+    以前这里直接取 p["x1"]，模型按 x/y/width/height 传就会抛 KeyError: 'x1'，
+    报错信息里看不出到底缺什么。
+    """
+    region = params.get("region", params)
+    if isinstance(region, dict) and not any(
+        key in region for key in ("x1", "x2", "x", "y", "width", "height")
+    ):
+        raise ValueError("crop 需要 x1,y1,x2,y2 或 x,y,width,height")
+    x1, y1, x2, y2 = _region_box(region, image.width, image.height)
+    return crop(image, x1, y1, x2, y2)
+
+
 OPS = {
-    "crop": lambda img, p: crop(img, p["x1"], p["y1"], p["x2"], p["y2"]),
+    "crop": _ops_crop,
     "scale": lambda img, p: scale(img, p.get("factor", 1.0), p.get("height", 0)),
     "gray": lambda img, p: to_gray(img),
     "invert": lambda img, p: invert(img),

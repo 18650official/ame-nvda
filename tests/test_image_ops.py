@@ -25,6 +25,23 @@ raw = make()
 data, meta = image_ops.apply(raw, [{"op": "crop", "x1": 5, "y1": 5, "x2": 65, "y2": 55}])
 assert meta["width"] == 60 and meta["height"] == 50, meta
 
+# crop 也要接受 x/y/width/height 和 region 列表，模型经常这样写。
+data, meta = image_ops.apply(raw, [{"op": "crop", "x": 5, "y": 5, "width": 60, "height": 50}])
+assert meta["width"] == 60 and meta["height"] == 50, meta
+
+data, meta = image_ops.apply(raw, [{"op": "crop", "region": [5, 5, 65, 55]}])
+assert meta["width"] == 60 and meta["height"] == 50, meta
+
+data, meta = image_ops.apply(raw, [{"op": "crop", "region": {"x": 5, "y": 5, "width": 60, "height": 50}}])
+assert meta["width"] == 60 and meta["height"] == 50, meta
+
+try:
+    image_ops.apply(raw, [{"op": "crop"}])
+except ValueError as exc:
+    assert "x1" in str(exc), exc
+else:
+    raise AssertionError("空的 crop 参数应当报错")
+
 data, meta = image_ops.apply(data, [{"op": "gray"}])
 assert Image.open(io.BytesIO(data)).mode == "RGB"
 

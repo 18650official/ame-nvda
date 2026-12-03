@@ -125,6 +125,11 @@ def _font(size: int) -> ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
+def quantize(image: Image.Image, colors: int = 256) -> Image.Image:
+    colors = max(8, min(256, int(colors)))
+    return image.convert("P", palette=Image.ADAPTIVE, colors=colors).convert("RGB")
+
+
 def som_grid(image: Image.Image, rows: int, cols: int, scale_up: int = 2) -> Image.Image:
     rows, cols = max(1, int(rows)), max(1, int(cols))
     if scale_up > 1:
@@ -524,6 +529,7 @@ OPS = {
     "edges": lambda img, p: edges(img, p.get("mode", "sobel"), p.get("threshold", 0)),
     "denoise": lambda img, p: denoise(img, p.get("size", 3)),
     "threshold": lambda img, p: threshold(img, p.get("value", 128)),
+    "quantize": lambda img, p: quantize(img, p.get("colors", 256)),
     "som_grid": lambda img, p: som_grid(img, p.get("rows", 3), p.get("cols", 3), p.get("scale_up", 2)),
     "som_boxes": lambda img, p: som_boxes(img, p.get("boxes", []), p.get("scale_up", 2)),
     "canny": lambda img, p: canny(img, p.get("low", 50), p.get("high", 150), p.get("sigma", 1.2)),

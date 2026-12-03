@@ -310,6 +310,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "enter_captcha_mode",
+            "description": "确认屏幕上真的出现了验证码后调用：本轮超时延长到 120 秒，并提示进入验证码模式。下一轮需重新确认。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "captcha_zoom",
             "description": "验证码模式：对截图里的验证码区域裁切并放大 3 倍，返回新哈希和高清图。先用它放大提示区，再编号辨认。",
             "parameters": {
@@ -906,6 +914,15 @@ class ToolRunner:
             "点这个局部图时用新哈希。"
         )
         return self._scene_image(data, note)
+
+    def tool_enter_captcha_mode(self, _args: dict[str, Any]) -> Any:
+        self.plugin.captcha_mode = True
+        try:
+            self.plugin.say("进入验证码模式")
+        except Exception:
+            pass
+        self.plugin.log_event("captcha_mode")
+        return {"ok": True, "mode": "captcha", "budget_seconds": 120}
 
     def tool_captcha_zoom(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()

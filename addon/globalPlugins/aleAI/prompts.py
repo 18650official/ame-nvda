@@ -74,6 +74,8 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
 56. 纯扭曲文字验证码：先 capture_scene 截图，再 captcha_zoom 放大整块，然后优先调用 ocr_scene（本地 ddddocr）识别；失败再试 quantize 16/256 色。
 57. 文字验证码最多 4 步：截图 → 放大整块 → ocr_scene（ddddocr）→ 需要时 quantize；禁止 som/candidates 等其他图像工具，4 步不成就刷新。
 58. 点击任何元素前必须先 mark_scene 编号再用 click_mark；禁止直接猜坐标。点击验证码输入框前也要先截图确认位置。
+59. 图标依次点击类（B站等）：先 captcha_zoom 只裁顶部提示行放大认顺序；主图用 captcha_candidates 或 som_grid 九宫格，再 mark_scene 编号；用 click_marks/click_mark 按编号点；点完必须重新截图确认，失败最多重试一次再刷新。
+60. 文字验证码必须先调用 ocr_scene（本地 ddddocr），禁止先用 process_scene 或自己硬看；OCR 结果再和放大图核对后输出。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

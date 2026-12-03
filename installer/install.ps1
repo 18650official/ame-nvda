@@ -809,7 +809,7 @@ function Install-AleWheels {
         Add-AleProgress $Sync ($Start + $Weight) '语音依赖已存在，已跳过'
         return
     }
-    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless'))
+    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
     if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
     foreach ($wheel in $wheels) {
         if ($wheel.Ok) {
@@ -1269,7 +1269,7 @@ function Invoke-AleDryRun {
 
     $wheelPlan = @()
     try {
-        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless'))
+        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python-headless', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
         foreach ($wheel in $wheelPlan) {
             if (-not $wheel.Ok) {
                 $script:DryBlocking++

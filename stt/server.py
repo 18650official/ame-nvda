@@ -228,6 +228,10 @@ class Server:
         if cmd == "stop_record":
             RECORD_STOP.set()
             return {"ok": True}
+        if cmd == "ocr":
+            raw = base64.b64decode(request.get("image_b64", ""))
+            import ocr
+            return {"ok": True, **ocr.recognize(raw)}
         if cmd == "image":
             raw = base64.b64decode(request.get("image_b64", ""))
             out, meta = image_ops.apply(raw, list(request.get("ops") or []))

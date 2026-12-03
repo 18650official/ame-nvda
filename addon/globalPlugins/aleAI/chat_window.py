@@ -138,6 +138,11 @@ class ChatWindow(wx.Frame):
         user32.SetWindowPos(hwnd, wintypes.HWND(0), x, 0, width, screen_h, 0x0040)
 
     def show_strip(self) -> None:
+        try:
+            if self.IsIconized():
+                self.Restore()
+        except Exception:
+            pass
         self.Show()
         self.Raise()
         self._place_on_right()

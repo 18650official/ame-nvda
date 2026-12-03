@@ -927,11 +927,18 @@ class ToolRunner:
         import ctypes
 
         user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            raise RuntimeError("没有前台窗口")
+        target = getattr(self.plugin, "user_foreground", None)
+        hwnd = int(getattr(target, "windowHandle", 0) or 0)
+        chat = 0
+        try:
+            if self.plugin.window is not None:
+                chat = int(self.plugin.window.GetHandle())
+        except Exception:
+            chat = 0
+        if not hwnd or hwnd == chat:
+            raise RuntimeError("找不到要最小化的应用窗口，不能最小化对话窗")
         user32.ShowWindow(hwnd, 6)
-        return {"ok": True, "minimized": int(hwnd)}
+        return {"ok": True, "minimized": hwnd}
 
     def tool_enter_captcha_mode(self, _args: dict[str, Any]) -> Any:
         self.plugin.captcha_mode = True

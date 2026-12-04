@@ -17,11 +17,49 @@ import tree
 # 验证码总时长：B 站这类点选验证码 60 秒不出结果就算失败。
 CAPTCHA_SECONDS = 60
 
-# 权威识别用的提示词：不给上下文、不给工具，只读字符。
+# 权威识别用的提示词：不给上下文、不给工具，只读字符，每个字带一个 1-5 的把握。
 CAPTCHA_READ_PROMPT = (
-    "图中的验证码由大写字母和数字组成，不区分大小写。"
-    "逐位读出，注意区分 Y 和 X、D 和 0。只回答字符，不要解释。"
+    "图中的验证码由大写字母和数字组成，不区分大小写。逐位读出，注意区分 Y 和 X、D 和 0。"
+    "每个字符写一行：先写字符，空一格，再写一个 1 到 5 的整数表示把握（5 最确定，1 最不确定）。"
+    "例如：3 5 / A 4 / C 4 / 6 4。不要解释。"
 )
+
+
+def parse_captcha_answer(raw: str) -> tuple[str, int, list[tuple[str, int]]]:
+    """解析读数，返回（整串、最低把握、逐字把握列表）。
+
+    模型两种格式都会给：整串“3AC6 4”，或者逐行“3 5 / A 4 / C 4 / 6 4”。
+    逐行的能吃得更细：按位比把握，平票再回原图。
+    """
+    raw = (raw or "").strip()
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    chips: list[tuple[str, int]] = []
+    if len(lines) >= 3:
+        for line in lines:
+            match = re.match(r"^([A-Za-z0-9])\s*[:：]?\s*([1-5])", line)
+            if not match:
+                chips = []
+                break
+            chips.append((match.group(1).upper(), int(match.group(2))))
+    if chips:
+        text = "".join(char for char, _conf in chips)
+        return text, min(conf for _char, conf in chips), chips
+
+    text = ""
+    end = 0
+    match = re.search(r"[A-Za-z0-9]{2,12}", raw)
+    if match:
+        text = match.group(0).upper()
+        end = match.end()
+    conf = 0
+    labelled = re.search(r"置信度\s*[:：]?\s*([1-5])", raw)
+    if labelled:
+        conf = int(labelled.group(1))
+    else:
+        digits = re.findall(r"(?<![0-9])([1-5])(?![0-9])", raw[end:])
+        if digits:
+            conf = int(digits[-1])
+    return text, conf, []
 
 
 def _json(data: Any) -> str:
@@ -1194,8 +1232,13 @@ class ToolRunner:
             max_tokens=40,
         )
 
-    def _vision_text(self, jpeg: bytes, prompt: str, max_tokens: int = 24) -> tuple[str, str]:
-        """不带系统提示、不带工具，只发一张图和一句话，返回归一化后的字符。"""
+    def _vision_text(
+        self, jpeg: bytes, prompt: str, max_tokens: int = 40
+    ) -> tuple[str, int, list[tuple[str, int]], str]:
+        """不带系统提示、不带工具，只发一张图和一句话。
+
+        返回（整串、最低把握、逐字把握、模型）。
+        """
         from providers import image_part
 
         client = self._vision_client()
@@ -1213,8 +1256,8 @@ class ToolRunner:
             temperature=0.0,
         )
         raw = str(result.content or "")
-        text = "".join(re.findall(r"[A-Za-z0-9]", raw)).upper()
-        return text, client.model
+        text, conf, chips = parse_captcha_answer(raw)
+        return text, conf, chips, client.model
 
     def tool_read_captcha(self, args: dict[str, Any]) -> Any:
         """原图加三种色盲滤镜，各自在不带上下文的新请求里读一次，逐位投票。
@@ -1258,17 +1301,21 @@ class ToolRunner:
             ]
         )
         reads: dict[str, str] = {}
+        scores: dict[str, int] = {}
+        chips_by_label: dict[str, list[tuple[str, int]]] = {}
         model = ""
         errors: list[str] = []
         for label, head in variants:
             ops = list(head) + list(pre_scale) + [{"op": "contrast", "factor": 1.3}]
             try:
                 jpeg, _meta = session.apply_image(data["jpeg"], ops)
-                value, model = self._vision_text(jpeg, CAPTCHA_READ_PROMPT)
+                value, conf, chips, model = self._vision_text(jpeg, CAPTCHA_READ_PROMPT)
             except Exception as exc:  # noqa: BLE001
-                value = ""
+                value, conf, chips = "", 0, []
                 errors.append(f"{label}: {exc}")
             reads[label] = value
+            scores[label] = conf
+            chips_by_label[label] = chips
         values = [value for value in reads.values() if value]
         if count:
             same_length = [value for value in values if len(value) == count]
@@ -1279,43 +1326,87 @@ class ToolRunner:
 
         counter = Counter(values)
         agree = len(values) >= 2 and len(set(values)) == 1
+        base_read = reads.get("原图", "")
+        base_chips = chips_by_label.get("原图") or []
+        usable = [
+            label
+            for label, value in reads.items()
+            if value and (not count or len(value) == count)
+        ] or [label for label, value in reads.items() if value]
         tie = False
         conflict = False
-        text = counter.most_common(1)[0][0]
         diff_positions: list[int] = []
-        base_read = reads.get("原图", "")
         if len({len(value) for value in values}) == 1:
-            length = len(values[0])
-            base_ok = len(base_read) == length
-            chars = []
+            diff_positions = [
+                index + 1
+                for index in range(len(values[0]))
+                if len({value[index] for value in values}) > 1
+            ]
+
+        chip_lengths = {len(chips_by_label.get(label) or []) for label in usable}
+        per_char = (
+            len(usable) >= 2
+            and len(chip_lengths) == 1
+            and next(iter(chip_lengths)) >= 2
+            and (not count or next(iter(chip_lengths)) == count)
+        )
+        if per_char:
+            # 每个通道都逐字给了把握：按位加总，最高分那个字胜出；
+            # 该位打平就无条件用原图这一位。
+            length = next(iter(chip_lengths))
+            picked = []
             for index in range(length):
-                position = Counter(value[index] for value in values)
-                top, hits = position.most_common(1)[0]
-                if len(position) > 1:
-                    diff_positions.append(index + 1)
-                if hits * 2 == len(values) and base_ok:
-                    # 平票：用原图这一位（原图没有滤镜，最接近屏幕上原本的样子）
-                    top = base_read[index]
+                totals: Counter = Counter()
+                for label in usable:
+                    char, conf = chips_by_label[label][index]
+                    totals[char] += max(1, int(conf))
+                best_score = max(totals.values())
+                winners = [char for char, score in totals.items() if score == best_score]
+                if len(winners) == 1:
+                    picked.append(winners[0])
+                else:
                     tie = True
-                chars.append(top)
-            text = "".join(chars)
-            top_hits = counter.most_common(1)[0][1]
-            conflict = len(counter) >= 3 and top_hits <= 1
+                    picked.append(base_chips[index][0] if len(base_chips) == length else sorted(winners)[0])
+            text = "".join(picked)
         else:
-            top_hits = counter.most_common(1)[0][1]
-            conflict = len(counter) >= 3 and top_hits <= 1
+            best = max((scores.get(label, 0) for label in usable), default=0)
+            if best > 0:
+                top_labels = [label for label in usable if scores.get(label, 0) == best]
+                texts = {reads[label] for label in top_labels}
+                if len(texts) == 1:
+                    text = next(iter(texts))
+                else:
+                    usable_base = base_read and (not count or len(base_read) == count)
+                    text = base_read if usable_base else sorted(texts)[0]
+                    tie = True
+            else:
+                # 模型没给把握：退回多数票。
+                text = counter.most_common(1)[0][0]
+                top_hits = counter.most_common(1)[0][1]
+                if len(counter) >= 3 and top_hits <= 1:
+                    conflict = True
+                elif len(counter) > 1 and top_hits * 2 == len(values):
+                    tie = True
+                    text = base_read or text
 
         if agree:
             advice = "四次独立读数一致：直接把 text 输入，不要再复查、不要改字。"
-        elif tie and not conflict:
-            advice = (
-                "平票：已经用原图那一票补齐，text 就是最终答案；直接输入，"
-                "不要再 verify_char、不要自己裁字看，也不要刷新。"
-            )
         elif conflict:
-            advice = "四次读数彼此都不一样：不要猜，刷新验证码重来。"
+            advice = "四次读数彼此都不一样，也没有把握分：不要猜，刷新验证码重来。"
+        elif tie:
+            advice = (
+                "有几位打平：已经无条件采用原图那一位的读数，text 就是最终答案；"
+                "直接输入，不要再 verify_char、不要裁字复查，也不要刷新。"
+            )
+        elif per_char:
+            advice = "按逐字把握加总后给了 text：这就是最终答案，直接输入，不要再复查。"
+        elif best > 0:
+            advice = (
+                f"取了把握最高（{best}/5）的那一票：text 就是最终答案，直接输入，"
+                "不要再 verify_char、不要自己裁字看。"
+            )
         else:
-            advice = "多数一致：text 是逐位多数结果，直接输入，不要再复查。"
+            advice = "没有把握分，按多数票给了 text：直接输入，不要再复查、不要改字。"
         return {
             "ok": True,
             "text": text,
@@ -1324,6 +1415,7 @@ class ToolRunner:
             "conflict": conflict,
             "diff_positions": diff_positions,
             "votes": dict(counter),
+            "scores": scores,
             "reads": reads,
             "model": model,
             "note": advice,

@@ -197,8 +197,13 @@ def _captcha_runner(reads):
     runner = tools.ToolRunner(FakePlugin(), scene)
     queue = list(reads)
 
-    def fake_vision(jpeg, prompt, max_tokens=24):
-        return queue.pop(0), "fake-vision"
+    def fake_vision(jpeg, prompt, max_tokens=40):
+        item = queue.pop(0)
+        if isinstance(item, tuple) and len(item) == 4:
+            return item
+        if isinstance(item, tuple):
+            return item[0], item[1], [], "fake-vision"
+        return item, 0, [], "fake-vision"
 
     runner._vision_text = fake_vision
     return runner, scene
@@ -235,7 +240,7 @@ def test_read_captcha_recrops_a_tight_crop_with_margin():
     scene = CropScene()
     runner = tools.ToolRunner(FakePlugin(), scene)
     queue = ["3FC6", "3FC6", "3FC6", "3FC6"]
-    runner._vision_text = lambda jpeg, prompt, max_tokens=24: (queue.pop(0), "fake-vision")
+    runner._vision_text = lambda jpeg, prompt, max_tokens=40: (queue.pop(0), 3, [], "fake-vision")
     runner.tool_read_captcha({"hash": "crop", "count": 4})
     assert scene.crops, "应该从父图重新裁，而不是直接用切窄的 crop"
     x1, y1, x2, y2 = scene.crops[0]
@@ -257,3 +262,47 @@ def test_read_captcha_majority_needs_no_review():
     data = runner.tool_read_captcha({"hash": "h", "count": 4})
     assert data["text"] == "3FC6", data
     assert data["conflict"] is False
+
+
+def test_read_captcha_prefers_the_most_confident_channel():
+    """每个通道都报 1-5 的把握时，按把握分最高的一票，不按票数。"""
+    runner, _scene = _captcha_runner(
+        [("3AC6", 5), ("3FC6", 2), ("3FC6", 3), ("3AC6", 4)]
+    )
+    data = runner.tool_read_captcha({"hash": "h", "count": 4})
+    assert data["text"] == "3AC6", data
+    assert data["scores"]["原图"] == 5
+
+
+def test_read_captcha_confidence_tie_uses_the_original():
+    runner, _scene = _captcha_runner(
+        [("3FC6", 5), ("3AC6", 5), ("3AC6", 4), ("3AC6", 4)]
+    )
+    data = runner.tool_read_captcha({"hash": "h", "count": 4})
+    assert data["text"] == "3FC6", data
+    assert data["tie"] is True
+
+
+def test_parse_captcha_answer():
+    assert tools.parse_captcha_answer("3AC6 4")[0:2] == ("3AC6", 4)
+    assert tools.parse_captcha_answer("3AC6（置信度：5）")[0:2] == ("3AC6", 5)
+    assert tools.parse_captcha_answer("3AC6")[0:2] == ("3AC6", 0)
+    text, conf, chips = tools.parse_captcha_answer("3 5\nA 4\nC 4\n6 4")
+    assert text == "3AC6"
+    assert conf == 4
+    assert chips[1] == ("A", 4)
+
+
+def test_read_captcha_per_character_confidence():
+    """逐字把握：第二个字 4+4 打平，回原图的 A，最终 3AC6。"""
+    runner, _scene = _captcha_runner(
+        [
+            ("3AC6", 4, [("3", 4), ("A", 4), ("C", 4), ("6", 4)], "m"),
+            ("3FC6", 4, [("3", 4), ("F", 4), ("C", 5), ("6", 5)], "m"),
+            ("3FC6", 5, [("3", 5), ("F", 4), ("C", 5), ("6", 5)], "m"),
+            ("3AC6", 4, [("3", 4), ("A", 4), ("C", 4), ("6", 4)], "m"),
+        ]
+    )
+    data = runner.tool_read_captcha({"hash": "h", "count": 4})
+    assert data["text"] == "3AC6", data
+    assert data["tie"] is True

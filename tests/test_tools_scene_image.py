@@ -213,8 +213,9 @@ def test_read_captcha_pads_the_box_before_reading():
     runner, scene = _captcha_runner(["3FC6", "3FC6", "3FC6", "3FC6"])
     runner.tool_read_captcha({"hash": "h", "x1": 40, "y1": 10, "x2": 80, "y2": 30, "count": 4})
     x1, y1, x2, y2 = scene.crops[0]
-    assert x1 == 24 and x2 == 96, scene.crops
-    assert y1 == 0 and y2 == 46, scene.crops
+    # 左右各留 30%（至少 24），上下各留 30%（至少 18）
+    assert x1 == 16 and x2 == 104, scene.crops
+    assert y1 == 0 and y2 == 48, scene.crops
 
 
 class CropScene(CaptchaScene):

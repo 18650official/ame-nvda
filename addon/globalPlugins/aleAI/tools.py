@@ -1277,8 +1277,10 @@ class ToolRunner:
             except Exception:  # noqa: BLE001
                 width = height = 0
             # 验证码的字经常被拉长、旋转，模型框边常常正好切在笔画上。
-            pad_x = max(16, int((x2 - x1) * 0.10))
-            pad_y = max(16, int((y2 - y1) * 0.15))
+            # 观察到的实例：它框到 x=1035，验证码元素实际到 x=1063，最后一个字
+            # 整块被切掉；16 像素不够，按 30% 且至少 24 像素留边才盖得住。
+            pad_x = max(24, int((x2 - x1) * 0.30))
+            pad_y = max(18, int((y2 - y1) * 0.30))
             if width and height:
                 x1, x2 = max(0, x1 - pad_x), min(width, x2 + pad_x)
                 y1, y2 = max(0, y1 - pad_y), min(height, y2 + pad_y)
@@ -1407,6 +1409,17 @@ class ToolRunner:
             )
         else:
             advice = "没有把握分，按多数票给了 text：直接输入，不要再复查、不要改字。"
+        try:
+            self.plugin.log_event(
+                "captcha_read",
+                text=text,
+                scores=scores,
+                reads=reads,
+                tie=tie,
+                conflict=conflict,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "ok": True,
             "text": text,
@@ -1439,11 +1452,12 @@ class ToolRunner:
                 return None
             sx = parent.image_width / float(parent.width)
             sy = parent.image_height / float(parent.height)
-            pad = 16
-            x1 = int((node.left - parent.left) * sx) - pad
-            y1 = int((node.top - parent.top) * sy) - pad
-            x2 = int((node.left + node.width - parent.left) * sx) + pad
-            y2 = int((node.top + node.height - parent.top) * sy) + pad
+            pad_x = max(24, int(node.image_width * 0.30))
+            pad_y = max(18, int(node.image_height * 0.30))
+            x1 = int((node.left - parent.left) * sx) - pad_x
+            y1 = int((node.top - parent.top) * sy) - pad_y
+            x2 = int((node.left + node.width - parent.left) * sx) + pad_x
+            y2 = int((node.top + node.height - parent.top) * sy) + pad_y
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(int(parent.image_width), x2), min(int(parent.image_height), y2)
             if x2 <= x1 or y2 <= y1:

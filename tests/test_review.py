@@ -84,6 +84,14 @@ def test_failed_action_does_not_ask_for_another_review():
     assert gate.blocking("click_scene") == ""
 
 
+def test_focus_node_alone_does_not_force_a_review():
+    gate = review.ActionReview()
+    gate.note("focus_node", True)
+    assert gate.blocking("type_text") == "", "聚焦之后立刻输入不该被拦"
+    gate.note("type_text", True)
+    assert gate.blocking("press_keys") != "", "输入之后要提交，必须先回看"
+
+
 if __name__ == "__main__":
     for name, func in sorted(globals().items()):
         if name.startswith("test_") and callable(func):

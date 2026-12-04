@@ -44,6 +44,10 @@ CLICK_TOOLS = frozenset(
     {"click_scene", "click_mark", "click_sequence", "drag_scene", "scroll_scene"}
 )
 
+# 只移动焦点不算"动作"：它不改内容，但填表、输入前都要先聚焦。
+# 如果连它也要回看，日常输入会变成"聚焦→截图→读树→输入"，慢到没法用。
+RESET_TOOLS = MUTATING_TOOLS - {"focus_node"}
+
 SHOT_TOOLS = frozenset({"capture_scene", "screenshot"})
 TREE_TOOLS = frozenset({"read_tree", "get_focus"})
 
@@ -119,6 +123,6 @@ class ActionReview:
             self.shot = True
         elif name in TREE_TOOLS:
             self.tree = True
-        if name in MUTATING_TOOLS:
+        if name in RESET_TOOLS:
             self.shot = False
             self.tree = False

@@ -1217,14 +1217,31 @@ class ToolRunner:
         return text, client.model
 
     def tool_read_captcha(self, args: dict[str, Any]) -> Any:
-        """原图加三种色盲滤镜，各自在不带上下文的新请求里读一次，取多数。"""
+        """原图加三种色盲滤镜，各自在不带上下文的新请求里读一次，逐位投票。
+
+        两次踩过的坑都在这里兜住：
+        1. 模型自己框的矩形常常把首尾字符切掉一半（3FC6 被读成 3FCG/3FCC6），
+           所以先给框加一圈边再裁，宁可多留背景也不要切字。
+        2. 平票时不要让它刷新或继续猜：直接采用原图那一票，并明确告诉它就用这个。
+        """
         session = self._scene()
         hash = str(args.get("hash") or "")
         count = int(args.get("count") or 0)
         if all(key in args for key in ("x1", "y1", "x2", "y2")):
-            data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
+            x1, y1, x2, y2 = (int(args[key]) for key in ("x1", "y1", "x2", "y2"))
+            try:
+                width, height = session.image_size(hash)
+            except Exception:  # noqa: BLE001
+                width = height = 0
+            # 验证码的字经常被拉长、旋转，模型框边常常正好切在笔画上。
+            pad_x = max(16, int((x2 - x1) * 0.10))
+            pad_y = max(16, int((y2 - y1) * 0.15))
+            if width and height:
+                x1, x2 = max(0, x1 - pad_x), min(width, x2 + pad_x)
+                y1, y2 = max(0, y1 - pad_y), min(height, y2 + pad_y)
+            data = session.crop(hash, x1, y1, x2, y2)
         else:
-            data = session.image(hash)
+            data = self._padded_crop_of_crop(session, hash) or session.image(hash)
         height = int(data.get("height") or 0)
         if height and height < 300:
             pre_scale = [{"op": "scale", "factor": 2.0}, {"op": "scale", "factor": 2.5}]
@@ -1259,36 +1276,89 @@ class ToolRunner:
         if not values:
             detail = "；".join(errors[:2]) if errors else "四次请求都没有返回字符"
             raise RuntimeError("权威识别失败：" + detail)
+
         counter = Counter(values)
-        text, hits = counter.most_common(1)[0]
         agree = len(values) >= 2 and len(set(values)) == 1
+        tie = False
+        conflict = False
+        text = counter.most_common(1)[0][0]
         diff_positions: list[int] = []
-        if not agree and len({len(value) for value in values}) == 1 and len(values) >= 2:
-            diff_positions = [
-                index + 1
-                for index in range(len(values[0]))
-                if len({value[index] for value in values}) > 1
-            ]
-        conflict = (not agree) and (hits <= 1 or hits * 2 <= len(values))
-        if not agree and not conflict and len({len(value) for value in values}) == 1:
-            text = "".join(
-                Counter(value[index] for value in values).most_common(1)[0][0]
-                for index in range(len(values[0]))
+        base_read = reads.get("原图", "")
+        if len({len(value) for value in values}) == 1:
+            length = len(values[0])
+            base_ok = len(base_read) == length
+            chars = []
+            for index in range(length):
+                position = Counter(value[index] for value in values)
+                top, hits = position.most_common(1)[0]
+                if len(position) > 1:
+                    diff_positions.append(index + 1)
+                if hits * 2 == len(values) and base_ok:
+                    # 平票：用原图这一位（原图没有滤镜，最接近屏幕上原本的样子）
+                    top = base_read[index]
+                    tie = True
+                chars.append(top)
+            text = "".join(chars)
+            top_hits = counter.most_common(1)[0][1]
+            conflict = len(counter) >= 3 and top_hits <= 1
+        else:
+            top_hits = counter.most_common(1)[0][1]
+            conflict = len(counter) >= 3 and top_hits <= 1
+
+        if agree:
+            advice = "四次独立读数一致：直接把 text 输入，不要再复查、不要改字。"
+        elif tie and not conflict:
+            advice = (
+                "平票：已经用原图那一票补齐，text 就是最终答案；直接输入，"
+                "不要再 verify_char、不要自己裁字看，也不要刷新。"
             )
+        elif conflict:
+            advice = "四次读数彼此都不一样：不要猜，刷新验证码重来。"
+        else:
+            advice = "多数一致：text 是逐位多数结果，直接输入，不要再复查。"
         return {
             "ok": True,
             "text": text,
             "agree": agree,
+            "tie": tie,
             "conflict": conflict,
             "diff_positions": diff_positions,
             "votes": dict(counter),
             "reads": reads,
             "model": model,
-            "note": (
-                "四次独立读数一致时直接输入，不用再细看；只有个别位不同就复查那一位；"
-                "conflict 为真说明四次完全不同，不要猜，刷新验证码重来。"
-            ),
+            "note": advice,
         }
+
+    @staticmethod
+    def _padded_crop_of_crop(session: Any, hash_value: str) -> dict[str, Any] | None:
+        """模型常常先 crop_scene 再 read_captcha：从父图重新裁一圈，别用它切过的边。
+
+        crop 节点的屏幕矩形有记录，能换算回父图的像素坐标；悄悄多留 16 像素，
+        首尾字符就不会被切掉一半（3FC6 读成 3FCG 就是这么来的）。
+        """
+        try:
+            node = session._node(hash_value)
+            parent = session.tree.nodes.get(node.parent) if node.parent else None
+            if parent is None or getattr(parent, "kind", "") != "capture":
+                return None
+            if not parent.width or not parent.height or not parent.image_width:
+                return None
+            if node.width >= parent.width or node.height >= parent.height:
+                return None
+            sx = parent.image_width / float(parent.width)
+            sy = parent.image_height / float(parent.height)
+            pad = 16
+            x1 = int((node.left - parent.left) * sx) - pad
+            y1 = int((node.top - parent.top) * sy) - pad
+            x2 = int((node.left + node.width - parent.left) * sx) + pad
+            y2 = int((node.top + node.height - parent.top) * sy) + pad
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(int(parent.image_width), x2), min(int(parent.image_height), y2)
+            if x2 <= x1 or y2 <= y1:
+                return None
+            return session.crop(parent.hash, x1, y1, x2, y2)
+        except Exception:  # noqa: BLE001
+            return None
 
     def tool_verify_char(self, args: dict[str, Any]) -> Any:
         """把单个可疑字符交给视觉模型做第二意见，降低主模型自说自话的概率。"""

@@ -169,3 +169,91 @@ def test_capture_scene_brings_the_tree_with_it():
     assert '"tree"' in output, output
     assert "确定" in output, output
     assert image is None or isinstance(image, bytes)
+
+
+class CaptchaScene:
+    """read_captcha 用：记下裁切参数，图片处理直接返回假数据。"""
+
+    def __init__(self):
+        self.crops = []
+        self.tree = types.SimpleNamespace(nodes={})
+
+    def image(self, hash):
+        return {"jpeg": b"img", "width": 200, "height": 100}
+
+    def crop(self, hash, x1, y1, x2, y2):
+        self.crops.append((x1, y1, x2, y2))
+        return {"jpeg": b"img", "width": x2 - x1, "height": y2 - y1}
+
+    def image_size(self, hash):
+        return (200, 100)
+
+    def apply_image(self, jpeg, ops):
+        return b"processed", {}
+
+
+def _captcha_runner(reads):
+    scene = CaptchaScene()
+    runner = tools.ToolRunner(FakePlugin(), scene)
+    queue = list(reads)
+
+    def fake_vision(jpeg, prompt, max_tokens=24):
+        return queue.pop(0), "fake-vision"
+
+    runner._vision_text = fake_vision
+    return runner, scene
+
+
+def test_read_captcha_pads_the_box_before_reading():
+    runner, scene = _captcha_runner(["3FC6", "3FC6", "3FC6", "3FC6"])
+    runner.tool_read_captcha({"hash": "h", "x1": 40, "y1": 10, "x2": 80, "y2": 30, "count": 4})
+    x1, y1, x2, y2 = scene.crops[0]
+    assert x1 == 24 and x2 == 96, scene.crops
+    assert y1 == 0 and y2 == 46, scene.crops
+
+
+class CropScene(CaptchaScene):
+    """模型先 crop_scene 再 read_captcha 的情形：应从父图重新裁一圈。"""
+
+    def __init__(self):
+        super().__init__()
+        parent = types.SimpleNamespace(
+            hash="cap", parent="root", kind="capture",
+            left=0, top=0, width=1920, height=1080, image_width=1280, image_height=720,
+        )
+        node = types.SimpleNamespace(
+            hash="crop", parent="cap", kind="crop",
+            left=1422, top=692, width=167, height=55, image_width=112, image_height=37,
+        )
+        self.tree = types.SimpleNamespace(nodes={"cap": parent, "crop": node})
+
+    def _node(self, hash):
+        return self.tree.nodes[hash]
+
+
+def test_read_captcha_recrops_a_tight_crop_with_margin():
+    scene = CropScene()
+    runner = tools.ToolRunner(FakePlugin(), scene)
+    queue = ["3FC6", "3FC6", "3FC6", "3FC6"]
+    runner._vision_text = lambda jpeg, prompt, max_tokens=24: (queue.pop(0), "fake-vision")
+    runner.tool_read_captcha({"hash": "crop", "count": 4})
+    assert scene.crops, "应该从父图重新裁，而不是直接用切窄的 crop"
+    x1, y1, x2, y2 = scene.crops[0]
+    assert (x1, y1) < (948, 461), (x1, y1)
+    assert (x2, y2) > (1059, 498), (x2, y2)
+
+
+def test_read_captcha_tie_uses_the_original_read():
+    """平票时不要刷新：用原图那一票补齐（用户 2026-12-04 的要求）。"""
+    runner, _scene = _captcha_runner(["3FC6", "3FCG", "3FC6", "3FCG"])
+    data = runner.tool_read_captcha({"hash": "h", "count": 4})
+    assert data["text"] == "3FC6", data
+    assert data["tie"] is True
+    assert data["conflict"] is False
+
+
+def test_read_captcha_majority_needs_no_review():
+    runner, _scene = _captcha_runner(["3FC6", "3FC6", "3AC6", "3FC6"])
+    data = runner.tool_read_captcha({"hash": "h", "count": 4})
+    assert data["text"] == "3FC6", data
+    assert data["conflict"] is False

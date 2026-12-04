@@ -25,9 +25,15 @@
   PyAudio 0.2.14 等）、SenseVoice int8 模型 228 MB + tokens、插件 0.1.16、安装脚本。
 - 行为：除 `config.json` / `consent.json` 外，`%APPDATA%\nvda\ale-ai` 整个清空，再从包里
   整份拷贝；`addons\aleAI` 删掉重新解压；最后自检模型大小和依赖导入。不比较、不替换、不合并。
-- 产物：`AleAI-Offline-0.1.16.zip`，288.9 MB，SHA256
-  `DCB148437057105CEF7E950594CBABCD2DEEDD95C51EDBB8C62D0F80113B5149`，已挂到 0.1.16 Release。
-- 脚本源码在 `installer/offline/`，沙箱里跑通过（解压 7.7s，安装 9s，插件 0.1.16，自检通过）。
+- 产物：`AleAI-Offline-0.1.16.zip`，288.7 MB，SHA256
+  `E51EE252909937B224A58A4869FF7168CA7FAC7DD82BC1CF5F9072902D719DB5`，已挂到 0.1.16 Release。
+- **安装方式是图形界面**：`AleAI-Setup.exe` 是一个 winexe 启动器（无控制台窗口），
+  以隐藏窗口启动 `install.ps1`，走原来的 WPF 向导：欢迎 → 使用协议 → API Key →
+  进度 → 完成；协议、隐私选项、Key 都在向导里。启动器源码 `installer/offline/launcher.cs`。
+- 向导新增 `-OfflineDir` 分支：跳过下载步骤，改为“清空（保留 config/consent）→ 整份拷贝
+  payload\stt → 删旧插件重解压 → 自检”。
+- 脚本源码在 `installer/offline/`，沙箱里跑通过（离线 worker `success=True`，插件 0.1.16，
+  模型 228.2 MB，侧车可启动）。控制台脚本只作开发兜底，不放进发布包。
 - 注意：`sherpa-onnx==1.10.21` 已从 PyPI 下架，离线包用 1.10.46（`from_sense_voice` 接口相同，
   已用同一个模型实测加载成功）。
 

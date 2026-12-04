@@ -30,7 +30,8 @@ param(
     [string]$AddonPath = '',
     [string]$ServerPath = '',
     [string]$PythonVersion = '3.12.10',
-    [string]$LogPath = ''
+    [string]$LogPath = '',
+    [string]$OfflineDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,19 @@ $script:ModelFolderName = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'
 $script:MinModelBytes = 200MB
 $script:MinTokensBytes = 100KB
 $script:AleLogFile = ''
+
+# 离线安装：负载目录里已经有 python、vendor、models 和插件包，整个安装过程不联网。
+if ($OfflineDir) {
+    if (-not (Test-Path -LiteralPath $OfflineDir)) {
+        throw ('找不到离线负载目录：' + $OfflineDir)
+    }
+    $script:OfflineDir = (Resolve-Path -LiteralPath $OfflineDir).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $script:OfflineDir 'stt'))) {
+        throw ('离线负载不完整，缺少 stt 目录：' + $script:OfflineDir)
+    }
+} else {
+    $script:OfflineDir = ''
+}
 
 foreach ($assembly in @('System.IO.Compression', 'System.IO.Compression.FileSystem')) {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { }
@@ -885,6 +899,11 @@ function New-AleInstallPlan {
     $userHome = Get-AleUserProfile
     if (-not $appData) { throw '无法确定 %APPDATA% 目录。' }
     if (-not $userHome) { throw '无法确定当前用户目录。' }
+    if ($script:OfflineDir) {
+        if (-not $Addon) { $Addon = Join-Path $script:OfflineDir 'aleAI.nvda-addon' }
+        if (-not $Server) { $Server = Join-Path $script:OfflineDir 'stt\server.py' }
+        if (-not $LicenseFile) { $LicenseFile = Join-Path $script:OfflineDir 'LICENSE.txt' }
+    }
     if (-not $Addon) { $Addon = Find-AleAddonPackage -PayloadRoot $PayloadRoot }
     if (-not $Server) { $Server = Find-AleServerScript -PayloadRoot $PayloadRoot }
     if (-not $LicenseFile) { $LicenseFile = Join-Path $PayloadRoot 'LICENSE.txt' }
@@ -936,6 +955,8 @@ function New-AleInstallPlan {
         LogFile = (Join-Path $configDir 'install.log')
         ApiKey = $ApiKey
         Telemetry = $Telemetry
+        OfflineDir = $script:OfflineDir
+        OfflineStt = $(if ($script:OfflineDir) { Join-Path $script:OfflineDir 'stt' } else { '' })
     }
 }
 
@@ -959,6 +980,53 @@ function Install-AleDirs {
         Add-AleLog $Sync ('  {0}：{1}' -f $state, $dir)
     }
     Add-AleProgress $Sync ($Start + $Weight) '配置目录已准备好'
+}
+
+function Stop-AleSidecar {
+    # 停掉从配置目录里启动的 python（旧侧车），返回停掉的个数。
+    param([string]$ConfigDir)
+    $count = 0
+    try {
+        Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+            $exe = [string]$_.ExecutablePath
+            if ($exe -and $ConfigDir -and $exe.StartsWith($ConfigDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+                $count = $count + 1
+            }
+        }
+    } catch { }
+    return $count
+}
+
+# 离线安装：除了 config.json / consent.json，把配置目录整个清空，再从负载目录整份拷贝。
+# 不比较版本、不合并依赖、不备份旧文件——旧的东西一律不要。
+function Install-AleOfflineBundle {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 a：清空旧安装（保留配置）'
+    Add-AleLog $Sync ('步骤 a：离线安装，负载目录 {0}' -f $Plan.OfflineDir)
+    $stopped = Stop-AleSidecar -ConfigDir $Plan.ConfigDir
+    if ($stopped -gt 0) {
+        Add-AleLog $Sync ('  已停止旧的语音服务进程：{0} 个' -f $stopped)
+    }
+    if (-not (Test-Path -LiteralPath $Plan.ConfigDir)) {
+        New-Item -ItemType Directory -Path $Plan.ConfigDir -Force | Out-Null
+    }
+    $keep = @('config.json', 'consent.json')
+    foreach ($item in @(Get-ChildItem -LiteralPath $Plan.ConfigDir -Force -ErrorAction SilentlyContinue)) {
+        if ($keep -contains $item.Name) { continue }
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Add-AleLog $Sync '  旧安装已清空（只保留 config.json / consent.json）'
+    New-Item -ItemType Directory -Path $Plan.SttDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $Plan.OfflineStt '*') -Destination $Plan.SttDir -Recurse -Force
+    $size = (Get-ChildItem -LiteralPath $Plan.SttDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    Add-AleLog $Sync ('  语音服务已复制：{0}（{1}）' -f $Plan.SttDir, (Format-AleSize $size))
+    foreach ($path in @($Plan.PythonExe, (Join-Path $Plan.ModelDir 'model.int8.onnx'), (Join-Path $Plan.ModelDir 'tokens.txt'), $Plan.ServerDest)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw ('离线负载缺少文件：' + $path)
+        }
+    }
+    Add-AleProgress $Sync ($Start + $Weight) '语音服务已复制（离线）'
 }
 
 function Test-AleWheelsInstalled {
@@ -1287,6 +1355,27 @@ function Install-AleAddon {
     if (-not $check.Ok) {
         throw ('插件包无效：{0}。{1}' -f $Plan.AddonSource, $check.Error)
     }
+    if ($Plan.OfflineDir) {
+        # 离线安装：不备份、不比较版本，删掉旧的直接解压新的。
+        if (-not (Test-Path -LiteralPath $Plan.AddonsDir)) {
+            New-Item -ItemType Directory -Path $Plan.AddonsDir -Force | Out-Null
+        }
+        if (Test-Path -LiteralPath $Plan.AddonTarget) {
+            Remove-Item -LiteralPath $Plan.AddonTarget -Recurse -Force
+            Add-AleLog $Sync '  已删除旧插件目录'
+        }
+        foreach ($stale in @(Get-ChildItem -LiteralPath $Plan.AddonsDir -Directory -Filter 'aleAI.bak-*' -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Expand-AleZip -Path $Plan.AddonSource -Destination $Plan.AddonTarget -Sync $Sync
+        if (-not (Test-Path -LiteralPath (Join-Path $Plan.AddonTarget 'manifest.ini') -PathType Leaf)) {
+            throw ('插件包缺少 manifest.ini：{0}' -f $Plan.AddonSource)
+        }
+        $fileCount = @(Get-ChildItem -LiteralPath $Plan.AddonTarget -Recurse -File -ErrorAction SilentlyContinue).Count
+        Add-AleLog $Sync ('  插件已重新安装：{0}（{1} 个文件）' -f $Plan.AddonTarget, $fileCount)
+        Add-AleProgress $Sync ($Start + $Weight) 'NVDA 插件已安装'
+        return
+    }
     if (-not (Test-Path -LiteralPath $Plan.AddonsDir)) {
         New-Item -ItemType Directory -Path $Plan.AddonsDir -Force | Out-Null
         Add-AleLog $Sync ('  已创建插件目录：{0}' -f $Plan.AddonsDir)
@@ -1508,10 +1597,14 @@ function Invoke-AleInstall {
         Add-AleLog $Sync ('PowerShell：{0}，64 位系统：{1}' -f $PSVersionTable.PSVersion, [Environment]::Is64BitOperatingSystem)
 
         Install-AleDirs -Plan $Options -Sync $Sync -Start 0 -Weight 2
-        Install-AlePython -Plan $Options -Sync $Sync -Start 2 -Weight 8
-        Install-AleWheels -Plan $Options -Sync $Sync -Start 10 -Weight 20
-        Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
-        Install-AleServer -Plan $Options -Sync $Sync -Start 85 -Weight 2
+        if ($Options.OfflineDir) {
+            Install-AleOfflineBundle -Plan $Options -Sync $Sync -Start 0 -Weight 85
+        } else {
+            Install-AlePython -Plan $Options -Sync $Sync -Start 2 -Weight 8
+            Install-AleWheels -Plan $Options -Sync $Sync -Start 10 -Weight 20
+            Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
+            Install-AleServer -Plan $Options -Sync $Sync -Start 85 -Weight 2
+        }
         Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 6
         Update-AleConfig -Plan $Options -Sync $Sync -Start 93 -Weight 2
         Write-AleConsent -Plan $Options -Sync $Sync -Start 95 -Weight 2

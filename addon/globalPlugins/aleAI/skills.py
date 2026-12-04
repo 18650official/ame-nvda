@@ -77,6 +77,15 @@ SKILLS = [
         "impl": "tree + press_keys + 应用经验归档",
     },
     {
+        "name": "md_render",
+        "category": "文档",
+        "purpose": "把 Markdown 文件实时渲染成可读的文档窗口（公式、代码、表格、HTML）",
+        "scope": "本地 .md/.txt 文件；窗口独立于 NVDA 存活",
+        "trigger": "用户说“本地渲染/显示/给我看某个 md”，或者要边写边看论文笔记",
+        "condition": "窗口会自己跟随文件变化，写完文件不用反复调用；要换文件才再调用",
+        "impl": "render_document + write_document（viewer/AleAIDoc.exe）",
+    },
+    {
         "name": "nvda_docs",
         "category": "知识",
         "purpose": "查 NVDA 官方指南里的功能和快捷键",

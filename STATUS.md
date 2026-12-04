@@ -1,9 +1,60 @@
-# 状态清单（更新：0.1.16 已发布）
+# 状态清单（更新：0.1.17 开发中，文档渲染窗口）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.16（已发布：<https://github.com/18650official/ame-nvda/releases/tag/v0.1.16>）
+- 当前版本：0.1.17（开发中，未发布）；已发布的最新版是 0.1.16
+  （<https://github.com/18650official/ame-nvda/releases/tag/v0.1.16>）
 - 0.1.15 封存版仍在 `stable-0.1.15` 分支，tag `v0.1.15` 未动
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.17 文档渲染窗口（Markdown 链路打通）
+
+目标：把“模型写 Markdown → 用户看到成品”这条链路先跑通，PDF/印刷类文档的 MD 化在下一阶段接。
+
+**它是一个独立进程，不是插件里的一个对话框。**
+
+```
+%APPDATA%\nvda\ale-ai\viewer\
+  AleAIDoc.exe                       原生 WinForms 窗口 + WebView2（Chromium）
+  web\index.html app.js app.css      深色高对比度界面
+  web\vendor\                        markdown-it 14.1 / KaTeX 0.16.11 / highlight.js 11.10 / DOMPurify 3.1.7
+```
+
+- 进程自己开窗口、自己盯文件、自己起本地接口；NVDA 退出、插件重载都不带走它。
+- 本地接口只监听 `127.0.0.1` 的随机端口，端口和窗口句柄写在
+  `%APPDATA%\nvda\ale-ai\viewer.json`，另有一份 `doc-history.json` 记最近 10 个文件。
+- 接口：`/api/state`（当前文件、rev、hwnd、pid、标题）、`/api/doc`（文件内容 + ETag）、
+  `/api/open`、`/api/history`、`/api/diag`（页面自检：公式/代码/表格/标题数量）、
+  `/api/screenshot`（窗口画面 PNG）、`/api/close`。
+- 实时：宿主每 400 ms 看一次文件时间戳和大小，变了就把 rev 加一；页面带 ETag 轮询，
+  304 就什么都不做，变了才重画，并且保住滚动位置。
+- 渲染：markdown-it（允许内联 HTML）+ DOMPurify 消毒 + KaTeX 自动找公式 + highlight.js 高亮代码块。
+
+**助手侧（插件）**
+
+- `document_viewer.py`：找 exe（配置 → `%APPDATA%` → 仓库，开发时直接可用）、按需启动、
+  复用已开窗口、调接口、按文件名在桌面/文档/下载里找文件（有历史记录时优先历史）。
+- `render_document(file, action)`：`open` 默认；`status` 给句柄和窗口标题；`history` 列 10 条；
+  `screenshot` 直接返回窗口画面；`close` 关窗。
+- `write_document(text, mode, heading, where)`：`append` / `prepend` / `replace` /
+  `heading`（写进某一节，`section_end` 或紧跟标题），写完等窗口 rev 变化再返回，模型能确认“真的刷新了”。
+- 提示词 71-75 讲清楚：说“本地渲染”才用渲染器，说“打开”仍走默认逻辑；写文档不要用
+  `run_powershell` 拼字符串；窗口自己会刷新，不要反复截图；句柄只用来定位窗口。
+
+**依赖可追溯 / 空机器可用**
+
+- 编译链只用 Windows 自带的 `csc.exe`（.NET Framework 4.x），不引入 SDK。
+- WebView2 SDK 三份 DLL 提交在 `viewer/vendor/webview2/`（NuGet 包 1.0.4370.26，
+  SHA256 `1C0DACAC…`），前端五个库提交在 `viewer/web/vendor/`，版本与来源写在
+  `viewer/vendor/SOURCES.md`。
+- 渲染引擎是系统级 WebView2 运行时：安装程序先查注册表（HKLM/HKCU 都查），没有就用包里带的
+  微软官方离线安装器（`/silent /install`，当前用户装，不强制管理员），再没有才联网下载并校验
+  微软签名。离线整包里放这份约 295 MB 的安装器，保证空机器也能装出可用的窗口。
+- 在线安装器 `installer/build-installer.ps1` 会把 `viewer/dist` 压成 `viewer.zip` 一起打包
+  （IExpress 只支持平铺文件，所以用 zip），安装步骤新增“步骤 f：安装文档渲染窗口”。
+
+**测试**：`tests/test_document_viewer.py`，12 项——写入四种模式、找文件与同名候选、
+状态文件失效判断，外加两个真进程用例（窗口服务 + 无窗口 `--api-only` 模式）。
+全量 96 passed。
 
 ## 0.1.16 发布记录
 

@@ -1,0 +1,861 @@
+// AleAIDoc —— AleAI 的本地文档渲染窗口。
+//
+// 一个进程同时做三件事：
+//   1. 开一个深色高对比度的 WebView2 窗口，把本地 HTML 渲染成可读文档；
+//   2. 在 127.0.0.1 上开一个只服务本机的 HTTP 接口，给助手（NVDA 插件）读写；
+//   3. 盯着当前文件，改动就把版本号加一，页面自己会重新拉取。
+//
+// 关键约束：窗口属于这个进程，不属于 NVDA。助手退出、NVDA 重启都不影响它继续渲染。
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace AleAIDoc
+{
+    internal static class Program
+    {
+        private const string AppVersion = "0.1.0";
+        private const int MaxHistory = 10;
+        private const long MaxDocBytes = 4L * 1024 * 1024;
+
+        private static string _exeDir;
+        private static string _webDir;
+        private static string _dataDir;
+        private static string _logPath;
+        private static string _statePath;
+        private static readonly object LogLock = new object();
+        private static readonly object StateLock = new object();
+
+        private static string _file = "";
+        private static long _rev = 1;
+        private static long _lastTicks = -1;
+        private static long _lastLength = -1;
+        private static string _lastChange = "";
+        private static readonly List<string> History = new List<string>();
+        private static Form _form;
+        private static WebView2 _view;
+        private static bool _webReady;
+        private static int _port;
+        private static IntPtr _hwnd = IntPtr.Zero;
+        private static System.Threading.Timer _watch;
+        private static bool _apiOnly;
+        private static bool _closing;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        // ---------------------------------------------------------------- 入口
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            _exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            _webDir = Path.Combine(_exeDir, "web");
+
+            string file = null;
+            string dataDir = null;
+            _port = 0;
+            _apiOnly = false;
+            string logArg = null;
+            string titleExtra = null;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--path": file = args[++i]; break;
+                    case "--port": _port = int.Parse(args[++i]); break;
+                    case "--data-dir": dataDir = args[++i]; break;
+                    case "--log": logArg = args[++i]; break;
+                    case "--title": titleExtra = args[++i]; break;
+                    case "--api-only": _apiOnly = true; break;
+                }
+            }
+
+            _dataDir = string.IsNullOrEmpty(dataDir) ? DefaultDataDir() : dataDir;
+            try { Directory.CreateDirectory(_dataDir); } catch { }
+            _logPath = string.IsNullOrEmpty(logArg) ? Path.Combine(_dataDir, "viewer.log") : logArg;
+            _statePath = Path.Combine(_dataDir, "viewer.json");
+
+            Log("start pid=" + System.Diagnostics.Process.GetCurrentProcess().Id + " args=" + string.Join(" ", args));
+            LoadHistory();
+
+            // 已经有一个活着的窗口：把文件交给它，自己退出。
+            if (!_apiOnly)
+            {
+                string running = RunningPort();
+                if (running != null && !string.IsNullOrEmpty(file))
+                {
+                    try
+                    {
+                        string reply = PostJson("http://127.0.0.1:" + running + "/api/open",
+                            "{\"path\":" + Js(file) + "}", 4000);
+                        Log("handed off to running instance: " + running + " -> " + reply);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("handoff failed, starting new window: " + ex.Message);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(file))
+            {
+                if (!File.Exists(file))
+                {
+                    Fail("文件不存在：" + file);
+                    return;
+                }
+                _file = Path.GetFullPath(file);
+                PushHistory(_file);
+                _lastTicks = -1;
+                _lastLength = -1;
+            }
+
+            if (!_apiOnly && !Directory.Exists(_webDir))
+            {
+                Fail("缺少界面文件：" + _webDir);
+                return;
+            }
+
+            Server.Start(HandleRequest, _port);
+            _port = Server.Port;
+            Log("listening on 127.0.0.1:" + _port);
+
+            _watch = new System.Threading.Timer(WatchTick, null, 400, 400);
+
+            if (_apiOnly)
+            {
+                Log("api-only mode, serving until killed");
+                Thread.Sleep(Timeout.Infinite);
+                return;
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            _form = BuildForm(titleExtra);
+            Application.Run(_form);
+
+            _closing = true;
+            try { if (_watch != null) _watch.Dispose(); } catch { }
+            try { Server.Stop(); } catch { }
+            try { if (_hwnd != IntPtr.Zero && File.Exists(_statePath)) File.Delete(_statePath); } catch { }
+            Log("exit");
+        }
+
+        private static string DefaultDataDir()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            return Path.Combine(appData, "nvda", "ale-ai");
+        }
+
+        // ---------------------------------------------------------------- 窗口
+
+        private static Form BuildForm(string titleExtra)
+        {
+            var form = new Form
+            {
+                Text = WindowTitle(titleExtra),
+                Width = 940,
+                Height = 760,
+                MinimumSize = new Size(420, 320),
+                BackColor = Color.FromArgb(15, 17, 21),
+                StartPosition = FormStartPosition.CenterScreen,
+                KeyPreview = true,
+            };
+
+            _view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(15, 17, 21) };
+            form.Controls.Add(_view);
+
+            form.HandleCreated += (s, e) =>
+            {
+                _hwnd = form.Handle;
+                ApplyDarkTitleBar(form.Handle);
+                Log("hwnd=" + _hwnd.ToInt64() + " hex=" + _hwnd.ToString("X"));
+                WriteState();
+            };
+
+            form.FormClosed += (s, e) => { Application.ExitThread(); };
+
+            form.Shown += async (s, e) =>
+            {
+                try
+                {
+                    var options = new CoreWebView2EnvironmentOptions();
+                    string userData = Path.Combine(_dataDir, "viewer-data");
+                    Directory.CreateDirectory(userData);
+                    var env = await CoreWebView2Environment.CreateAsync(null, userData, options);
+                    await _view.EnsureCoreWebView2Async(env);
+
+                    var settings = _view.CoreWebView2.Settings;
+                    settings.AreDefaultContextMenusEnabled = false;
+                    settings.AreDevToolsEnabled = false;
+                    settings.IsStatusBarEnabled = false;
+                    settings.AreBrowserAcceleratorKeysEnabled = false;
+                    settings.IsZoomControlEnabled = true;
+
+                    _webReady = true;
+                    _view.CoreWebView2.NavigationCompleted += (s2, e2) =>
+                    {
+                        Log("navigation completed ok=" + e2.IsSuccess + " url=" + _view.CoreWebView2.Source);
+                        WriteState();
+                    };
+                    _view.CoreWebView2.Navigate("http://127.0.0.1:" + _port + "/");
+                    Log("webview ready");
+                    WriteState();
+                }
+                catch (Exception ex)
+                {
+                    Log("webview failed: " + ex);
+                    MessageBox.Show(
+                        "无法启动内置渲染引擎（WebView2）。\n\n" +
+                        "安装包会把运行时一起装好；如果这是手动拷贝的版本，请重新运行 AleAI 安装程序。\n\n" +
+                        ex.Message,
+                        "AleAI 文档窗口",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    _closing = true;
+                    form.Close();
+                }
+            };
+
+            // F5 手动刷新，Esc 关闭历史面板交给页面处理。
+            form.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.F5)
+                {
+                    Bump("manual");
+                    e.Handled = true;
+                }
+            };
+
+            return form;
+        }
+
+        private static string WindowTitle(string extra)
+        {
+            if (string.IsNullOrEmpty(_file))
+                return "AleAI 文档窗口";
+            string name = Path.GetFileName(_file);
+            return "AleAI 文档 — " + name;
+        }
+
+        private static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            try
+            {
+                int on = 1;
+                if (DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int)) != 0)
+                    DwmSetWindowAttribute(hwnd, 19, ref on, sizeof(int));
+            }
+            catch { }
+        }
+
+        private static void Fail(string message)
+        {
+            Log("fatal: " + message);
+            MessageBox.Show(message, "AleAI 文档窗口", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.Exit(2);
+        }
+
+        // ---------------------------------------------------------------- 状态
+
+        private static void LoadHistory()
+        {
+            try
+            {
+                string path = Path.Combine(_dataDir, "doc-history.json");
+                if (!File.Exists(path)) return;
+                var items = new JavaScriptSerializer().Deserialize<List<string>>(File.ReadAllText(path, Encoding.UTF8));
+                if (items != null)
+                {
+                    foreach (string item in items)
+                    {
+                        if (!string.IsNullOrEmpty(item) && History.Count < MaxHistory && !History.Contains(item))
+                            History.Add(item);
+                    }
+                }
+            }
+            catch (Exception ex) { Log("history load failed: " + ex.Message); }
+        }
+
+        private static void SaveHistory()
+        {
+            try
+            {
+                string path = Path.Combine(_dataDir, "doc-history.json");
+                File.WriteAllText(path, new JavaScriptSerializer().Serialize(History), new UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log("history save failed: " + ex.Message); }
+        }
+
+        private static void PushHistory(string path)
+        {
+            History.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            History.Insert(0, path);
+            while (History.Count > MaxHistory) History.RemoveAt(History.Count - 1);
+            SaveHistory();
+        }
+
+        private static void SetFile(string path, bool remember)
+        {
+            lock (StateLock)
+            {
+                _file = Path.GetFullPath(path);
+                _lastTicks = -1;
+                _lastLength = -1;
+                _rev++;
+                _lastChange = DateTime.Now.ToString("HH:mm:ss");
+                if (remember) PushHistory(_file);
+            }
+            Log("open " + _file);
+            if (_form != null && !_form.IsDisposed)
+            {
+                try
+                {
+                    _form.BeginInvoke((Action)(() =>
+                    {
+                        _form.Text = WindowTitle(null);
+                        WriteState();
+                    }));
+                }
+                catch { }
+            }
+            else
+            {
+                WriteState();
+            }
+        }
+
+        private static void Bump(string why)
+        {
+            lock (StateLock)
+            {
+                _rev++;
+                _lastChange = DateTime.Now.ToString("HH:mm:ss");
+            }
+            Log("rev bump (" + why + ") -> " + _rev);
+            WriteState();
+        }
+
+        // 每 400ms 看一次文件，变了就通知页面。比 FileSystemWatcher 可靠（后者在
+        // 编辑器的“写临时文件再改名”模式下经常丢事件）。
+        private static void WatchTick(object _)
+        {
+            if (_closing) return;
+            string path;
+            lock (StateLock) path = _file;
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists) return;
+                long ticks = info.LastWriteTimeUtc.Ticks;
+                long length = info.Length;
+                lock (StateLock)
+                {
+                    if (ticks != _lastTicks || length != _lastLength)
+                    {
+                        _lastTicks = ticks;
+                        _lastLength = length;
+                        _rev++;
+                        _lastChange = DateTime.Now.ToString("HH:mm:ss");
+                        Log("file changed -> rev " + _rev + " len " + length);
+                        WriteState();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void WriteState()
+        {
+            try
+            {
+                var data = new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "app", "AleAIDoc" },
+                    { "version", AppVersion },
+                    { "pid", System.Diagnostics.Process.GetCurrentProcess().Id },
+                    { "port", _port },
+                    { "hwnd", _hwnd.ToInt64() },
+                    { "hwnd_hex", _hwnd == IntPtr.Zero ? "" : _hwnd.ToString("X") },
+                    { "file", _file },
+                    { "name", string.IsNullOrEmpty(_file) ? "" : Path.GetFileName(_file) },
+                    { "rev", _rev },
+                    { "webview_ready", _webReady },
+                    { "updated", _lastChange },
+                    { "api_only", _apiOnly },
+                    { "window_title", string.IsNullOrEmpty(_file) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(_file) },
+                };
+                string tmp = _statePath + ".tmp";
+                File.WriteAllText(tmp, new JavaScriptSerializer().Serialize(data), new UTF8Encoding(false));
+                if (File.Exists(_statePath)) File.Delete(_statePath);
+                File.Move(tmp, _statePath);
+            }
+            catch (Exception ex) { Log("state write failed: " + ex.Message); }
+        }
+
+        private static string RunningPort()
+        {
+            try
+            {
+                if (!File.Exists(_statePath)) return null;
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(_statePath, Encoding.UTF8));
+                if (data == null || !data.ContainsKey("port")) return null;
+                string port = Convert.ToString(data["port"]);
+                string pid = Convert.ToString(data["pid"]);
+                int pidValue;
+                if (int.TryParse(pid, out pidValue))
+                {
+                    try { System.Diagnostics.Process.GetProcessById(pidValue); }
+                    catch { return null; }
+                }
+                string reply = GetText("http://127.0.0.1:" + port + "/api/ping", 1200);
+                return reply.Contains("\"AleAIDoc\"") ? port : null;
+            }
+            catch { return null; }
+        }
+
+        // ---------------------------------------------------------------- 接口
+
+        private static Response HandleRequest(Request req)
+        {
+            string path = req.Path;
+
+            if (path == "/api/ping")
+            {
+                return Json(new Dictionary<string, object>
+                {
+                    { "ok", true }, { "app", "AleAIDoc" }, { "version", AppVersion },
+                    { "pid", System.Diagnostics.Process.GetCurrentProcess().Id }, { "port", _port },
+                });
+            }
+
+            if (path == "/api/state")
+                return Json(StatePayload());
+
+            if (path == "/api/diag")
+                return Diag();
+
+            if (path == "/api/screenshot")
+                return Screenshot();
+
+            if (path == "/api/history")
+            {
+                var items = new List<object>();
+                foreach (string item in History.ToArray())
+                {
+                    bool exists = false;
+                    string mtime = "";
+                    try
+                    {
+                        var info = new FileInfo(item);
+                        exists = info.Exists;
+                        if (exists) mtime = info.LastWriteTime.ToString("yyyy-MM-dd HH:mm");
+                    }
+                    catch { }
+                    items.Add(new Dictionary<string, object>
+                    {
+                        { "path", item }, { "name", Path.GetFileName(item) },
+                        { "exists", exists }, { "mtime", mtime },
+                        { "current", string.Equals(item, _file, StringComparison.OrdinalIgnoreCase) },
+                    });
+                }
+                return Json(new Dictionary<string, object> { { "ok", true }, { "history", items } });
+            }
+
+            if (path == "/api/doc")
+                return Doc(req);
+
+            if (path == "/api/open")
+            {
+                string target = BodyString(req, "path");
+                if (string.IsNullOrEmpty(target)) return Error(400, "缺少 path");
+                if (!File.Exists(target)) return Error(404, "文件不存在：" + target);
+                SetFile(target, true);
+                return Json(StatePayload());
+            }
+
+            if (path == "/api/close")
+            {
+                Log("close requested by api");
+                _closing = true;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    Thread.Sleep(200);
+                    try
+                    {
+                        if (_form != null && !_form.IsDisposed) _form.BeginInvoke((Action)(() => _form.Close()));
+                        else Environment.Exit(0);
+                    }
+                    catch { Environment.Exit(0); }
+                });
+                return Json(new Dictionary<string, object> { { "ok", true }, { "closing", true } });
+            }
+
+            if (path == "/" || path == "/index.html")
+                return StaticFile("index.html");
+
+            if (path.StartsWith("/vendor/") || path.EndsWith(".js") || path.EndsWith(".css") ||
+                path.EndsWith(".woff2") || path.EndsWith(".png") || path.EndsWith(".svg"))
+                return StaticFile(path.TrimStart('/'));
+
+            return Error(404, "未知路径 " + path);
+        }
+
+        // 只读体检：页面自己数一遍渲染出了什么，助手据此确认“真的渲染出来了”，
+        // 而不是靠猜。脚本是固定的，不接受外部传入，避免变成一个后门。
+        private const string DiagScript =
+            "(function(){" +
+            "var q=function(s){return document.querySelectorAll(s).length};" +
+            "var heads=[];" +
+            "document.querySelectorAll('#doc h1,#doc h2,#doc h3,#doc h4,#doc h5,#doc h6').forEach(function(h,i){" +            "if(i<40)heads.push(h.tagName+':'+h.textContent.trim().slice(0,80));});" +
+            "return JSON.stringify({" +
+            "katex:q('.katex'),displayMath:q('.katex-display')," +
+            "codeBlocks:q('pre code'),highlighted:q('pre code .hljs-keyword,pre code .hljs-string,pre code .hljs-title,pre code .hljs-comment')," +
+            "tables:q('table'),headings:heads,links:q('a'),images:q('img'),lists:q('li')," +
+            "textLength:(document.body.innerText||'').length," +
+            "scrollHeight:document.body.scrollHeight," +
+            "title:document.getElementById('title').textContent," +
+            "status:document.getElementById('status').textContent" +
+            "});})()";
+
+        private static Response Diag()
+        {
+            if (_apiOnly) return Error(409, "当前是无窗口模式");
+            if (!_webReady || _view == null) return Error(409, "窗口还没准备好");
+
+            string raw = null;
+            Exception failure = null;
+            var pending = new System.Threading.Tasks.TaskCompletionSource<string>();
+
+            // 注意：不能在 UI 线程上 Wait —— 脚本的回调也排在 UI 线程上，会死锁。
+            _form.BeginInvoke((Action)(() =>
+            {
+                try
+                {
+                    var task = _view.CoreWebView2.ExecuteScriptAsync(DiagScript);
+                    task.ContinueWith(t =>
+                    {
+                        if (t.IsFaulted)
+                            pending.TrySetException(t.Exception != null ? t.Exception.GetBaseException() : new Exception("脚本失败"));
+                        else
+                            pending.TrySetResult(t.Result);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    pending.TrySetException(ex);
+                }
+            }));
+
+            try
+            {
+                if (!pending.Task.Wait(4000)) return Error(504, "页面脚本超时");
+                raw = pending.Task.Result;
+            }
+            catch (Exception ex)
+            {
+                failure = ex.GetBaseException();
+            }
+
+            if (failure != null) return Error(500, failure.Message);
+            if (raw == null) return Error(504, "页面没有回应");
+
+            try
+            {
+                // ExecuteScriptAsync 会把结果再包一层 JSON 字符串。
+                string payload = new JavaScriptSerializer().Deserialize<string>(raw);
+                return new Response
+                {
+                    Status = 200,
+                    ContentType = "application/json; charset=utf-8",
+                    Body = Encoding.UTF8.GetBytes(payload ?? "{}"),
+                    CacheControl = "no-store",
+                };
+            }
+            catch (Exception ex)
+            {
+                return Error(500, "解析体检结果失败：" + ex.Message);
+            }
+        }
+
+        // 把窗口里“看到的东西”直接导成 PNG。比抓屏稳：不受遮挡、缩放和焦点影响。
+        private static Response Screenshot()
+        {
+            if (_apiOnly) return Error(409, "当前是无窗口模式");
+            if (!_webReady || _view == null) return Error(409, "窗口还没准备好");
+
+            var pending = new System.Threading.Tasks.TaskCompletionSource<byte[]>();
+            _form.BeginInvoke((Action)(() =>
+            {
+                try
+                {
+                    var buffer = new MemoryStream();
+                    var task = _view.CoreWebView2.CapturePreviewAsync(
+                        CoreWebView2CapturePreviewImageFormat.Png, buffer);
+                    task.ContinueWith(t =>
+                    {
+                        try
+                        {
+                            if (t.IsFaulted)
+                                pending.TrySetException(t.Exception != null ? t.Exception.GetBaseException() : new Exception("截图失败"));
+                            else
+                                pending.TrySetResult(buffer.ToArray());
+                        }
+                        catch (Exception ex) { pending.TrySetException(ex); }
+                        finally { try { buffer.Dispose(); } catch { } }
+                    });
+                }
+                catch (Exception ex) { pending.TrySetException(ex); }
+            }));
+
+            try
+            {
+                if (!pending.Task.Wait(6000)) return Error(504, "截图超时");
+                return new Response
+                {
+                    Status = 200,
+                    ContentType = "image/png",
+                    Body = pending.Task.Result,
+                    CacheControl = "no-store",
+                };
+            }
+            catch (Exception ex)
+            {
+                return Error(500, "截图失败：" + ex.GetBaseException().Message);
+            }
+        }
+
+        private static Response Doc(Request req)
+        {
+            string path;
+            long rev;
+            lock (StateLock) { path = _file; rev = _rev; }
+
+            string etag = "\"" + rev + "\"";
+            string ifNone = req.Header("If-None-Match");
+            if (ifNone != null && ifNone.Trim() == etag)
+            {
+                var notModified = new Response { Status = 304, ContentType = "application/json" };
+                notModified.Headers["ETag"] = etag;
+                return notModified;
+            }
+
+            var payload = new Dictionary<string, object>
+            {
+                { "ok", true }, { "file", path },
+                { "name", string.IsNullOrEmpty(path) ? "" : Path.GetFileName(path) },
+                { "rev", rev }, { "updated", _lastChange },
+            };
+
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                payload["markdown"] = "";
+                payload["missing"] = true;
+            }
+            else
+            {
+                string text;
+                bool truncated;
+                long mtime;
+                ReadText(path, out text, out truncated, out mtime);
+                payload["markdown"] = text;
+                payload["truncated"] = truncated;
+                payload["mtime"] = mtime;
+                payload["mtime_text"] = DateTimeOffset.FromUnixTimeMilliseconds(mtime).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss");
+            }
+
+            var response = Json(payload);
+            response.Headers["ETag"] = etag;
+            response.Headers["Cache-Control"] = "no-store";
+            return response;
+        }
+
+        private static void ReadText(string path, out string text, out bool truncated, out long mtimeMs)
+        {
+            truncated = false;
+            var info = new FileInfo(path);
+            mtimeMs = (long)(info.LastWriteTimeUtc - new DateTime(1970, 1, 1)).TotalMilliseconds;
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes.LongLength > MaxDocBytes)
+            {
+                Array.Resize(ref bytes, (int)MaxDocBytes);
+                truncated = true;
+            }
+            text = Decode(bytes);
+        }
+
+        private static string Decode(byte[] bytes)
+        {
+            int start = 0;
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) start = 3;
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes, start, bytes.Length - start);
+            }
+            catch
+            {
+                try
+                {
+                    return Encoding.GetEncoding("gb18030").GetString(bytes, start, bytes.Length - start);
+                }
+                catch
+                {
+                    return Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
+                }
+            }
+        }
+
+        private static Dictionary<string, object> StatePayload()
+        {
+            string path;
+            long rev;
+            lock (StateLock) { path = _file; rev = _rev; }
+            var history = new List<string>(History);
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "file", path },
+                { "name", string.IsNullOrEmpty(path) ? "" : Path.GetFileName(path) },
+                { "rev", rev }, { "updated", _lastChange },
+                { "hwnd", _hwnd.ToInt64() },
+                { "hwnd_hex", _hwnd == IntPtr.Zero ? "" : _hwnd.ToString("X") },
+                { "pid", System.Diagnostics.Process.GetCurrentProcess().Id },
+                { "port", _port }, { "webview_ready", _webReady },
+                { "history", history },
+                { "window_title", string.IsNullOrEmpty(path) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(path) },
+            };
+        }
+
+        private static Response StaticFile(string relative)
+        {
+            try
+            {
+                relative = relative.Replace('/', Path.DirectorySeparatorChar);
+                string full = Path.GetFullPath(Path.Combine(_webDir, relative));
+                if (!full.StartsWith(Path.GetFullPath(_webDir), StringComparison.OrdinalIgnoreCase))
+                    return Error(403, "forbidden");
+                if (!File.Exists(full)) return Error(404, "missing " + relative);
+                return new Response
+                {
+                    Status = 200,
+                    ContentType = Mime(Path.GetExtension(full)),
+                    Body = File.ReadAllBytes(full),
+                    CacheControl = "no-store",
+                };
+            }
+            catch (Exception ex)
+            {
+                return Error(500, ex.Message);
+            }
+        }
+
+        private static string Mime(string ext)
+        {
+            switch (ext.ToLowerInvariant())
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".js": return "application/javascript; charset=utf-8";
+                case ".css": return "text/css; charset=utf-8";
+                case ".woff2": return "font/woff2";
+                case ".woff": return "font/woff";
+                case ".ttf": return "font/ttf";
+                case ".png": return "image/png";
+                case ".svg": return "image/svg+xml";
+                case ".json": return "application/json; charset=utf-8";
+                default: return "application/octet-stream";
+            }
+        }
+
+        private static Response Json(object payload)
+        {
+            return new Response
+            {
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(payload)),
+                CacheControl = "no-store",
+            };
+        }
+
+        private static Response Error(int status, string message)
+        {
+            var response = Json(new Dictionary<string, object> { { "ok", false }, { "error", message } });
+            response.Status = status;
+            return response;
+        }
+
+        private static string BodyString(Request req, string key)
+        {
+            if (req.Body == null || req.Body.Length == 0) return null;
+            try
+            {
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    Encoding.UTF8.GetString(req.Body));
+                if (data != null && data.ContainsKey(key) && data[key] != null)
+                    return Convert.ToString(data[key]);
+            }
+            catch { }
+            return null;
+        }
+
+        private static string GetText(string url, int timeoutMs)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(url);
+            request.Timeout = timeoutMs;
+            request.Proxy = null;
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                return reader.ReadToEnd();
+        }
+
+        private static string PostJson(string url, string json, int timeoutMs)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = "POST";
+            request.ContentType = "application/json; charset=utf-8";
+            request.Timeout = timeoutMs;
+            request.Proxy = null;
+            byte[] body = Encoding.UTF8.GetBytes(json);
+            request.ContentLength = body.Length;
+            using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                return reader.ReadToEnd();
+        }
+
+        private static string Js(string value)
+        {
+            return new JavaScriptSerializer().Serialize(value);
+        }
+
+        private static void Log(string message)
+        {
+            try
+            {
+                lock (LogLock)
+                {
+                    File.AppendAllText(_logPath,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine,
+                        new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+    }
+}

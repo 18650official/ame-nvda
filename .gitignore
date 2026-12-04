@@ -17,3 +17,6 @@ installer/AleAI-Setup.exe
 installer/build/
 installer/*.sed
 installer/*.log
+
+# 文档渲染窗口：源码、界面资源和 WebView2 SDK 进仓库，编译产物不进
+viewer/dist/

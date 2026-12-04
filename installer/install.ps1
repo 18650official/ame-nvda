@@ -929,6 +929,13 @@ function New-AleInstallPlan {
     }
     $addonsDir = Join-Path $appData 'nvda\addons'
     $addonTarget = Join-Path $addonsDir 'aleAI'
+    $viewerDir = Join-Path $configDir 'viewer'
+    $viewerZip = Join-Path $PayloadRoot 'viewer.zip'
+    $webviewInstaller = Join-Path $PayloadRoot 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+    if ($script:OfflineDir) {
+        $viewerZip = Join-Path $script:OfflineDir 'viewer.zip'
+        $webviewInstaller = Join-Path $script:OfflineDir 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+    }
 
     return @{
         PayloadRoot = $PayloadRoot
@@ -948,6 +955,10 @@ function New-AleInstallPlan {
         AddonsDir = $addonsDir
         AddonTarget = $addonTarget
         AddonSource = $Addon
+        ViewerDir = $viewerDir
+        ViewerExe = (Join-Path $viewerDir 'AleAIDoc.exe')
+        ViewerZip = $viewerZip
+        WebView2Installer = $webviewInstaller
         ConfigPath = (Join-Path $configDir 'config.json')
         ConsentPath = (Join-Path $configDir 'consent.json')
         KeyPath = (Join-Path $userHome '.ale-ai\key.txt')
@@ -1029,8 +1040,132 @@ function Install-AleOfflineBundle {
     Add-AleProgress $Sync ($Start + $Weight) '语音服务已复制（离线）'
 }
 
-function Test-AleWheelsInstalled {
-    param([string]$VendorDir)
+# ---------------------------------------------------------------------------
+# 文档渲染窗口（viewer/AleAIDoc.exe）
+# WebView2 是微软随 Edge 一起分发的运行时；系统里没有就装安装包带的离线版本。
+# ---------------------------------------------------------------------------
+
+$script:WebView2ProductId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+# 微软官方的 WebView2 常青版离线安装器（fwlink 永远指向当前稳定版）。
+$script:WebView2InstallerUrl = 'https://go.microsoft.com/fwlink/?linkid=2124701'
+
+function Get-AleWebView2Version {
+    foreach ($root in @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients',
+            'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients')) {
+        $path = Join-Path $root $script:WebView2ProductId
+        try {
+            if (Test-Path -LiteralPath $path) {
+                $item = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
+                if ($item -and $item.pv) { return [string]$item.pv }
+            }
+        } catch { }
+    }
+    return ''
+}
+
+function Stop-AleViewer {
+    # 关掉正在跑的渲染窗口，避免文件被占用、旧版本继续显示。
+    $count = 0
+    try {
+        Get-Process -Name 'AleAIDoc' -ErrorAction SilentlyContinue | ForEach-Object {
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            $count = $count + 1
+        }
+    } catch { }
+    return $count
+}
+
+function Install-AleWebView2 {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    $version = Get-AleWebView2Version
+    if ($version) {
+        Add-AleLog $Sync ('  文档渲染引擎 WebView2 已存在：{0}' -f $version)
+        return $version
+    }
+    Add-AleStatus $Sync '步骤 f：安装文档渲染引擎'
+
+    $installer = $Plan.WebView2Installer
+    if (-not (Test-Path -LiteralPath $installer -PathType Leaf) -and -not $script:OfflineDir) {
+        # 在线安装：临时下载微软官方安装器；离线包则直接用包里带的那份。
+        $installer = Join-Path $Plan.ConfigDir 'downloads\MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+        try {
+            Add-AleLog $Sync '  系统没有 WebView2，正在下载微软官方运行时安装器。'
+            Invoke-AleDownload -Url $script:WebView2InstallerUrl -Destination $installer `
+                -Label 'WebView2 运行时' -Sync $Sync -BasePercent $Start -Weight $Weight `
+                -Attempts 2 -MinBytes 50MB
+        } catch {
+            Add-AleLog $Sync ('  警告：下载 WebView2 失败：{0}' -f $_.Exception.Message)
+            return ''
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+        Add-AleLog $Sync '  警告：系统没有 WebView2 运行时，安装包也没有带离线安装文件；文档渲染窗口暂时打不开。'
+        return ''
+    }
+
+    # 只认微软签名的安装器：这东西要以当前用户身份跑，来路必须干净。
+    $signature = Get-AuthenticodeSignature -LiteralPath $installer
+    if (-not $signature -or $signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+        $state = '未知'
+        if ($signature) { $state = [string]$signature.Status }
+        Add-AleLog $Sync ('  警告：WebView2 安装器签名不可信（{0}），已跳过安装。' -f $state)
+        return ''
+    }
+
+    Add-AleLog $Sync ('  正在静默安装 WebView2 运行时：{0}' -f $installer)
+    try {
+        $process = Start-Process -FilePath $installer -ArgumentList '/silent', '/install' -PassThru -ErrorAction Stop
+        if (-not $process.WaitForExit(900000)) {
+            try { $process.Kill() } catch { }
+            Add-AleLog $Sync '  警告：WebView2 安装超过 15 分钟，已结束该进程。'
+        } else {
+            Add-AleLog $Sync ('  WebView2 安装器退出码：{0}' -f $process.ExitCode)
+        }
+    } catch {
+        Add-AleLog $Sync ('  警告：WebView2 安装失败：{0}' -f $_.Exception.Message)
+    }
+    $version = Get-AleWebView2Version
+    if ($version) {
+        Add-AleLog $Sync ('  WebView2 已就绪：{0}' -f $version)
+    } else {
+        Add-AleLog $Sync '  警告：装完仍然没有检测到 WebView2，文档渲染窗口会在打开时提示重新安装。'
+    }
+    return $version
+}
+
+function Install-AleViewer {
+    param($Plan, $Sync, [double]$Start, [double]$Weight)
+    Add-AleStatus $Sync '步骤 f：安装文档渲染窗口'
+    $stopped = Stop-AleViewer -ConfigDir $Plan.ConfigDir
+    if ($stopped -gt 0) {
+        Add-AleLog $Sync ('  已关闭正在运行的渲染窗口：{0} 个' -f $stopped)
+        Start-Sleep -Milliseconds 400
+    }
+    if (-not (Test-Path -LiteralPath $Plan.ViewerZip -PathType Leaf)) {
+        Add-AleLog $Sync ('  警告：没有找到 {0}，跳过文档渲染窗口。' -f $Plan.ViewerZip)
+        Add-AleProgress $Sync ($Start + $Weight) '文档渲染窗口已跳过（缺少文件）'
+        return
+    }
+    if (Test-Path -LiteralPath $Plan.ViewerDir) {
+        Remove-Item -LiteralPath $Plan.ViewerDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Path $Plan.ViewerDir -Force | Out-Null
+    Expand-AleZip -Path $Plan.ViewerZip -Destination $Plan.ViewerDir -Sync $Sync
+    if (-not (Test-Path -LiteralPath $Plan.ViewerExe -PathType Leaf)) {
+        throw ('文档渲染窗口解压后缺少 AleAIDoc.exe：{0}' -f $Plan.ViewerDir)
+    }
+    $size = (Get-ChildItem -LiteralPath $Plan.ViewerDir -Recurse -File -ErrorAction SilentlyContinue |
+        Measure-Object Length -Sum).Sum
+    Add-AleLog $Sync ('  文档渲染窗口已安装：{0}（{1}）' -f $Plan.ViewerDir, (Format-AleSize $size))
+    [void](Install-AleWebView2 -Plan $Plan -Sync $Sync -Start $Start -Weight ($Weight / 2))
+    Add-AleProgress $Sync ($Start + $Weight) '文档渲染窗口已安装'
+}
+
+function Test-AleWheelsInstalled {    param([string]$VendorDir)
     foreach ($marker in @(
             (Join-Path $VendorDir 'sherpa_onnx\__init__.py'),
             (Join-Path $VendorDir 'pyaudio\__init__.py'),
@@ -1605,11 +1740,12 @@ function Invoke-AleInstall {
             Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
             Install-AleServer -Plan $Options -Sync $Sync -Start 85 -Weight 2
         }
-        Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 6
-        Update-AleConfig -Plan $Options -Sync $Sync -Start 93 -Weight 2
-        Write-AleConsent -Plan $Options -Sync $Sync -Start 95 -Weight 2
-        Save-AleApiKey -Plan $Options -Sync $Sync -Start 97 -Weight 1
-        Test-AleVoiceService -Plan $Options -Sync $Sync -Start 98 -Weight 2
+        Install-AleAddon -Plan $Options -Sync $Sync -Start 87 -Weight 5
+        Install-AleViewer -Plan $Options -Sync $Sync -Start 92 -Weight 3
+        Update-AleConfig -Plan $Options -Sync $Sync -Start 95 -Weight 2
+        Write-AleConsent -Plan $Options -Sync $Sync -Start 97 -Weight 1
+        Save-AleApiKey -Plan $Options -Sync $Sync -Start 98 -Weight 1
+        Test-AleVoiceService -Plan $Options -Sync $Sync -Start 99 -Weight 1
         Write-AleUninstaller -Plan $Options -Sync $Sync
 
         Add-AleStatus $Sync '安装完成'

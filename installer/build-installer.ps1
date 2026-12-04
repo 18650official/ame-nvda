@@ -314,6 +314,30 @@ function Invoke-Build {
     if (-not (Test-Path -LiteralPath (Join-Path $script:StageDir 'LICENSE.txt'))) {
         throw '暂存 LICENSE.txt 失败。'
     }
+
+    # 文档渲染窗口：IExpress 只支持平铺的文件，所以整份打成一个 zip 再解压。
+    $viewerDist = Join-Path $script:RepoRoot 'viewer\dist'
+    if (-not (Test-Path -LiteralPath (Join-Path $viewerDist 'AleAIDoc.exe') -PathType Leaf)) {
+        Write-Step '没有找到 viewer\dist\AleAIDoc.exe，先编译文档渲染窗口...'
+        & (Join-Path $script:RepoRoot 'viewer\build-viewer.ps1')
+        if (-not (Test-Path -LiteralPath (Join-Path $viewerDist 'AleAIDoc.exe') -PathType Leaf)) {
+            throw ('文档渲染窗口编译失败：{0}' -f $viewerDist)
+        }
+    }
+    $stageViewerZip = Join-Path $script:StageDir 'viewer.zip'
+    if (Test-Path -LiteralPath $stageViewerZip) { Remove-Item -LiteralPath $stageViewerZip -Force }
+    Compress-Archive -Path (Join-Path $viewerDist '*') -DestinationPath $stageViewerZip -CompressionLevel Optimal -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $viewerZipInfo = [System.IO.Compression.ZipFile]::OpenRead($stageViewerZip)
+    try {
+        $viewerNames = @($viewerZipInfo.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+    } finally {
+        $viewerZipInfo.Dispose()
+    }
+    if ($viewerNames -notcontains 'AleAIDoc.exe') {
+        throw ('viewer.zip 里没有 AleAIDoc.exe：{0}' -f $stageViewerZip)
+    }
+    Write-Step ('已暂存文档渲染窗口：viewer.zip（{0} 个条目）' -f $viewerNames.Count)
     Copy-Item -LiteralPath $script:ServerFile -Destination (Join-Path $script:StageDir 'server.py') -Force
     Write-Step ('已暂存 server.py：{0}' -f $script:ServerFile)
     foreach ($module in $script:ServerModules) {
@@ -334,6 +358,7 @@ function Invoke-Build {
         [void]$files.Add(@{ Name = $name; Path = (Join-Path $script:StageDir $name) })
     }
     [void]$files.Add(@{ Name = 'LICENSE.txt'; Path = (Join-Path $script:StageDir 'LICENSE.txt') })
+    [void]$files.Add(@{ Name = 'viewer.zip'; Path = $stageViewerZip })
     if ($haveIcon) {
         [void]$files.Add(@{ Name = 'aleai.ico'; Path = $stageIcon })
     }

@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 import actions
@@ -648,6 +649,56 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"ms": {"type": "integer", "minimum": 50, "maximum": 5000}},
                 "required": ["ms"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_document",
+            "description": (
+                "在本地文档窗口里实时渲染一个 Markdown 文件（.md/.txt）。"
+                "file 可以只给文件名或片段，会自动在桌面、文档、下载里找到它；"
+                "窗口会一直跟着文件变化，写完文件不需要重复调用。"
+                "action=open 打开/切换文件，status 查当前文件和句柄，"
+                "history 列最近渲染过的 10 个文件，screenshot 返回窗口画面，close 关窗口。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径或文件名片段"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "status", "history", "screenshot", "close"],
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_document",
+            "description": (
+                "往当前渲染的 Markdown 文件里写内容，窗口会自动刷新。"
+                "mode=append 追加到末尾（默认）；replace 整个覆盖；prepend 插到最前；"
+                "heading 配合 heading 参数写进某个标题所在的小节，"
+                "where=section_end 写在该节末尾（默认），where=after 紧跟标题行之后。"
+                "不传 file 就写当前窗口正在显示的文件。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要写入的 Markdown"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["append", "prepend", "replace", "heading"],
+                    },
+                    "heading": {"type": "string", "description": "mode=heading 时的目标标题"},
+                    "where": {"type": "string", "enum": ["section_end", "after"]},
+                    "file": {"type": "string", "description": "不传就用当前文件"},
+                },
+                "required": ["text"],
             },
         },
     },
@@ -1799,3 +1850,145 @@ class ToolRunner:
         query = str(args.get("query", ""))
         hits = self.plugin.context.search_archive(query, limit=6)
         return {"count": len(hits), "hits": hits}
+
+    # ---------- 文档渲染 ----------
+
+    def _viewer(self):
+        import document_viewer
+
+        config = self.plugin.settings.data.get("document", {}) or {}
+        exe = str(config.get("viewer_exe", "") or "")
+        return document_viewer, document_viewer.Viewer(exe)
+
+    def _known_documents(self, viewer, module) -> list[str]:
+        known: list[str] = []
+        state = viewer.state() or {}
+        if state.get("file"):
+            known.append(str(state["file"]))
+        try:
+            known += [str(item.get("path", "")) for item in viewer.history()]
+        except Exception:
+            pass
+        return [item for item in known if item]
+
+    @staticmethod
+    def _viewer_summary(state: dict) -> dict:
+        return {
+            "running": True,
+            "file": state.get("file", ""),
+            "name": state.get("name", ""),
+            "rev": state.get("rev"),
+            "hwnd": state.get("hwnd"),
+            "hwnd_hex": state.get("hwnd_hex", ""),
+            "pid": state.get("pid"),
+            "window_title": state.get("window_title", ""),
+            "updated": state.get("updated", ""),
+        }
+
+    def tool_render_document(self, args: dict[str, Any]) -> Any:
+        module, viewer = self._viewer()
+        action = str(args.get("action") or "open").strip().lower()
+        reference = str(args.get("file") or "").strip()
+
+        if action in ("status", "state"):
+            state = viewer.state()
+            if not state:
+                return {"running": False, "note": "渲染窗口没有打开"}
+            summary = self._viewer_summary(state)
+            summary["history"] = [item.get("path", "") for item in viewer.history()][:10]
+            return summary
+
+        if action == "history":
+            return {"history": viewer.history()}
+
+        if action == "close":
+            return viewer.close()
+
+        if action == "screenshot":
+            state = viewer.ensure()
+            png = viewer.screenshot()
+            payload = {
+                "ok": True,
+                "file": state.get("file", ""),
+                "rev": state.get("rev"),
+                "bytes": len(png),
+            }
+            return _json(payload), png
+
+        if not reference:
+            state = viewer.state()
+            if not state:
+                raise RuntimeError("没有给出要渲染的文件，窗口也还没打开")
+            return self._viewer_summary(state)
+
+        known = self._known_documents(viewer, module)
+        path, candidates = module.resolve_document(reference, known)
+        if not path:
+            if candidates:
+                raise RuntimeError(
+                    "找到好几个可能是它的文件，请给更具体的名字：" + "；".join(candidates[:6])
+                )
+            raise RuntimeError(f"没有找到「{reference}」。可以给完整路径，或者先 search_files。")
+        if not Path(path).is_file():
+            raise RuntimeError(f"文件不存在：{path}")
+
+        state = viewer.ensure(path)
+        summary = self._viewer_summary(state)
+        summary["note"] = (
+            f"已在渲染窗口打开 {summary['name']}，窗口会一直跟随文件变化。"
+            f"窗口句柄 {summary['hwnd_hex']}，标题「{summary['window_title']}」。"
+        )
+        return summary
+
+    def tool_write_document(self, args: dict[str, Any]) -> Any:
+        module, viewer = self._viewer()
+        text = str(args.get("text") or "")
+        if not text.strip():
+            raise RuntimeError("没有内容可写")
+
+        mode = str(args.get("mode") or "append").strip().lower()
+        heading = str(args.get("heading") or "").strip()
+        where = str(args.get("where") or "section_end").strip().lower()
+        reference = str(args.get("file") or "").strip()
+
+        state = viewer.state() or {}
+        target = str(state.get("file") or "")
+
+        if reference:
+            known = self._known_documents(viewer, module)
+            path, candidates = module.resolve_document(reference, known)
+            if not path:
+                if candidates:
+                    raise RuntimeError(
+                        "找到好几个可能是它的文件，请给更具体的名字："
+                        + "；".join(candidates[:6])
+                    )
+                raise RuntimeError(f"没有找到「{reference}」")
+            target = path
+
+        if not target:
+            raise RuntimeError(
+                "现在没有正在渲染的文件。先用 render_document 打开一个，"
+                "或者给 write_document 传 file。"
+            )
+
+        before_rev = state.get("rev")
+        info = module.write_document(target, text, mode=mode, heading=heading, where=where)
+
+        refreshed = False
+        if state.get("port"):
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                latest = viewer.state() or {}
+                if latest.get("rev") != before_rev:
+                    info["rev"] = latest.get("rev")
+                    refreshed = True
+                    break
+        info["rendered"] = refreshed
+        info["note"] = (
+            "已写入并刷新渲染窗口。"
+            if refreshed
+            else "已写入文件；窗口会在半秒内自动刷新。"
+        )
+        return info

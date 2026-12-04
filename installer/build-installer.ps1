@@ -42,7 +42,8 @@ $script:LicenseFile = Join-Path $script:InstallerDir 'LICENSE.txt'
 $script:ServerFile = Join-Path $script:RepoRoot 'stt\server.py'
 $script:ServerModules = @(
     (Join-Path $script:RepoRoot 'stt\image_ops.py'),
-    (Join-Path $script:RepoRoot 'stt\ocr.py')
+    (Join-Path $script:RepoRoot 'stt\ocr.py'),
+    (Join-Path $script:RepoRoot 'stt\docmd.py')
 )
 $script:IExpressPath = Join-Path $env:SystemRoot 'System32\iexpress.exe'
 $script:CreatedBuildDir = $false

@@ -84,7 +84,62 @@
 
 **测试**：新增缩放钳制、音量脚本用例，全量 97 passed / 1 skipped（GUI 用例需 `ALEAI_TEST_GUI=1`）。
 
-### 0.1.17 修补（第二轮：渲染器对外开放接口，音量改走界面）
+### 0.1.17 修补（Office 文档分段转 Markdown）
+
+**转换核心用 anydoc**（`firecrawl-anydoc`，Rust 写的预编译 wheel，本机 Office 不需要装）。
+`stt/docmd.py` 负责把文档模型重新排成 Markdown，并按“页”切开：
+
+- 一页 ≈ 1200 字符（`page_chars` 可调），在块边界切，表格、代码块、列表不会被劈开；
+- pptx 的幻灯片、xlsx 的工作表都会落成 `## 标题`，一份 10 张幻灯片的 pptx ≈ 10 页；
+- 转换结果缓存在 `%APPDATA%\nvda\ale-ai\doc-buffer\<名字>-<hash>\pages.json`，
+  源文件的 mtime/size 变了或 `CACHE_VERSION` 变了才重转；重读缓存是毫秒级。
+
+**图片按需求“无条件留图”**：解出来的图写进同一缓冲区的 `images\`，文件名是内容哈希
+（`sha1[:16] + 扩展名`），md 里只放相对路径 `images/xxx.png`；目录上限 500 张，超了按
+修改时间淘汰最旧的。渲染器新增“文档目录取文件”的路由（`/images/...`），只允许取当前
+md 所在目录下的文件，挡住 `../`。
+
+**只有“纯公式”或“很短的纯文本”才 OCR 转文字**，其余一律留图：
+
+- 先看形状：高 ≤ 120 px、宽 ≥ 高、面积 ≤ 50 万像素，才进入 OCR（手机截图、照片、
+  统计图在第 0 步就被排除——不筛的话一份带 28 张截图的 docx 要跑 3 分钟，筛完 4 秒）；
+- 再看内容：OCR 文本 ≤ 24 字、单行、且像公式（含 `= + × ÷ ∫ √ ^ _` 之类）→ 输出
+  `$...$`；≤ 16 字且图很扁 → 输出纯文本；其余保留为图片；
+- 另外有总预算：一份文档最多 OCR 12 张图、最多 20 秒，超了剩下的全留图。
+
+**助手侧工具 `convert_document`**：`file` 可以是文件名片段（复用文档查找），
+第一次调用自动建缓冲区、转换、打开渲染窗口，写入 `start_page..end_page`（默认两页，
+返回 `next_page`），之后按 `next_page` 续写，窗口跟着刷新；`probe=true` 只报总页数。
+提示词 82-84、技能表 `office_render` 都已写上。
+
+安装脚本把 `stt/docmd.py` 列进了要复制的模块（在线/离线两条路都覆盖）。
+
+### 0.1.17 修补（渲染器对外开放接口，音量改走界面）
+
+**渲染器不再是“只能截图看”的窗口。** 它在自己的进程里暴露一组问答接口
+（`POST /api/view`，页面里的 `window.aleDocCall` 实现），助手直接调，不注入按键：
+
+| 动作 | 返回 / 作用 |
+| --- | --- |
+| `position` | 阅读位置百分比、第几页/共几页、当前标题与级别、标题总数、缩放、滚动像素 |
+| `outline` | 目录树：层级、标题、所在百分比 |
+| `text` `scope=page` | 当前这一屏的正文（公式给 TeX） |
+| `text` `scope=section` | 当前标题这一节 |
+| `text` `scope=all` | 整篇 |
+| `scroll` | `to=top/bottom/percent/page/heading/delta`，可直接跳到某个标题 |
+
+插件侧工具 `document_view`（action=position/outline/text/scroll）把这些原样暴露给模型。
+`capture_scene` 截到渲染器时也会附带 `document_position`。
+页内判定：当前标题取“视口上方十分之一处”所在的最近标题；页码按百分比在总页数上取整，
+到底时稳定显示最后一页。
+
+**音量：先界面，后接口。** 上一轮 `control_volume` 是可靠的，但用户希望助手像人一样操作。
+提示词第 80/81 条改成阶梯：先 `Win+B` 托盘或 `Win+A` 快速设置，鼠标点中音量滑块、方向键加减，
+最多两次，每次都用 `control_volume(get)` 复核；没变才用 `control_volume(set)`。
+并且明确：判断音量只信工具返回值，屏幕状态栏上的数字可能是 token 用量，不许拿它当音量。
+`windows-shortcuts.json` 与技能表也补了 Win+B / Win+A / 托盘扬声器的路径。
+
+
 
 **渲染器不再是“只能截图看”的窗口。** 它在自己的进程里暴露一组问答接口
 （`POST /api/view`，页面里的 `window.aleDocCall` 实现），助手直接调，不注入按键：

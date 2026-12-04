@@ -617,11 +617,49 @@ namespace AleAIDoc
             if (path == "/" || path == "/index.html")
                 return StaticFile("index.html");
 
-            if (path.StartsWith("/vendor/") || path.EndsWith(".js") || path.EndsWith(".css") ||
+            if (path.StartsWith("/vendor/"))
+                return StaticFile(path.TrimStart('/'));
+
+            // 文档自己的相对资源（images/xxx.png 之类）从当前文件所在目录取。
+            Response asset = ServeDocumentFile(path);
+            if (asset != null) return asset;
+
+            if (path.EndsWith(".js") || path.EndsWith(".css") ||
                 path.EndsWith(".woff2") || path.EndsWith(".png") || path.EndsWith(".svg"))
                 return StaticFile(path.TrimStart('/'));
 
             return Error(404, "未知路径 " + path);
+        }
+
+        // 只允许取当前文档目录下面的文件，拦住 ../ 之类的越界。
+        private static Response ServeDocumentFile(string urlPath)
+        {
+            string directory;
+            lock (StateLock)
+            {
+                directory = string.IsNullOrEmpty(_file) ? null : Path.GetDirectoryName(_file);
+            }
+            if (string.IsNullOrEmpty(directory)) return null;
+            try
+            {
+                string relative = urlPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+                if (relative.Length == 0) return null;
+                string root = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                string full = Path.GetFullPath(Path.Combine(directory, relative));
+                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+                if (!File.Exists(full)) return null;
+                return new Response
+                {
+                    Status = 200,
+                    ContentType = Mime(Path.GetExtension(full)),
+                    Body = File.ReadAllBytes(full),
+                    CacheControl = "no-cache",
+                };
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         // 只读体检：页面自己数一遍渲染出了什么，助手据此确认“真的渲染出来了”，
@@ -948,6 +986,11 @@ namespace AleAIDoc
                 case ".woff": return "font/woff";
                 case ".ttf": return "font/ttf";
                 case ".png": return "image/png";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".gif": return "image/gif";
+                case ".webp": return "image/webp";
+                case ".bmp": return "image/bmp";
                 case ".svg": return "image/svg+xml";
                 case ".json": return "application/json; charset=utf-8";
                 default: return "application/octet-stream";

@@ -728,6 +728,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "convert_document",
+            "description": (
+                "把 Word / Excel / PPT（docx、doc、pptx、ppt、xlsx、xls、odt、rtf、epub、csv）"
+                "转成 Markdown，写进一个临时缓冲区并实时渲染。"
+                "第一次调用会转换整份文档（图片、OCR 都在这一步完成，可能要几秒），"
+                "然后把 start_page 到 end_page 这一段写进缓冲区（默认两页），窗口会自动刷新；"
+                "返回里的 next_page 就是下一次该传的 start_page，一直写到 0 为止。"
+                "probe=true 只报告总页数、图片数，不写缓冲区。"
+                "图片一律保留成图片（存在缓冲区的 images 目录），只有公式或很短的一行字才会被转成文字。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径或文件名"},
+                    "start_page": {"type": "integer", "minimum": 1},
+                    "end_page": {"type": "integer", "minimum": 0},
+                    "page_chars": {
+                        "type": "integer",
+                        "minimum": 400,
+                        "maximum": 4000,
+                        "description": "每页大约多少字符，默认 1200（≈一屏）",
+                    },
+                    "mode": {"type": "string", "enum": ["append", "replace"]},
+                    "probe": {"type": "boolean"},
+                },
+                "required": ["file"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "document_view",
             "description": (
                 "直接读写 AleAI 渲染窗口内部状态，不模拟按键，没有焦点问题。"
@@ -1254,6 +1286,153 @@ class ToolRunner:
         if text:
             payload["note"] = payload["note"] + " " + text
         return _json(payload), jpeg
+
+    # ---------- Office 文档转 Markdown ----------
+
+    OFFICE_SUFFIXES = (
+        ".docx",
+        ".doc",
+        ".pptx",
+        ".ppt",
+        ".xlsx",
+        ".xls",
+        ".odt",
+        ".odp",
+        ".ods",
+        ".rtf",
+        ".epub",
+        ".csv",
+    )
+
+    def _docmd_paths(self) -> tuple[str, Path]:
+        """返回（侧车 Python, docmd.py 路径）。两者都在侧车目录里。"""
+        voice = self.plugin.settings.voice or {}
+        python = str(voice.get("local_python") or "")
+        server = str(voice.get("local_server") or "")
+        if not python or not Path(python).is_file():
+            raise RuntimeError("没有配置本地 Python（侧车），无法转换 Office 文档")
+        script = Path(server).parent / "docmd.py"
+        if not script.is_file():
+            raise RuntimeError("侧车里没有 docmd.py：" + str(script))
+        return python, script
+
+    def _docmd_run(self, python: str, script: Path, arguments: list[str], timeout: float = 300.0) -> dict:
+        import subprocess
+
+        command = [python, str(script)] + arguments
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=0x08000000,
+            cwd=str(script.parent),
+        )
+        text = completed.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError("文档转换没有输出：" + detail[-300:])
+        try:
+            return json.loads(text.splitlines()[-1])
+        except ValueError:
+            raise RuntimeError("文档转换返回的不是 JSON：" + text[-300:])
+
+    def _doc_work_dir(self, source: Path) -> Path:
+        import hashlib
+
+        import document_viewer
+
+        root = document_viewer.data_dir() / "doc-buffer"
+        digest = hashlib.sha1(str(source).encode("utf-8")).hexdigest()[:8]
+        safe = "".join(ch for ch in source.stem if ch.isalnum() or ch in " -_")[:40].strip() or "doc"
+        return root / f"{safe}-{digest}"
+
+    def tool_convert_document(self, args: dict[str, Any]) -> Any:
+        module, viewer = self._viewer()
+        reference = str(args.get("file") or "").strip()
+        if not reference:
+            raise RuntimeError("没有给出要转换的文件")
+
+        known = self._known_documents(viewer, module)
+        path, candidates = module.resolve_document(reference, known)
+        if not path:
+            if candidates:
+                raise RuntimeError("找到好几个可能是它的文件：" + "；".join(candidates[:6]))
+            raise RuntimeError(f"没有找到「{reference}」")
+        source = Path(path)
+        if not source.is_file():
+            raise RuntimeError("文件不存在：" + str(source))
+        if source.suffix.lower() not in self.OFFICE_SUFFIXES:
+            raise RuntimeError(
+                "这条路只处理 Word/Excel/PPT 这类文档，"
+                f"现在给的是 {source.suffix or '没有扩展名'}。Markdown 直接用 render_document。"
+            )
+
+        python, script = self._docmd_paths()
+        work = self._doc_work_dir(source)
+        page_chars = max(400, min(4000, int(args.get("page_chars") or 1200)))
+
+        prepared = self._docmd_run(
+            python,
+            script,
+            ["prepare", "--file", str(source), "--work", str(work), "--page-chars", str(page_chars)],
+        )
+        if not prepared.get("ok"):
+            raise RuntimeError(str(prepared.get("error") or "转换失败"))
+        pages = int(prepared.get("pages") or 0)
+        if bool(args.get("probe")):
+            return {
+                "ok": True,
+                "file": str(source),
+                "format": prepared.get("format"),
+                "pages": pages,
+                "images": prepared.get("images"),
+                "ocr_inline": prepared.get("ocr_inline"),
+                "page_chars": page_chars,
+                "buffer": str(work / "doc.md"),
+                "note": "这是探测，还没有写缓冲区。要开始渲染就给 start_page。",
+            }
+
+        start = max(1, int(args.get("start_page") or 1))
+        end = int(args.get("end_page") or 0) or min(pages, start + 1)
+        mode = "append"
+        if start <= 1 or str(args.get("mode") or "").lower() == "replace":
+            mode = "replace"
+
+        written = self._docmd_run(
+            python,
+            script,
+            ["write", "--work", str(work), "--start", str(start), "--end", str(end), "--mode", mode],
+        )
+        if not written.get("ok"):
+            raise RuntimeError(str(written.get("error") or "写入缓冲区失败"))
+
+        buffer_path = Path(str(written.get("buffer")))
+        state = viewer.ensure(str(buffer_path))
+        result = {
+            "ok": True,
+            "file": str(source),
+            "buffer": str(buffer_path),
+            "format": prepared.get("format"),
+            "from": written.get("from"),
+            "to": written.get("to"),
+            "pages": pages,
+            "next_page": written.get("next_page") or 0,
+            "chars": written.get("chars"),
+            "images": prepared.get("images"),
+            "ocr_inline": prepared.get("ocr_inline"),
+            "hwnd_hex": state.get("hwnd_hex"),
+            "window_title": state.get("window_title"),
+        }
+        if result["next_page"]:
+            result["note"] = (
+                f"已写入第 {result['from']}-{result['to']} 页（共 {pages} 页），窗口在跟着刷新。"
+                f"继续就再调用 start_page={result['next_page']}，每次两页，直到 next_page 为 0。"
+            )
+        else:
+            result["note"] = f"已经写到最后一页（共 {pages} 页）。"
+        return result
+
+
 
     # ---------- 截图前后的自身处理 ----------
 

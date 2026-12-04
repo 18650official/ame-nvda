@@ -13,3 +13,7 @@ shapely
 six
 PyYAML
 Pillow
+
+# Office 文档转 Markdown（stt/docmd.py）。
+# firecrawl-anydoc 是 Rust 写的预编译 wheel，不依赖系统里的 Office。
+firecrawl-anydoc

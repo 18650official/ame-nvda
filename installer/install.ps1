@@ -917,7 +917,7 @@ function New-AleInstallPlan {
     $backupDir = Join-Path $configDir 'backups'
     $legacyPluginTarget = Join-Path $appData 'nvda\globalPlugins\aleAI'
     $moduleSources = [ordered]@{}
-    foreach ($name in @('image_ops.py', 'ocr.py')) {
+    foreach ($name in @('image_ops.py', 'ocr.py', 'docmd.py')) {
         foreach ($candidate in @(
                 (Join-Path $PayloadRoot $name),
                 (Join-Path (Split-Path -Parent $Server) $name))) {
@@ -1396,7 +1396,7 @@ function Install-AleServer {
     Copy-Item -LiteralPath $Plan.ServerSource -Destination $Plan.ServerDest -Force
     $size = (Get-Item -LiteralPath $Plan.ServerDest).Length
     Add-AleLog $Sync ('  已复制 server.py：{0} -> {1}（{2}）' -f $Plan.ServerSource, $Plan.ServerDest, (Format-AleSize $size))
-    foreach ($name in @('image_ops.py', 'ocr.py')) {
+    foreach ($name in @('image_ops.py', 'ocr.py', 'docmd.py')) {
         $source = $Plan.ModuleSources[$name]
         if (-not $source -or -not (Test-Path -LiteralPath $source -PathType Leaf)) {
             throw ('安装包中缺少语音模块：{0}' -f $name)

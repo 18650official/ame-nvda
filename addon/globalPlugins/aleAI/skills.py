@@ -77,6 +77,15 @@ SKILLS = [
         "impl": "tree + press_keys + 应用经验归档",
     },
     {
+        "name": "office_render",
+        "category": "文档",
+        "purpose": "把 Word/Excel/PPT 转成 Markdown，分段写进缓冲区并实时渲染",
+        "scope": "docx/doc/pptx/ppt/xlsx/xls/odt/odp/ods/rtf/epub/csv",
+        "trigger": "用户说“渲染/读一下/转成 md 这个 Word/PPT/Excel”",
+        "condition": "第一次转换会建缓冲区并打开窗口；之后按 next_page 每次两页写下去；图一律留图，只有公式和很短的一行字才 OCR",
+        "impl": "convert_document（stt/docmd.py + anydoc）",
+    },
+    {
         "name": "md_render",
         "category": "文档",
         "purpose": "把 Markdown 文件实时渲染成可读的文档窗口（公式、代码、表格、HTML）",

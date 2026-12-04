@@ -47,12 +47,26 @@ $script:MinModelBytes = 200MB
 $script:MinTokensBytes = 100KB
 $script:AleLogFile = ''
 
+# 共享文件夹（比如 Mac 虚拟机映射出来的 \\Mac\Home\...）经过 Resolve-Path 之后，
+# 拿到的字符串可能带 provider 前缀：Microsoft.PowerShell.Core\FileSystem::\\Mac\...
+# PowerShell 自己认得，.NET 的 ZipFile 不认，会报“不支持给定路径的格式”。
+# 所有要交给 .NET 的路径都先过一遍这里。
+function ConvertTo-AlePath {
+    param([string]$Path)
+    if (-not $Path) { return $Path }
+    $value = [string]$Path
+    $value = $value -replace '^Microsoft\.PowerShell\.Core\\FileSystem::', ''
+    $value = $value -replace '^Microsoft\.PowerShell\.Core\\FileSystem\\', ''
+    $value = $value -replace '^FileSystem::', ''
+    return $value
+}
+
 # 离线安装：负载目录里已经有 python、vendor、models 和插件包，整个安装过程不联网。
 if ($OfflineDir) {
     if (-not (Test-Path -LiteralPath $OfflineDir)) {
         throw ('找不到离线负载目录：' + $OfflineDir)
     }
-    $script:OfflineDir = (Resolve-Path -LiteralPath $OfflineDir).Path
+    $script:OfflineDir = ConvertTo-AlePath (Resolve-Path -LiteralPath $OfflineDir).Path
     if (-not (Test-Path -LiteralPath (Join-Path $script:OfflineDir 'stt'))) {
         throw ('离线负载不完整，缺少 stt 目录：' + $script:OfflineDir)
     }
@@ -138,7 +152,7 @@ function Find-AleNvda {
         $candidate = Join-Path $env:ProgramFiles 'NVDA\nvda.exe'
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return [pscustomobject]@{
-                Path = (Resolve-Path -LiteralPath $candidate).Path
+                Path = (ConvertTo-AlePath (Resolve-Path -LiteralPath $candidate).Path)
                 Source = '%ProgramFiles%\NVDA'
             }
         }
@@ -154,7 +168,7 @@ function Find-AleNvda {
                 $candidate = Join-Path ([string]$installDir) 'nvda.exe'
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                     return [pscustomobject]@{
-                        Path = (Resolve-Path -LiteralPath $candidate).Path
+                        Path = (ConvertTo-AlePath (Resolve-Path -LiteralPath $candidate).Path)
                         Source = $key.Label
                     }
                 }
@@ -194,7 +208,7 @@ function Find-AleAddonPackage {
     if (-not $PayloadRoot) { $PayloadRoot = Get-AleScriptRoot }
     $primary = Join-Path $PayloadRoot 'aleAI.nvda-addon'
     if (Test-Path -LiteralPath $primary -PathType Leaf) {
-        return (Resolve-Path -LiteralPath $primary).Path
+        return (ConvertTo-AlePath (Resolve-Path -LiteralPath $primary).Path)
     }
     $candidates = New-Object System.Collections.ArrayList
     foreach ($dir in @($PayloadRoot, (Split-Path -Parent $PayloadRoot))) {
@@ -215,7 +229,7 @@ function Find-AleServerScript {
             (Join-Path $PayloadRoot 'server.py'),
             (Join-Path $PayloadRoot '..\stt\server.py'))) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $candidate).Path
+            return (ConvertTo-AlePath (Resolve-Path -LiteralPath $candidate).Path)
         }
     }
     return ''
@@ -223,6 +237,7 @@ function Find-AleServerScript {
 
 function Test-AleAddonPackage {
     param([string]$Path)
+    $Path = ConvertTo-AlePath $Path
     $result = [pscustomobject]@{
         Ok = $false
         Manifest = $false
@@ -268,6 +283,7 @@ function Get-AleAddonVersion {
 
 function Get-AleAddonPackageVersion {
     param([string]$Path)
+    $Path = ConvertTo-AlePath $Path
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     try {
         Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -736,6 +752,8 @@ function Invoke-AleDownloadFromUrls {
 
 function Expand-AleZip {
     param([string]$Path, [string]$Destination, $Sync)
+    $Path = ConvertTo-AlePath $Path
+    $Destination = ConvertTo-AlePath $Destination
     $destFull = [System.IO.Path]::GetFullPath($Destination)
     if (-not [System.IO.Directory]::Exists($destFull)) {
         [System.IO.Directory]::CreateDirectory($destFull) | Out-Null
@@ -922,7 +940,7 @@ function New-AleInstallPlan {
                 (Join-Path $PayloadRoot $name),
                 (Join-Path (Split-Path -Parent $Server) $name))) {
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $moduleSources[$name] = (Resolve-Path -LiteralPath $candidate).Path
+                $moduleSources[$name] = (ConvertTo-AlePath (Resolve-Path -LiteralPath $candidate).Path)
                 break
             }
         }

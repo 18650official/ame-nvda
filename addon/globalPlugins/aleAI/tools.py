@@ -1361,6 +1361,7 @@ class ToolRunner:
                 f"已自动编号 {len(marks)} 个候选，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
                 f"编号映射 {marks}。只回答编号；点击用 click_mark(hash, n) 或 "
                 "click_sequence(points=[编号…])，坐标由插件换算，不要自己填。"
+                "候选是主图上检测到的全部图标，可能比题目多：先读提示行，题目要几个就点几个。"
             )
         else:
             note = (
@@ -1403,7 +1404,8 @@ class ToolRunner:
             f"已编号 {len(marks)} 个框，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
             f"编号映射 {marks}。只回答编号；点击用 click_mark(hash, n)，"
             "或 click_sequence(points=[编号…])。marks 里的 screen 是屏幕坐标，"
-            "不要当图片像素传给 click_scene。"
+            "不要当图片像素传给 click_scene。编号只是主图上检测到的全部图标，"
+            "可能比题目多：题目要几个就点几个，多余的是干扰项，不要点。"
         )
         return self._scene_image(data, note)
 
@@ -1538,13 +1540,18 @@ class ToolRunner:
             screens.append(list(result["screen"]))
             time.sleep(delay / 1000.0)
         self._log_click("click_sequence", hash, clicked, screens)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "clicked": clicked,
             "screen": screens,
             "hash": hash,
             "delay_ms": delay,
         }
+        if getattr(self.plugin, "captcha_mode", False):
+            payload["note"] = (
+                f"已点 {len(clicked)} 个。题目要几个就点几个：数量不相等就别点确定，先刷新重来。"
+            )
+        return payload
 
     def tool_click_scene(self, args: dict[str, Any]) -> Any:
         session = self._scene()

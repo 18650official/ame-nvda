@@ -77,6 +77,18 @@
 对照：0.1.14 的 14:07:50 回合是 21 步、8 次 `capture_scene`、9 次 `captcha_zoom`、
 1 次 `captcha_candidates`，然后 4 次点击用了 3 个不同哈希、互相矛盾的坐标。
 
+### 0.1.16 补记（2026-12-04，文字验证码那一版）
+
+0.1.16 改的是**文字**验证码，本文件封存的部分没有变。逐项核对过：
+
+- `prompts.py` 规则 45、46、50、51、58、58b、58c、59：**零改动**（`git diff` 无删除行）。
+- `CAPTCHA_TOOL_LIMITS`（B 站那四条限额）与 `_captcha_tool_guard()`：**逐字节未变**。
+  文字验证码的限额另开了一张 `TEXT_CAPTCHA_LIMITS` 表，走 `_text_captcha_guard()`，
+  两张表互不引用——所以 0.1.15 的 16 秒行为不受影响。
+- `scene_tools.py`、`stt/image_ops.py`、`captcha_knowledge.py`、`tests/test_scene_tools.py`：
+  本次完全没有改动。
+- 以后要加新的验证码策略，请同样另开表/另开函数，不要往上面这几处塞东西。
+
 ---
 
 ## 五、回归点：别把这些"优化"回来

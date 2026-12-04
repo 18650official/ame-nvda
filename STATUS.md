@@ -23,9 +23,10 @@
   改为只取 `hash` 的图；错误信息不再为空（之前出现过 `{"ok": false, "error": ""}`）。
 - `_vision_text` 读到空内容时区分原因：有 `reasoning_content` 就报"视觉模型把 token 花在思考上，
   请把 vision_model 换成非思考模型"，否则报 finish_reason。
-- `__init__.py`：`read_captcha` 2 次 / `verify_char` 3 次 / `ocr_scene` 2 次上限，
-  超限直接提示"用上次的 text 输入"；识图类工具成功时也记录参数（以前只在失败时记，
-  事后查不出裁的是哪块）。
+- `__init__.py`：`read_captcha` 2 次 / `verify_char` 3 次 / `ocr_scene` 2 次上限
+  （放在独立的 `TEXT_CAPTCHA_LIMITS` + `_text_captcha_guard`，B 站那张封存的
+  `CAPTCHA_TOOL_LIMITS` 逐字节未动）；超限直接提示"用上次的 text 输入"；
+  识图类工具成功时也记录参数（以前只在失败时记，事后查不出裁的是哪块）。
 
 ### 提示词
 

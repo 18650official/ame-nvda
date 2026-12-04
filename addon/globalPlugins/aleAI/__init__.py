@@ -95,18 +95,22 @@ SCENE_PENALTY_MESSAGE = (
 )
 # 验证码回合里给"看图"类工具硬限额。日志里见过一轮 60 秒截屏 8 次、放大 9 次，
 # 一次编号都没做就往回跳——提示词劝不住，限额才劝得住。
-# 文字验证码同理：一次 read_captcha 加两三次 verify_char 之后还不停手，
-# 就会在这个码上磨掉整轮时间，所以逐字复核也一并限额。
+# 【封存】B 站图片点选验证码的这张表已冻结（docs/captcha-frozen.md），
+# 文字验证码的限额放在下面单独的 TEXT_CAPTCHA_LIMITS 里，不要往这张表里加。
 CAPTCHA_TOOL_LIMITS = {
     "capture_scene": 3,
     "captcha_zoom": 4,
     "crop_scene": 4,
     "process_scene": 5,
+}
+# 文字验证码：一次 read_captcha 加两三次 verify_char 之后还不停手，
+# 就会在这个码上磨掉整轮时间，所以逐字复核也单独限额。
+TEXT_CAPTCHA_LIMITS = {
     "read_captcha": 2,
     "verify_char": 3,
     "ocr_scene": 2,
 }
-CAPTCHA_CAP_HINT = {
+TEXT_CAPTCHA_HINT = {
     "read_captcha": "已经读过两次。直接用上次返回的 text 输入，不要再读、不要再换通道试。",
     "verify_char": "逐字复核已经够了。直接按 read_captcha 的 text 输入，输错再整串重来。",
     "ocr_scene": "OCR 已经用过两次。直接按 read_captcha 的 text 输入。",
@@ -964,7 +968,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     self.set_status(brief)
                     self.say(brief)
                     over_budget = (
-                        self._captcha_tool_guard(call.name) if self.captcha_mode else ""
+                        (self._text_captcha_guard(call.name) or self._captcha_tool_guard(call.name))
+                        if self.captcha_mode
+                        else ""
                     )
                     blocked = bool(over_budget) or (
                         call.name in SCENE_LOOK_TOOLS and self._scene_blocked
@@ -1148,17 +1154,32 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             counts = self._captcha_used = {}
         used = counts.get(name, 0)
         if used >= limit:
-            hint = CAPTCHA_CAP_HINT.get(
-                name,
-                "停止截图和放大：现在用 captcha_candidates 或 mark_scene 拿编号映射"
-                "（如果还没拿），然后 click_mark 或 click_sequence 把目标点出去。"
-                "坐标只能来自工具返回的 marks。",
+            return (
+                '{"ok": false, "error": "本轮 ' + name + " 已经用了 " + str(used)
+                + " 次（上限 " + str(limit) + "）。停止截图和放大："
+                '现在用 captcha_candidates 或 mark_scene 拿编号映射（如果还没拿），'
+                '然后 click_mark 或 click_sequence 把目标点出去。'
+                '坐标只能来自工具返回的 marks。"}'
             )
+        self._captcha_used[name] = used + 1
+        return ""
+
+    def _text_captcha_guard(self, name: str) -> str:
+        """文字验证码的读图限额，和封存的那张表分开，互不影响。"""
+        limit = TEXT_CAPTCHA_LIMITS.get(name)
+        if not limit:
+            return ""
+        counts = getattr(self, "_captcha_used", None)
+        if counts is None:
+            counts = self._captcha_used = {}
+        used = counts.get(name, 0)
+        if used >= limit:
+            hint = TEXT_CAPTCHA_HINT.get(name, "直接用上次返回的 text 输入。")
             return (
                 '{"ok": false, "error": "本轮 ' + name + " 已经用了 " + str(used)
                 + " 次（上限 " + str(limit) + "）。" + hint + '"}'
             )
-        self._captcha_used[name] = used + 1
+        counts[name] = used + 1
         return ""
 
     def _brief_text(self, arguments: str) -> str:

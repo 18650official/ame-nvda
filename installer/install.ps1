@@ -45,6 +45,9 @@ $script:ModelFolderName = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'
 $script:MinModelBytes = 200MB
 $script:MinTokensBytes = 100KB
 $script:AleLogFile = ''
+# 必须钉住版本的包。numpy 2.x 会让 onnxruntime 1.18 的 C 扩展 import 失败，
+# opencv 4.10 也是按 numpy 1.x 编译的；升到 2.x 本地 OCR 会整个不能用（错误消息还是空的）。
+$script:AlePinnedWheels = @{ 'numpy' = '1.26.4' }
 
 foreach ($assembly in @('System.IO.Compression', 'System.IO.Compression.FileSystem')) {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { }
@@ -752,7 +755,8 @@ function Resolve-AleWheelPlan {
     param([string[]]$Names, [string]$PythonTag = 'cp312', [string]$Platform = 'win_amd64')
     $queue = New-Object System.Collections.Queue
     foreach ($name in $Names) {
-        $queue.Enqueue([pscustomobject]@{ Name = $name; Version = '' })
+        $pin = $script:AlePinnedWheels[[string]$name]
+        $queue.Enqueue([pscustomobject]@{ Name = $name; Version = [string]$pin })
     }
     $seen = @{}
     $result = New-Object System.Collections.ArrayList
@@ -837,6 +841,8 @@ function Resolve-AleWheelPlan {
             if ($base -match '^([A-Za-z0-9][A-Za-z0-9_.\-]*)\s*(\[[^\]]+\])?\s*(==\s*([^\s,]+))?') {
                 $dependency = [pscustomobject]@{ Name = $Matches[1]; Version = '' }
                 if ($Matches[4]) { $dependency.Version = $Matches[4] }
+                $pin = $script:AlePinnedWheels[[string]$Matches[1]]
+                if ($pin) { $dependency.Version = $pin }
                 $queue.Enqueue($dependency)
             }
         }

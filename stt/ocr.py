@@ -25,8 +25,6 @@ def warm() -> int:
 
 def recognize(data: bytes) -> dict[str, Any]:
     from PIL import Image, ImageOps
-
-    global _ENGINE
     if _ENGINE is None:
         warm()
     image = Image.open(io.BytesIO(data)).convert("RGB")
@@ -55,6 +53,18 @@ def recognize(data: bytes) -> dict[str, Any]:
         value = sum(item["score"] * len(item["text"]) for item in items)
         if value > best[2]:
             best = ("".join(item["text"] for item in items), items, value)
+    # 整张图被转过（横排变竖排）时检测器会读空，补三次直角旋转再比一次。
+    if len(best[0].strip()) < 2:
+        for angle in (90, 180, 270):
+            rotated = variants[0].rotate(angle, expand=True)
+            result, _elapse = _ENGINE(rotated)
+            items = []
+            for row in result or []:
+                box, text, score = row[0], row[1], float(row[2])
+                items.append({"text": text, "score": round(score, 3), "box": box})
+            value = sum(item["score"] * len(item["text"]) for item in items)
+            if value > best[2]:
+                best = ("".join(item["text"] for item in items), items, value)
     elapsed = int((time.monotonic() - started) * 1000)
     return {
         "text": best[0],
@@ -142,32 +152,53 @@ def _pad(image: Any, ratio: float = 0.18) -> Any:
     return ImageOps.expand(image, border=border, fill=corner)
 
 
-def _read_cell(engine: Any, cell: Any) -> dict[str, Any]:
-    """对单个字符尝试原图和反色两种极性，返回最佳读数和全部候选。"""
+def _run_engine(engine: Any, image: Any) -> list[tuple[str, float]]:
+    """跑一次识别，返回（文本, 置信度）列表；引擎报错就当没有结果。"""
+    texts: list[tuple[str, float]] = []
+    try:
+        result, _elapse = engine(image)
+    except Exception:
+        return texts
+    for row in result or []:
+        text = str(row[1]).strip()
+        score = float(row[2])
+        if text and len(text) <= 2 and score >= 0.3:
+            texts.append((text, score))
+    return texts
+
+
+def _read_cell(engine: Any, cell: Any, deadline: float = 0.0) -> dict[str, Any]:
+    """逐字识别：正反两种极性 + 逐级加大的旋转角。
+
+    验证码每个字经常被单独旋转，固定 0 度会把 F 读成 7、H 读成 E。
+    先试 0 度，够确定（>=0.85）就收手；不够才试 ±20 度，再不够才 ±40 度，
+    并且受 deadline 约束，避免一个码把整轮时间耗光。
+    """
+    import time
+
     from PIL import Image, ImageOps
 
-    bases = [
-        cell,
-        ImageOps.invert(cell),
-    ]
     candidates: list[dict[str, Any]] = []
-    for base in bases:
-        if base.width < 24 or base.height < 24:
-            base = base.resize((max(24, base.width * 3), max(24, base.height * 3)), Image.LANCZOS)
-        padded = _pad(base)
-        try:
-            result, _elapse = engine(padded)
-        except Exception:
-            continue
-        texts = []
-        for row in result or []:
-            text = str(row[1]).strip()
-            score = float(row[2])
-            if text and len(text) <= 2 and score >= 0.3:
-                texts.append((text, score))
-        if texts:
-            text, score = max(texts, key=lambda item: item[1])
-            candidates.append({"text": text, "score": round(score, 3)})
+    best_score = 0.0
+    rounds = ((0,), (-20, 20), (-40, 40))
+    for round_index, angles in enumerate(rounds):
+        if round_index and (best_score >= 0.85 or (deadline and time.monotonic() > deadline)):
+            break
+        for base in (cell, ImageOps.invert(cell)):
+            for angle in angles:
+                image = base
+                if angle:
+                    corner = image.getpixel((0, 0))
+                    image = image.rotate(
+                        angle, resample=Image.BICUBIC, expand=True, fillcolor=corner
+                    )
+                if image.width < 24 or image.height < 24:
+                    image = image.resize(
+                        (max(24, image.width * 3), max(24, image.height * 3)), Image.LANCZOS
+                    )
+                for text, score in _run_engine(engine, _pad(image)):
+                    candidates.append({"text": text, "score": round(score, 3)})
+                    best_score = max(best_score, score)
     if not candidates:
         return {"text": "", "score": 0.0, "alts": []}
     best = max(candidates, key=lambda item: item["score"])
@@ -189,8 +220,6 @@ def recognize_cells(
 
     import numpy as np
     from PIL import Image
-
-    global _ENGINE
     if _ENGINE is None:
         warm()
     started = time.monotonic()
@@ -212,12 +241,13 @@ def recognize_cells(
     else:
         boxes = _cell_boxes(mask, int(count or 4))
     results = []
+    deadline = started + 10.0
     for index, box in enumerate(boxes, start=1):
         cell = image.crop(box)
         minutes = 200.0 / max(1, cell.height)
         if minutes > 1:
             cell = cell.resize((max(8, int(cell.width * minutes)), 200), Image.LANCZOS)
-        reading = _read_cell(_ENGINE, cell)
+        reading = _read_cell(_ENGINE, cell, deadline=deadline)
         results.append({"i": index, "box": list(box), **reading})
     text = "".join(item["text"] for item in results)
     elapsed = int((time.monotonic() - started) * 1000)

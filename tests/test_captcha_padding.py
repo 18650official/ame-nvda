@@ -19,7 +19,7 @@ try:
         _module = types.ModuleType(_name)
         _module.__getattr__ = lambda attr: (lambda *a, **k: None)  # type: ignore[attr-defined]
         sys.modules[_name] = _module
-    from tools import pad_region  # noqa: E402
+    from tools import pad_region, merge_ocr_reading  # noqa: E402
 finally:
     for _name, _module in _saved.items():
         if _module is None:
@@ -63,6 +63,30 @@ def test_the_crop_that_read_ycds_would_have_widened():
     # 左右各补回约 5 像素，正好覆盖被切掉的那几像素
     assert 3 <= x1 - left <= 8
     assert 3 <= right - x2 <= 8
+
+
+def _cells(*pairs):
+    return [{"i": index + 1, "text": text, "score": score} for index, (text, score) in enumerate(pairs)]
+
+
+def test_ocr_overrides_vision_only_when_confident():
+    # 实测：视觉四路读成 Y7GX，本地 OCR 给出 Y / F / 6 / 工
+    vision = "Y7GX"
+    merged = merge_ocr_reading(vision, _cells(("Y", 0.92), ("F", 0.907), ("6", 0.99), ("工", 0.93)))
+    assert merged == "YF6X"
+
+
+def test_low_confidence_ocr_does_not_override():
+    assert merge_ocr_reading("ABCD", _cells(("A", 0.99), ("X", 0.40))) == "ABCD"
+
+
+def test_short_ocr_reading_leaves_the_rest_alone():
+    assert merge_ocr_reading("ABCD", _cells(("A", 0.99))) == "ABCD"
+
+
+def test_empty_inputs_are_safe():
+    assert merge_ocr_reading("", _cells(("A", 0.99))) == ""
+    assert merge_ocr_reading("ABCD", []) == "ABCD"
 
 
 if __name__ == "__main__":

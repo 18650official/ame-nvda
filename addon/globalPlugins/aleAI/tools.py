@@ -48,6 +48,30 @@ def pad_region(
     return left, top, right, bottom
 
 
+def merge_ocr_reading(
+    vision: str, cells: list[dict[str, Any]], threshold: float = 0.85
+) -> str:
+    """用本地 OCR 的逐字结果补视觉读数，只在 OCR 很有把握的位置上换字。
+
+    2026-12-04 那张 YF6H：视觉模型四路都读成 Y7GX/Y7E6，本地 OCR 给出 Y/F/6（工），
+    F 的位置 OCR 置信度 0.907，正是视觉模型一直读错的地方。
+    """
+    text = str(vision or "")
+    if not text or not cells:
+        return text
+    chars = list(text)
+    for index, cell in enumerate(cells[: len(chars)]):
+        value = str(cell.get("text") or "").strip()
+        score = float(cell.get("score") or 0.0)
+        if not value or score < threshold:
+            continue
+        if len(value) != 1 or not (value.isascii() and value.isalnum()):
+            # OCR 偶尔会给出"工"这类汉字（H 的横竖结构），这种不要覆盖视觉读数
+            continue
+        chars[index] = value.upper()
+    return "".join(chars)
+
+
 # 易混字符的结构差异，给 verify_char 当默认判断依据。
 CHAR_HINTS: dict[tuple[str, ...], str] = {
     ("0", "D"): "0 是闭合椭圆，整圈都是弧，没有直边；D 有一条直边加一段弧，直边和弧相接处是尖角。",
@@ -1243,6 +1267,49 @@ class ToolRunner:
             raise RuntimeError(f"视觉模型没有返回任何字符（finish={finish}）")
         return text, client.model
 
+    def _sidecar(self, command: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
+        """调本地侧车（127.0.0.1:37660），失败直接抛可读的错误。"""
+        import socket
+
+        payload = json.dumps(command, ensure_ascii=False).encode() + b"\n"
+        try:
+            with socket.create_connection(("127.0.0.1", 37660), timeout=30) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(payload)
+                buffer = b""
+                while b"\n" not in buffer:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+        except OSError as exc:
+            raise RuntimeError(f"连不上本地识别服务（127.0.0.1:37660）：{exc}") from exc
+        if not buffer.strip():
+            raise RuntimeError("本地识别服务没有返回内容，可能模型还没加载完，稍后重试。")
+        return json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
+
+    def _local_ocr(self, jpeg: bytes, count: int) -> list[dict[str, Any]]:
+        """本地逐字 OCR；失败就返回空列表，绝不让它把整次识别带崩。"""
+        import base64
+
+        if not count:
+            return []
+        try:
+            reply = self._sidecar(
+                {
+                    "cmd": "ocr_chars",
+                    "image_b64": base64.b64encode(jpeg).decode("ascii"),
+                    "count": int(count),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.plugin.log_event("ocr_unavailable", error=str(exc)[:120])
+            return []
+        if not reply.get("ok"):
+            self.plugin.log_event("ocr_unavailable", error=str(reply.get("error"))[:120])
+            return []
+        return list(reply.get("cells") or [])
+
     def _padded_captcha_image(self, session: Any, hash: str) -> Any:
         """模型常常只给一个裁好的哈希；如果是裁切节点，就回父图按留边距重裁一次。
 
@@ -1333,10 +1400,19 @@ class ToolRunner:
                 for index in range(len(values[0]))
             )
         self._reject_if_input_box(text)
+        # 视觉读数出来之后，再用本地 OCR 逐个字符补一遍：OCR 有逐字置信度，
+        # 在它很有把握的位置上比"同一模型换滤镜再读"可靠得多。
+        cells = self._local_ocr(data["jpeg"], count or len(text))
+        merged = merge_ocr_reading(text, cells)
+        ocr_text = "".join(str(cell.get("text") or "") for cell in cells)
+        if merged != text:
+            self.plugin.log_event("captcha_ocr", vision=text, ocr=ocr_text, merged=merged)
+        self._reject_if_input_box(merged)
         return {
             "ok": True,
-            "text": text,
+            "text": merged,
             "reads": reads,
+            "ocr": ocr_text,
             "model": model,
             "note": "直接把这个 text 输进去，不要再复查单个字，也不要再调用 read_captcha。",
         }

@@ -315,9 +315,17 @@ namespace AleAIDoc
         private static bool IsAppUrl(string uri)
         {
             if (string.IsNullOrEmpty(uri)) return true;
-            return uri.StartsWith("http://127.0.0.1:" + _port, StringComparison.OrdinalIgnoreCase)
-                || uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
-                || uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+            if (uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase) ||
+                uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return true;
+            string prefix = "http://127.0.0.1:" + _port;
+            if (!uri.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+            string rest = uri.Substring(prefix.Length);
+            if (rest.Length == 0 || rest == "/") return true;
+            // 页面只有三个合法入口：接口、界面资源、根。其它一切（比如 Word 目录里
+            // 漏出来的 /_Toc123）都不许把页面顶掉。
+            return rest.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)
+                || rest.StartsWith("/vendor/", StringComparison.OrdinalIgnoreCase)
+                || rest.StartsWith("/index.html", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void NavigateHome()

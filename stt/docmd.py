@@ -238,6 +238,13 @@ def _inlines(items: Any, ctx: dict[str, Any]) -> str:
         if kind == "link":
             label = _inlines(item.content, ctx)
             url = item.target.value if item.target else ""
+            # Word 的目录/交叉引用在 anydoc 里是“相对链接” `_Toc123`（没有 #），
+            # 浏览器会把它当路径去请求，整页就被顶掉了。凡是不带斜杠、也不带
+            # 扩展名的相对目标，都当成页内锚点处理——至少点了不会把文档弄丢。
+            if url and not url.startswith("#") and "://" not in url:
+                # 不带斜杠、不带扩展名的相对目标就是 Word 的书签名（_Toc123）。
+                if "/" not in url and "." not in url:
+                    url = "#" + url
             parts.append(f"[{label}]({url})")
         elif kind == "image":
             alt = (item.alt or "").strip()
@@ -398,11 +405,19 @@ def prepare(source: Path, work: Path, page_chars: int, force: bool = False) -> d
     document = anydoc.to_document(data, fmt or None)
     work.mkdir(parents=True, exist_ok=True)
     images_dir = work / "images"
+    # 先把所有标题锚点收集起来，链接才知道哪些该变成页内跳转。
+    anchors = set()
+    for block in document.blocks:
+        for candidate in [block] + list(getattr(block, "blocks", None) or []):
+            anchor = getattr(candidate, "anchor", None)
+            if anchor:
+                anchors.add(str(anchor))
     ctx: dict[str, Any] = {
         "assets": document.assets,
         "images_dir": images_dir,
         "images": [],
         "ocr_texts": [],
+        "anchors": anchors,
     }
 
     chunks: list[str] = []

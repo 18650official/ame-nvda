@@ -668,6 +668,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "history 列最近渲染过的 10 个文件，screenshot 返回窗口画面，"
                 "read 返回页面正文（公式用 TeX 表示，复述内容时用它），"
                 "zoom_in/zoom_out/zoom_reset 调字号，zoom 配合 zoom=百分比，close 关窗口。"
+                "reload 把窗口切回文档页面（界面万一被顶掉时用）。"
             ),
             "parameters": {
                 "type": "object",
@@ -681,6 +682,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "history",
                             "screenshot",
                             "read",
+                            "reload",
                             "zoom_in",
                             "zoom_out",
                             "zoom_reset",
@@ -2414,6 +2416,15 @@ class ToolRunner:
                 "bytes": len(png),
             }
             return _json(payload), png
+
+        if action == "reload":
+            state = viewer.state()
+            if not state:
+                raise RuntimeError("渲染窗口没有打开")
+            raw = module.request(int(state["port"]), "/api/reload", {}, timeout=6)
+            info = json.loads(raw.decode("utf-8"))
+            info["note"] = "已把渲染窗口切回文档页面"
+            return info
 
         if action in ("zoom_in", "zoom_out", "zoom_reset", "zoom"):
             state = viewer.state()

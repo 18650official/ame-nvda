@@ -246,12 +246,23 @@
   }
 
   // 文档里的链接不能把窗口顶掉：锚点自己滚，外部链接交给系统浏览器。
-  function scrollToAnchor(name) {
+  function scrollToAnchor(name, label) {
     if (!name) return;
     var el = document.getElementById(name);
     if (!el) {
       var named = document.getElementsByName(name);
       if (named && named.length) el = named[0];
+    }
+    if (!el && label) {
+      // Word 目录的书签名没法还原成元素 id，就按目录文字找同名标题。
+      var wanted = String(label).replace(/\s+/g, " ").replace(/[\s.·…]*\d+$/, "").trim().toLowerCase();
+      if (wanted) {
+        var heads = docEl.querySelectorAll("h1,h2,h3,h4,h5,h6");
+        for (var i = 0; i < heads.length; i++) {
+          var title = (heads[i].textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          if (title === wanted || title.indexOf(wanted) === 0) { el = heads[i]; break; }
+        }
+      }
     }
     if (!el) return;
     var scroller = document.scrollingElement || document.documentElement;
@@ -266,7 +277,12 @@
     event.stopPropagation();
     if (!href) return;
     if (href.charAt(0) === '#') {
-      scrollToAnchor(href.slice(1));
+      scrollToAnchor(href.slice(1), anchor.textContent);
+      return;
+    }
+    // 没有 # 也当成锚点：Word 目录里常写成 (_Toc123)
+    if (href.indexOf('://') < 0 && document.getElementById(href)) {
+      scrollToAnchor(href, anchor.textContent);
       return;
     }
     fetch('/api/link', {

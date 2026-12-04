@@ -1163,7 +1163,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if error:
             return error
         if name in review_mod.CLICK_TOOLS:
-            return self.review.stale(self._json_hash(arguments), self._ancestors)
+            hash_value = self._json_hash(arguments)
+            if hash_value:
+                return self.review.stale(hash_value, self._ancestors)
         return ""
 
     @staticmethod

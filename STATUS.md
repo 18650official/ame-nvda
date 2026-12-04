@@ -6,6 +6,11 @@
 
 ## 0.1.15 验证码恢复图像工程，堵住"乱点"
 
+**实测通过：`captcha_mode` → `click_sequence` 16 秒（2026-12-04 14:22:52 → 14:23:08），
+回合内只截屏 3 次，第 4 次被 `captcha_tool_cap` 拦下。
+B 站图片点选验证码到此封存，见 [docs/captcha-frozen.md](docs/captcha-frozen.md)
+（封存范围、硬参数、回归点都在里面）。**
+
 0.1.14 之后仍然乱点，日志（`%APPDATA%\NVDA\ale-ai\ale-ai.log`，14:07:50 那轮）显示：
 60 秒里 21 步，`capture_scene` 8 次、`captcha_zoom` 9 次、`captcha_candidates` 只有 1 次，
 然后连着 4 次 `click_sequence`/`click_scene` 用不同的哈希、彼此矛盾的坐标点击——就是乱点。

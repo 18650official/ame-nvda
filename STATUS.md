@@ -40,14 +40,31 @@
   - 验证码最后 20 秒（催点话术已经禁止截图）、`_scene_blocked` 惩罚状态、
     截图额度用尽这三种情况放行，不碰封存的 60 秒流程。
 - `__init__.py`
-  - `MUTATING_TOOLS` 改为引用 `review.MUTATING_TOOLS`，补上 `click_sequence`、`click_mark`、
+  - `MUTATING_TOOLS` 改为引用 `action_review.MUTATING_TOOLS`，补上 `click_sequence`、`click_mark`、
     `minimize_window`、`restore_chat`、`run_powershell`、`windows_action`。
   - 工具分发接上闸门，新回合清空“可点击哈希”。
   - 失败的动作不改变回看状态（被拦下的调用什么都没改）。
 
-测试：`tests/test_review.py` 新增 7 条，全套 63 passed。
+测试：`tests/test_review.py` 新增 8 条，全套 64 passed。
 
 回退：`git checkout stable-0.1.15` 即回到 0.1.15 封存版；本改动在 `fix/post-action-review` 分支。
+
+### 0.1.16 修正：模块名 `review` 撞上 NVDA 自带的 review.py
+
+第一次部署 0.1.16 后，NVDA 里所有快捷键消失、助手打不开。
+用 `nvda.exe -l 10` 重启后 `%TEMP%\nvda.log` 里有：
+
+    Error importing global plugin aleAI
+      File "...\addons\aleAI\globalPlugins\aleAI\__init__.py", line 74, in <module>
+    AttributeError: module 'review' has no attribute 'MUTATING_TOOLS'
+
+原因：NVDA 自带一个 `review.py`（审查光标），打包在 `C:\Program Files\NVDA\library.zip` 里，
+并且排在插件目录前面。`import review` 拿到的是 NVDA 那个模块，插件在 import 阶段就失败，
+NVDA 于是既没加载插件、也没绑定任何快捷键——不是配置文件丢了。
+改名 `action_review.py` 后正常，日志里会出现 `Ale AI: 已绑定 N 个快捷键`。
+
+教训：插件内的模块不要用 `review` 这种 NVDA 自带的模块名（`tree`、`context` 也是高危名），
+新模块名要么带前缀，要么起得足够独特。
 
 ## 0.1.15 验证码恢复图像工程，堵住"乱点"
 

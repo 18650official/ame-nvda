@@ -92,6 +92,26 @@ class ContextManager:
         """原样加入一条消息（用于 assistant 的 tool_calls 等）。"""
         self._append(dict(message))
 
+    def drop_images(self) -> int:
+        """清掉所有带图的消息，返回清掉的条数。
+
+        图片只对产生它的那一轮有用：跨回合留着，模型会把上一轮的画面当成
+        现在的屏幕，或者拿旧图里的字符去套新验证码。新回合一律从零开始看图。
+        """
+        kept: list[dict[str, Any]] = []
+        dropped = 0
+        for message in self.messages:
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in content
+            ):
+                dropped += 1
+                continue
+            kept.append(message)
+        if dropped:
+            self.messages = kept
+        return dropped
+
     def _append(self, message: dict[str, Any]) -> None:
         message["_tokens"] = _message_tokens(message)
         message["_ts"] = time.time()

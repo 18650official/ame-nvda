@@ -93,6 +93,11 @@ CAPTCHA_TOOL_LIMITS = {
     "crop_scene": 4,
     "process_scene": 5,
 }
+# 一轮里同时留几张图。验证码要同时看：提示行（题目要几个、什么顺序）、增强主图、
+# 编号图、最新局部。只留 2 张时，模型多裁两张就把提示行挤掉，接着凭记忆把候选全点
+# （2026-12-04 18:29 那轮就是这么多点了一枚）。4 张是能同时留住提示行和编号图的量。
+CAPTCHA_IMAGE_KEEP = 4
+IMAGE_KEEP = 3
 
 HOTKEY_SCRIPTS = {
     "settings": "settings",
@@ -745,7 +750,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         final = ""
         self.policy.reset_turn(_user_text)
         try:
+            # 新回合先把上一轮带图的消息清干净，再写一句时间戳提醒：
+            # 模型很容易把旧截图、旧坐标、旧读数通过上下文联想当成现在的。
+            dropped = self.context.drop_images()
+            if dropped:
+                self.log_event("drop_images", count=dropped)
             messages = self.context.api_messages(self.system_prompt)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"【{time.strftime('%H:%M:%S')} 新的一轮】"
+                        "前面记录里的截图、坐标、编号和验证码读数都只是历史，"
+                        "现在的屏幕只以本轮新截的图为准；旧图和新图对不上时，一律信新的。"
+                    ),
+                }
+            )
             max_steps = max(80, int(self.settings.behavior.get("max_steps", 80)))
             budget = float(self.settings.behavior.get("tool_budget_seconds", 70))
             wrapup = float(self.settings.behavior.get("wrapup_seconds", 20))
@@ -821,9 +841,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             }
                         )
                 self.set_status("思考中…")
-                # 保留最近两张：验证码要同时看"提示顺序"和"编号主图"。
-                # 只留一张时，编号图一到就把提示行挤掉，模型只能靠记忆乱点。
-                pruned = context_mod.prune_images(messages, keep=2)
+                # 保留最近几张：验证码要同时看"提示顺序"和"编号主图"。
+                # 验证码一轮多留两张，否则模型后来裁的图会把提示行挤掉。
+                keep = CAPTCHA_IMAGE_KEEP if self.captcha_mode else IMAGE_KEEP
+                pruned = context_mod.prune_images(messages, keep=keep)
                 if pruned:
                     self.log_event("prune_images", count=pruned)
                 result = self.client.chat(self._sanitize_messages(messages), tools=tools_mod.TOOL_SCHEMAS)
@@ -1038,7 +1059,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             {
                                 "role": "user",
                                 "content": [
-                                    {"type": "text", "text": "这是当前屏幕截图。"},
+                                    {
+                                        "type": "text",
+                                        "text": f"{time.strftime('%H:%M:%S')} {call.name} 返回的截图（现在有效）。",
+                                    },
                                     image_part(image),
                                 ],
                             }
@@ -1050,7 +1074,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     final = self._farewell()
                     break
                 if action_images:
-                    content = [{"type": "text", "text": "操作过程截图（按时间顺序）"}]
+                    content = [
+                        {
+                            "type": "text",
+                            "text": (
+                                "操作过程截图（按时间顺序：前一张是动作前，后一张是动作后，"
+                                f"{time.strftime('%H:%M:%S')}）"
+                            ),
+                        }
+                    ]
                     for shot in action_images:
                         content.append(image_part(shot))
                     messages.append({"role": "user", "content": content})

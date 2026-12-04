@@ -189,6 +189,50 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(context.prune_images(messages, keep=2), 0)
         self.assertEqual(context.prune_images(messages, keep=0), 2)
 
+    def test_prune_images_keeps_a_whole_captcha_round(self):
+        """验证码要同时留住提示行、增强图、编号图和最新局部，4 张是底线。"""
+        messages = [{"role": "user", "content": "开始"}]
+        for index in range(6):
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"图{index}"},
+                        {"type": "image_url", "image_url": {"url": str(index)}},
+                    ],
+                }
+            )
+        self.assertEqual(context.prune_images(messages, keep=4), 2)
+        urls = [
+            part["image_url"]["url"]
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if part.get("type") == "image_url"
+        ]
+        self.assertEqual(urls, ["2", "3", "4", "5"])
+
+    def test_drop_images_clears_the_previous_turn(self):
+        cm = context.ContextManager(archive_dir=self.archive)
+        cm.add_user("第一轮")
+        cm.add_message(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "上一轮的截图"},
+                    {"type": "image_url", "image_url": {"url": "old"}},
+                ],
+            }
+        )
+        cm.add_assistant("看到旧图")
+        cm.add_user("第二轮")
+        self.assertEqual(cm.drop_images(), 1)
+        self.assertEqual([m["role"] for m in cm.messages], ["user", "assistant", "user"])
+        self.assertEqual(cm.drop_images(), 0)
+        # 纯文字消息一条都不能少
+        self.assertEqual(cm.messages[0]["content"], "第一轮")
+        self.assertEqual(cm.messages[-1]["content"], "第二轮")
+
     def test_state_roundtrip_drops_tool_history(self):
         cm = context.ContextManager(archive_dir=self.archive)
         cm.add_user("你好")

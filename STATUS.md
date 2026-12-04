@@ -56,6 +56,34 @@
 状态文件失效判断，外加两个真进程用例（窗口服务 + 无窗口 `--api-only` 模式）。
 全量 96 passed。
 
+### 0.1.17 修补（用户试读后的一轮）
+
+1. **音量调不动**：日志里那次 `run_powershell` 自己拼了 `IAudioEndpointVolume` 的 COM
+   接口，虚表位置写错（`SetMasterVolumeLevelScalar` 写在第 7 槽，实际第 4 槽），
+   结果抛“值不在预期的范围内”；接着改用 `keybd_event` 连按音量键——实测在同一台机器上
+   音量从 50% 到 50%，**根本没生效**（注入的音量键被 NVDA 的键盘钩子挡住，外壳收不到）。
+   现在改成专门的工具：`control_volume` + `addon/globalPlugins/aleAI/scripts/volume.ps1`，
+   走正确的 Core Audio 接口，设完立刻回读，返回 `before` / `level` / `mute` 实测值。
+   提示词第 76 条禁止再用 COM 手写或 `keybd_event` 改音量。
+2. **Ctrl+W 关窗**：页面里拦截，调用 `/api/close`；同时新增 **Ctrl+= 放大 / Ctrl+- 缩小 /
+   Ctrl+0 复位**（70%–200%，改 html 字号，rem/em 一起缩放，行宽跟着变）。
+   缩放比例存在 `viewer-ui.json`，下次开窗沿用；`/api/zoom` 给助手用，
+   `render_document` 新增 `zoom_in` / `zoom_out` / `zoom_reset` / `zoom` 四个动作。
+3. **NVDA 焦点框偏**：系统缩放是 125%（`LogPixels=120`），而 `AleAIDoc.exe` 没有声明
+   DPI 感知，被 Windows 位图拉伸，Chromium 报给 UIA 的矩形停在缩放前的坐标系里，
+   焦点框自然对不上。新增 `viewer/src/app.manifest`（PerMonitorV2 + longPathAware），
+   `csc /win32manifest:` 编译进去；实测进程 DPI 感知等级从 0（unaware）变成 2（per-monitor）。
+4. **长文朗读断断续续**：页面每 500 ms 轮询一次，原来每次都会改状态栏文字，
+   Chromium 就持续发无障碍事件，NVDA 的朗读被打断。现在状态栏只在文字真变时写 DOM，
+   整条 `aria-hidden`，正文也只在 Markdown 内容真的变化时才重画。
+5. **“描述当前这一页”**：`capture_scene` / `screenshot` 截图前先看前台——
+   是自己的对话窗就自动收起（`ShowWindow(SW_MINIMIZE)`）再拍；前台是渲染窗口时，
+   把页面正文放进 `document_text` 一起返回。正文由 `/api/text` 生成：标题带 `#`、
+   表格按行、代码块保留、**公式用 TeX 原文**（`[公式：E = mc^2]`），比让模型读像素稳。
+   别的程序（浏览器、Word）完全不受影响。
+
+**测试**：新增缩放钳制、音量脚本用例，全量 97 passed / 1 skipped（GUI 用例需 `ALEAI_TEST_GUI=1`）。
+
 ## 0.1.16 发布记录
 
 - tag `v0.1.16` → `a0b8aef`（`-s ours` 合并了 origin/main 的 WIP 线，内容取 0.1.15 封存线 + 本轮修复）

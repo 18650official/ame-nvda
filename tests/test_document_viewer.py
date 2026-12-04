@@ -195,3 +195,61 @@ def test_api_only_mode_has_no_window(sandbox):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(not EXE.is_file(), reason="还没有编译 viewer/dist/AleAIDoc.exe")
+def test_zoom_is_clamped_and_persisted(sandbox):
+    data = Path(os.environ["ALEAI_DATA_DIR"])
+    data.mkdir(parents=True, exist_ok=True)
+    note = data / "zoom.md"
+    note.write_text("# 缩放\n", encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [str(EXE), "--api-only", "--path", str(note), "--data-dir", str(data)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        viewer = dv.Viewer()
+        deadline = time.monotonic() + 10
+        state = None
+        while time.monotonic() < deadline:
+            state = viewer.state()
+            if state:
+                break
+            time.sleep(0.2)
+        assert state is not None
+        port = int(state["port"])
+
+        def zoom(payload):
+            raw = dv.request(port, "/api/zoom", payload, timeout=6)
+            return json.loads(raw.decode("utf-8"))["zoom"]
+
+        assert zoom({"value": 150}) == 150
+        assert zoom({"value": 900}) == 200
+        assert zoom({"value": 10}) == 70
+        assert zoom({"delta": 10}) == 80
+        assert zoom({"action": "reset"}) == 100
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_volume_script_reports_level():
+    script = ROOT / "addon" / "globalPlugins" / "aleAI" / "scripts" / "volume.ps1"
+    if not script.is_file():
+        pytest.skip("没有音量脚本")
+    if not shutil.which("powershell.exe"):
+        pytest.skip("没有 powershell")
+    completed = subprocess.run(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(script), "-Action", "get"],
+        capture_output=True,
+        timeout=90,
+    )
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    payload = json.loads(completed.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert 0 <= payload["level"] <= 100
+

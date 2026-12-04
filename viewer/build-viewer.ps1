@@ -28,11 +28,13 @@ foreach ($item in $references) {
 New-Item -ItemType Directory -Force $dist | Out-Null
 
 $sources = Get-ChildItem $src -Filter '*.cs' | ForEach-Object { $_.FullName }
+$manifest = Join-Path $src 'app.manifest'
 $arguments = @(
     '/nologo', '/target:winexe', '/platform:x64', '/codepage:65001',
     '/optimize+', '/warn:2',
     "/out:$dist\AleAIDoc.exe"
 )
+if (Test-Path -LiteralPath $manifest) { $arguments += "/win32manifest:$manifest" }
 foreach ($reference in $references) { $arguments += "/r:$reference" }
 $icon = Join-Path $root 'installer\assets\aleai.ico'
 if (Test-Path $icon) { $arguments += "/win32icon:$icon" }

@@ -661,7 +661,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "file 可以只给文件名或片段，会自动在桌面、文档、下载里找到它；"
                 "窗口会一直跟着文件变化，写完文件不需要重复调用。"
                 "action=open 打开/切换文件，status 查当前文件和句柄，"
-                "history 列最近渲染过的 10 个文件，screenshot 返回窗口画面，close 关窗口。"
+                "history 列最近渲染过的 10 个文件，screenshot 返回窗口画面，"
+                "read 返回页面正文（公式用 TeX 表示，复述内容时用它），"
+                "zoom_in/zoom_out/zoom_reset 调字号，zoom 配合 zoom=百分比，close 关窗口。"
             ),
             "parameters": {
                 "type": "object",
@@ -669,7 +671,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "file": {"type": "string", "description": "文件路径或文件名片段"},
                     "action": {
                         "type": "string",
-                        "enum": ["open", "status", "history", "screenshot", "close"],
+                        "enum": [
+                            "open",
+                            "status",
+                            "history",
+                            "screenshot",
+                            "read",
+                            "zoom_in",
+                            "zoom_out",
+                            "zoom_reset",
+                            "zoom",
+                            "close",
+                        ],
+                    },
+                    "zoom": {
+                        "type": "integer",
+                        "minimum": 70,
+                        "maximum": 200,
+                        "description": "action=zoom 时的字号百分比",
                     },
                 },
             },
@@ -699,6 +718,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "file": {"type": "string", "description": "不传就用当前文件"},
                 },
                 "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "control_volume",
+            "description": (
+                "读取或调整系统音量。action=get 读当前音量（默认）；"
+                "set 配合 value=0-100 直接设到某个值；up/down 配合 steps 微调（每格 2%）；"
+                "mute/unmute 静音。返回调整前后的实测音量。"
+                "调音量只能用这个工具：模拟音量键在这台机器上不生效。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "up", "down", "mute", "unmute"],
+                    },
+                    "value": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "steps": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
             },
         },
     },
@@ -1104,8 +1146,116 @@ class ToolRunner:
                 return screen.capture(rect, max_width=max_width).jpeg
             return screen.capture(None, max_width=max_width).jpeg
 
+        notes, foreground = self._prepare_screen()
         jpeg = self.plugin.call_main(work)
-        return _json({"ok": True, "attached": True, "note": "截图已附在下一轮消息里"}), jpeg
+        payload = {"ok": True, "attached": True, "note": "截图已附在下一轮消息里"}
+        extra = self._document_context(payload, foreground)
+        text = " ".join(notes + ([extra] if extra else [])).strip()
+        if text:
+            payload["note"] = payload["note"] + " " + text
+        return _json(payload), jpeg
+
+    # ---------- 截图前后的自身处理 ----------
+
+    def _chat_handle(self) -> int:
+        try:
+            if self.plugin.window is not None:
+                return int(self.plugin.window.GetHandle())
+        except Exception:
+            pass
+        return 0
+
+    def _renderer_state(self) -> dict:
+        try:
+            module, viewer = self._viewer()
+            return viewer.state() or {}
+        except Exception:
+            return {}
+
+    def _prepare_screen(self) -> tuple[list[str], int]:
+        """截图前先处理“自己的窗口挡在前面”。
+
+        只有对话窗是自己的时候才自动收起，别的程序一概不碰。
+        """
+        import ctypes
+
+        notes: list[str] = []
+        user32 = ctypes.windll.user32
+        chat = self._chat_handle()
+        foreground = int(user32.GetForegroundWindow() or 0)
+        if chat and foreground == chat:
+            user32.ShowWindow(chat, 6)
+            time.sleep(0.35)
+            notes.append("对话窗刚才在最前面，已自动收起，看到的是它后面的界面。")
+            foreground = int(user32.GetForegroundWindow() or 0)
+        return notes, foreground
+
+    def _document_context(self, data: dict[str, Any], foreground: int) -> str:
+        """如果前台是我们自己开的渲染窗口，把页面正文一起交给模型。"""
+        state = self._renderer_state()
+        hwnd = int(state.get("hwnd") or 0)
+        if not hwnd or not foreground or hwnd != foreground:
+            return ""
+        try:
+            module, viewer = self._viewer()
+            raw = module.request(int(state["port"]), "/api/text", timeout=8)
+            info = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return "前台是 AleAI 渲染窗口，但取正文失败：" + str(exc)[:80]
+        data["document_text"] = info.get("text", "")
+        data["document_file"] = info.get("file", "")
+        data["document_zoom"] = info.get("zoom")
+        return (
+            "前台是 AleAI 文档渲染窗口，页面正文已放在 document_text 字段里"
+            "（公式用 TeX 原文表示）。描述内容以这份正文为准，图片只用来确认版式。"
+        )
+
+    def tool_control_volume(self, args: dict[str, Any]) -> Any:
+        import subprocess
+
+        action = str(args.get("action") or "get").strip().lower()
+        if action not in ("get", "set", "up", "down", "mute", "unmute"):
+            raise RuntimeError(f"不支持的音量操作：{action}")
+        script = Path(__file__).resolve().parent / "scripts" / "volume.ps1"
+        if not script.is_file():
+            raise RuntimeError("缺少音量脚本：" + str(script))
+        command = [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Action",
+            action,
+        ]
+        if action == "set":
+            if args.get("value") is None:
+                raise RuntimeError("set 必须给 value（0-100）")
+            command += ["-Value", str(max(0, min(100, int(args["value"]))))]
+        if action in ("up", "down"):
+            command += ["-Steps", str(max(1, min(50, int(args.get("steps", 1) or 1))))]
+
+        completed = subprocess.run(
+            command, capture_output=True, timeout=45, creationflags=0x08000000
+        )
+        text = completed.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError("音量脚本没有输出：" + detail[:160])
+        try:
+            payload = json.loads(text.splitlines()[-1])
+        except ValueError:
+            raise RuntimeError("音量脚本返回的不是 JSON：" + text[:160])
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload.get("error") or "音量操作失败"))
+        payload["note"] = (
+            f"音量 {payload.get('before')}% → {payload.get('level')}%"
+            + ("，已静音" if payload.get("mute") else "")
+        )
+        return payload
 
     # ---------- 场景（截图 + 坐标） ----------
 
@@ -1132,11 +1282,17 @@ class ToolRunner:
         }
         if data.get("tree"):
             payload["tree"] = data["tree"]
+        # 前台是渲染窗口时，页面正文也一并给出去，模型据此复述比看像素可靠。
+        if data.get("document_text"):
+            payload["document_text"] = data["document_text"]
+            payload["document_file"] = data.get("document_file", "")
+            payload["document_zoom"] = data.get("document_zoom")
         return _json(payload), jpeg
 
     def tool_capture_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
         session = self._scene()
         scope = str(args.get("scope", "screen") or "screen")
+        notes, foreground = self._prepare_screen()
         data = session.capture(scope)
         note = (
             f"截图已附在下一轮消息里。场景哈希 {data['hash']}，"
@@ -1151,6 +1307,9 @@ class ToolRunner:
             )
         except Exception as exc:  # noqa: BLE001
             data["tree"] = "控件树读取失败：" + str(exc)[:120]
+        extra = self._document_context(data, foreground)
+        if notes or extra:
+            note = note + " " + "".join(notes + ([extra] if extra else []))
         return self._scene_image(data, note)
 
     def tool_crop_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
@@ -1914,6 +2073,31 @@ class ToolRunner:
                 "bytes": len(png),
             }
             return _json(payload), png
+
+        if action in ("zoom_in", "zoom_out", "zoom_reset", "zoom"):
+            state = viewer.state()
+            if not state:
+                raise RuntimeError("渲染窗口没有打开")
+            payload: dict[str, Any] = {}
+            if action == "zoom_in":
+                payload = {"delta": 10}
+            elif action == "zoom_out":
+                payload = {"delta": -10}
+            elif action == "zoom_reset":
+                payload = {"action": "reset"}
+            else:
+                payload = {"value": int(args.get("zoom") or 100)}
+            raw = module.request(int(state["port"]), "/api/zoom", payload, timeout=6)
+            info = json.loads(raw.decode("utf-8"))
+            info["note"] = f"渲染窗口字号现在是 {info.get('zoom')}%"
+            return info
+
+        if action == "read":
+            state = viewer.state()
+            if not state:
+                raise RuntimeError("渲染窗口没有打开")
+            raw = module.request(int(state["port"]), "/api/text", timeout=12)
+            return json.loads(raw.decode("utf-8"))
 
         if not reference:
             state = viewer.state()

@@ -51,6 +51,8 @@ namespace AleAIDoc
         private static System.Threading.Timer _watch;
         private static bool _apiOnly;
         private static bool _closing;
+        private static int _zoom = 100;
+        private static string _uiPath;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -90,6 +92,7 @@ namespace AleAIDoc
 
             Log("start pid=" + System.Diagnostics.Process.GetCurrentProcess().Id + " args=" + string.Join(" ", args));
             LoadHistory();
+            LoadZoom();
 
             // 已经有一个活着的窗口：把文件交给它，自己退出。
             if (!_apiOnly)
@@ -301,6 +304,78 @@ namespace AleAIDoc
             catch (Exception ex) { Log("history save failed: " + ex.Message); }
         }
 
+        // 缩放比例记在 viewer-ui.json，下次开窗还是用户习惯的大小。
+        private static void LoadZoom()
+        {
+            _uiPath = Path.Combine(_dataDir, "viewer-ui.json");
+            try
+            {
+                if (!File.Exists(_uiPath)) return;
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(_uiPath, Encoding.UTF8));
+                object value;
+                if (data != null && data.TryGetValue("zoom", out value))
+                {
+                    int zoom;
+                    if (int.TryParse(Convert.ToString(value), out zoom))
+                        _zoom = ClampZoom(zoom);
+                }
+            }
+            catch (Exception ex) { Log("zoom load failed: " + ex.Message); }
+        }
+
+        private static void SaveZoom()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(_uiPath)) return;
+                var data = new Dictionary<string, object> { { "zoom", _zoom } };
+                File.WriteAllText(_uiPath, new JavaScriptSerializer().Serialize(data), new UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log("zoom save failed: " + ex.Message); }
+        }
+
+        private static int ClampZoom(int value)
+        {
+            if (value < 70) return 70;
+            if (value > 200) return 200;
+            return value;
+        }
+
+        private static Response SetZoom(Request req)
+        {
+            int next = _zoom;
+            string action = BodyString(req, "action");
+            string raw = BodyString(req, "value");
+            string delta = BodyString(req, "delta");
+
+            if (!string.IsNullOrEmpty(action))
+            {
+                if (action == "reset") next = 100;
+                else if (action == "in") next = _zoom + 10;
+                else if (action == "out") next = _zoom - 10;
+            }
+            else if (!string.IsNullOrEmpty(raw))
+            {
+                int parsed;
+                if (int.TryParse(raw, out parsed)) next = parsed;
+            }
+            else if (!string.IsNullOrEmpty(delta))
+            {
+                int parsed;
+                if (int.TryParse(delta, out parsed)) next = _zoom + parsed;
+            }
+
+            _zoom = ClampZoom(next);
+            SaveZoom();
+            Log("zoom -> " + _zoom + "%");
+            WriteState();
+            return Json(new Dictionary<string, object>
+            {
+                { "ok", true }, { "zoom", _zoom },
+            });
+        }
+
         private static void PushHistory(string path)
         {
             History.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
@@ -455,6 +530,12 @@ namespace AleAIDoc
             if (path == "/api/screenshot")
                 return Screenshot();
 
+            if (path == "/api/zoom")
+                return SetZoom(req);
+
+            if (path == "/api/text")
+                return PageText();
+
             if (path == "/api/history")
             {
                 var items = new List<object>();
@@ -540,59 +621,17 @@ namespace AleAIDoc
             if (_apiOnly) return Error(409, "当前是无窗口模式");
             if (!_webReady || _view == null) return Error(409, "窗口还没准备好");
 
-            string raw = null;
-            Exception failure = null;
-            var pending = new System.Threading.Tasks.TaskCompletionSource<string>();
+            var outcome = RunScript(DiagScript, 4000);
+            if (outcome.Error != null) return Error(500, outcome.Error.Message);
+            if (outcome.Value == null) return Error(504, "页面没有回应");
 
-            // 注意：不能在 UI 线程上 Wait —— 脚本的回调也排在 UI 线程上，会死锁。
-            _form.BeginInvoke((Action)(() =>
+            return new Response
             {
-                try
-                {
-                    var task = _view.CoreWebView2.ExecuteScriptAsync(DiagScript);
-                    task.ContinueWith(t =>
-                    {
-                        if (t.IsFaulted)
-                            pending.TrySetException(t.Exception != null ? t.Exception.GetBaseException() : new Exception("脚本失败"));
-                        else
-                            pending.TrySetResult(t.Result);
-                    });
-                }
-                catch (Exception ex)
-                {
-                    pending.TrySetException(ex);
-                }
-            }));
-
-            try
-            {
-                if (!pending.Task.Wait(4000)) return Error(504, "页面脚本超时");
-                raw = pending.Task.Result;
-            }
-            catch (Exception ex)
-            {
-                failure = ex.GetBaseException();
-            }
-
-            if (failure != null) return Error(500, failure.Message);
-            if (raw == null) return Error(504, "页面没有回应");
-
-            try
-            {
-                // ExecuteScriptAsync 会把结果再包一层 JSON 字符串。
-                string payload = new JavaScriptSerializer().Deserialize<string>(raw);
-                return new Response
-                {
-                    Status = 200,
-                    ContentType = "application/json; charset=utf-8",
-                    Body = Encoding.UTF8.GetBytes(payload ?? "{}"),
-                    CacheControl = "no-store",
-                };
-            }
-            catch (Exception ex)
-            {
-                return Error(500, "解析体检结果失败：" + ex.Message);
-            }
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(outcome.Value),
+                CacheControl = "no-store",
+            };
         }
 
         // 把窗口里“看到的东西”直接导成 PNG。比抓屏稳：不受遮挡、缩放和焦点影响。
@@ -642,6 +681,112 @@ namespace AleAIDoc
             }
         }
 
+        // 把页面渲染出来的纯文本取回来。屏幕阅读器读公式会打结，助手要复述内容时，
+        // 拿这份文本比逐字抠 UIA 更稳。公式用 TeX 原文表示，代码块保留原文，
+        // 标题、列表、表格都给出行结构。
+        private const string TextScript =
+            "(function(){" +
+            "var root=document.getElementById('doc')||document.body;" +
+            "var out=[];" +
+            "function walk(node){" +
+            "if(node.nodeType===3){out.push(node.nodeValue);return;}" +
+            "if(node.nodeType!==1)return;" +
+            "var el=node,tag=el.tagName;" +
+            "if(el.classList&&el.classList.contains('katex')){" +
+            "var ann=el.querySelector('annotation');" +
+            "var tex=ann?ann.textContent:(el.getAttribute('aria-label')||'');" +
+            "out.push(' [公式：'+String(tex||'').trim()+'] ');return;}" +
+            "if(tag==='SCRIPT'||tag==='STYLE')return;" +
+            "if(tag==='PRE'){out.push('\\n```\\n'+el.textContent+'\\n```\\n');return;}" +
+            "if(tag==='TR'){var cells=el.querySelectorAll('th,td'),parts=[];" +
+            "for(var c=0;c<cells.length;c++){parts.push(cells[c].textContent.replace(/\\s+/g,' ').trim());}" +
+            "out.push('\\n| '+parts.join(' | ')+' |');return;}" +
+            "if(/^H[1-6]$/.test(tag)){out.push('\\n\\n'+new Array(parseInt(tag.charAt(1),10)+1).join('#')+' ');}" +
+            "else if(tag==='LI'){out.push('\\n- ');}" +
+            "else if(tag==='P'||tag==='DIV'||tag==='BLOCKQUOTE'){out.push('\\n');}" +
+            "else if(tag==='BR'){out.push('\\n');return;}" +
+            "for(var i=0;i<el.childNodes.length;i++)walk(el.childNodes[i]);}" +
+            "walk(root);" +
+            "return out.join('').replace(/\\n{3,}/g,'\\n\\n').trim();})()";
+
+        private static Response PageText()
+        {
+            if (_apiOnly) return Error(409, "当前是无窗口模式");
+            var outcome = RunScript(TextScript, 5000);
+            if (outcome.Error != null) return Error(500, outcome.Error.Message);
+            if (outcome.Value == null) return Error(504, "页面没有回应");
+            string text = outcome.Value;
+            bool truncated = text.Length > 20000;
+            if (truncated) text = text.Substring(0, 20000);
+            return Json(new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "file", _file },
+                { "zoom", _zoom },
+                { "text", text },
+                { "length", text.Length },
+                { "truncated", truncated },
+            });
+        }
+
+        private class ScriptOutcome
+        {
+            public string Value;
+            public Exception Error;
+        }
+
+        // 在 UI 线程上跑一段网页脚本，等结果回来。绝不能阻塞 UI 线程等自己。
+        private static ScriptOutcome RunScript(string script, int timeoutMs)
+        {
+            var outcome = new ScriptOutcome();
+            if (!_webReady || _view == null || _form == null)
+            {
+                outcome.Error = new InvalidOperationException("窗口还没准备好");
+                return outcome;
+            }
+
+            var pending = new System.Threading.Tasks.TaskCompletionSource<string>();
+            try
+            {
+                _form.BeginInvoke((Action)(() =>
+                {
+                    try
+                    {
+                        var task = _view.CoreWebView2.ExecuteScriptAsync(script);
+                        task.ContinueWith(t =>
+                        {
+                            if (t.IsFaulted)
+                                pending.TrySetException(t.Exception != null ? t.Exception.GetBaseException() : new Exception("脚本失败"));
+                            else
+                                pending.TrySetResult(t.Result);
+                        });
+                    }
+                    catch (Exception ex) { pending.TrySetException(ex); }
+                }));
+            }
+            catch (Exception ex)
+            {
+                outcome.Error = ex;
+                return outcome;
+            }
+
+            try
+            {
+                if (!pending.Task.Wait(timeoutMs))
+                {
+                    outcome.Error = new TimeoutException("页面脚本超时");
+                    return outcome;
+                }
+                string raw = pending.Task.Result;
+                outcome.Value = new JavaScriptSerializer().Deserialize<string>(raw);
+            }
+            catch (Exception ex)
+            {
+                outcome.Error = ex.GetBaseException();
+            }
+            return outcome;
+        }
+
         private static Response Doc(Request req)
         {
             string path;
@@ -662,6 +807,7 @@ namespace AleAIDoc
                 { "ok", true }, { "file", path },
                 { "name", string.IsNullOrEmpty(path) ? "" : Path.GetFileName(path) },
                 { "rev", rev }, { "updated", _lastChange },
+                { "zoom", _zoom },
             };
 
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -737,6 +883,7 @@ namespace AleAIDoc
                 { "hwnd_hex", _hwnd == IntPtr.Zero ? "" : _hwnd.ToString("X") },
                 { "pid", System.Diagnostics.Process.GetCurrentProcess().Id },
                 { "port", _port }, { "webview_ready", _webReady },
+                { "zoom", _zoom },
                 { "history", history },
                 { "window_title", string.IsNullOrEmpty(path) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(path) },
             };

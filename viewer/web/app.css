@@ -22,10 +22,13 @@ html, body {
   background: var(--bg);
   color: var(--fg);
   font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
-  font-size: 20px;
-  line-height: 1.8;
   -webkit-font-smoothing: antialiased;
 }
+
+/* 基准字号：html 16px，正文 1.25rem = 20px；Ctrl+= / Ctrl+- 改 html 的字号，
+   所有用 rem/em 的地方一起缩放，行宽也跟着变。 */
+html { font-size: 16px; }
+body { font-size: 1.25rem; line-height: 1.8; }
 
 body { padding-bottom: 60vh; }
 

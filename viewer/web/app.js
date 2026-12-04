@@ -3,6 +3,11 @@
 // 只做三件事：向本地服务要当前文件的内容、渲染成 HTML、发现文件变了就重画。
 // 渲染全部在浏览器里做（markdown-it + KaTeX + highlight.js），所以窗口本身
 // 不依赖 NVDA，也不依赖任何外网资源。
+//
+// 两个和读屏有关的细节，改动前请先想清楚：
+//   1. 状态栏每 500 毫秒都可能被轮询碰到。只在文字真的变了的时候写 DOM，
+//      否则 Chromium 会一直发无障碍事件，NVDA 的朗读就会被打断（用户说的“断断续续”）。
+//   2. 状态栏对屏幕阅读器是装饰，统一 aria-hidden，避免整页朗读时被念到。
 
 (function () {
   'use strict';
@@ -14,7 +19,19 @@
   var panel = document.getElementById('panel');
   var histList = document.getElementById('histList');
 
-  var state = { rev: 0, file: '', text: '', rendered: false, first: true };
+  var BASE_FONT = 16;
+  var MIN_ZOOM = 70;
+  var MAX_ZOOM = 200;
+
+  var state = {
+    rev: 0,
+    file: '',
+    text: '',
+    rendered: false,
+    first: true,
+    zoom: 0,
+    status: ''
+  };
 
   var parser = window.markdownit({
     html: true,
@@ -73,9 +90,36 @@
     }
   }
 
+  // 只在文字变化时写 DOM：这条是“朗读不卡顿”的关键。
   function setStatus(text, kind) {
+    if (text === state.status) {
+      if (statusEl.className !== (kind || '')) statusEl.className = kind || '';
+      return;
+    }
+    state.status = text;
     statusEl.textContent = text;
     statusEl.className = kind || '';
+  }
+
+  function applyZoom(percent) {
+    var value = Math.round(percent);
+    if (value < MIN_ZOOM) value = MIN_ZOOM;
+    if (value > MAX_ZOOM) value = MAX_ZOOM;
+    if (value === state.zoom) return;
+    state.zoom = value;
+    document.documentElement.style.fontSize = (BASE_FONT * value / 100) + 'px';
+    try { window.localStorage.setItem('aleai.zoom', String(value)); } catch (e) { /* 忽略 */ }
+  }
+
+  function nudgeZoom(steps) {
+    var next = (state.zoom || 100) + steps * 10;
+    applyZoom(next);
+    // 把新比例告诉宿主，它会记住并写进 viewer-ui.json。
+    fetch('/api/zoom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: next })
+    }).catch(function () { /* 宿主暂时不应答也不影响继续看 */ });
   }
 
   function renderDocument(text) {
@@ -90,38 +134,44 @@
 
   function updateHeader(data) {
     if (data.name) {
-      titleEl.textContent = data.name;
-      titleEl.title = data.file || '';
-      document.title = 'AleAI 文档 — ' + data.name;
-    } else {
+      var name = data.name;
+      if (titleEl.textContent !== name) {
+        titleEl.textContent = name;
+        titleEl.title = data.file || '';
+      }
+      if (document.title !== 'AleAI 文档 — ' + name) document.title = 'AleAI 文档 — ' + name;
+    } else if (titleEl.textContent !== '还没有打开文件') {
       titleEl.textContent = '还没有打开文件';
     }
+    var zoom = data.zoom || 100;
     var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
-    setStatus('实时渲染' + stamp, 'live');
+    setStatus('实时渲染 · ' + zoom + '%' + stamp, 'live');
   }
 
   function poll() {
     var headers = {};
     if (state.rev) headers['If-None-Match'] = '"' + state.rev + '"';
     fetch('/api/doc', { headers: headers, cache: 'no-store' }).then(function (response) {
-      if (response.status === 304) {
-        setStatus('实时渲染 · 没有新改动', 'live');
-        return null;
-      }
+      if (response.status === 304) return null;  // 没变就不碰任何 DOM
       return response.json();
     }).then(function (data) {
       if (!data || !data.ok) return;
       var changed = data.rev !== state.rev || data.file !== state.file;
+      var textChanged = data.markdown !== state.text;
       state.rev = data.rev;
       state.file = data.file || '';
+      state.text = data.markdown || '';
       updateHeader(data);
+      if (data.zoom && data.zoom !== state.zoom) applyZoom(data.zoom);
       if (data.missing) {
-        docEl.innerHTML = '<div id="empty">文件已不在原来的位置：' + escapeHtml(data.file || '') + '</div>';
+        if (docEl.querySelector('#empty') === null) {
+          docEl.textContent = '文件已不在原来的位置：' + state.file;
+        }
         return;
       }
-      if (changed || !state.rendered) {
+      if (textChanged || !state.rendered) {
         var anchor = scrollAnchor();
-        renderDocument(data.markdown);
+        renderDocument(state.text);
         if (state.first) {
           state.first = false;
           (document.scrollingElement || document.documentElement).scrollTop = 0;
@@ -129,15 +179,11 @@
           restoreScroll(anchor);
         }
         if (panel.hidden === false) loadHistory();
+      } else if (changed) {
+        state.first = false;
       }
     }).catch(function () {
       setStatus('渲染服务没有响应，正在重试…', 'error');
-    });
-  }
-
-  function escapeHtml(text) {
-    return String(text).replace(/[&<>"']/g, function (ch) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
     });
   }
 
@@ -162,7 +208,10 @@
         histList.appendChild(li);
       });
       if (!data.history.length) {
-        histList.innerHTML = '<li class="sub">还没有历史记录。</li>';
+        var empty = document.createElement('li');
+        empty.className = 'sub';
+        empty.textContent = '还没有历史记录。';
+        histList.appendChild(empty);
       }
     }).catch(function () { /* 面板打不开就算了 */ });
   }
@@ -188,21 +237,62 @@
     if (show) loadHistory();
   }
 
+  function closeWindow() {
+    setStatus('正在关闭…', 'live');
+    fetch('/api/close', { method: 'POST' }).catch(function () { /* 已经关了 */ });
+  }
+
   histBtn.addEventListener('click', function () { togglePanel(); });
 
   document.addEventListener('keydown', function (event) {
-    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    var tag = (event.target && event.target.tagName) || '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA';
+
+    if (event.ctrlKey && !event.altKey && !event.metaKey) {
+      var key = event.key;
+      if (key === 'w' || key === 'W') {
+        closeWindow();
+        event.preventDefault();
+        return;
+      }
+      if (key === '=' || key === '+') {
+        nudgeZoom(1);
+        event.preventDefault();
+        return;
+      }
+      if (key === '-' || key === '_') {
+        nudgeZoom(-1);
+        event.preventDefault();
+        return;
+      }
+      if (key === '0') {
+        applyZoom(100);
+        fetch('/api/zoom', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ value: 100 })
+        }).catch(function () { });
+        event.preventDefault();
+        return;
+      }
+    }
+
+    if (typing) return;
     if (event.key === 'h' || event.key === 'H') {
-      var tag = (event.target && event.target.tagName) || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       togglePanel();
       event.preventDefault();
+      return;
     }
     if (event.key === 'Escape' && !panel.hidden) {
       togglePanel(false);
       event.preventDefault();
     }
   });
+
+  try {
+    var saved = parseInt(window.localStorage.getItem('aleai.zoom') || '0', 10);
+    if (saved >= MIN_ZOOM && saved <= MAX_ZOOM) applyZoom(saved);
+  } catch (e) { /* 忽略 */ }
 
   poll();
   window.setInterval(poll, 500);

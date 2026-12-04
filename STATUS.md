@@ -1,8 +1,37 @@
-# 状态清单（更新：0.1.13 验证码 60 秒硬倒计时）
+# 状态清单（更新：0.1.14 坐标护栏）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.13
+- 当前版本：0.1.14
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.14 坐标护栏：乱点和“鼠标飞出去”（已在本机验证）
+
+实测那一轮：`click_sequence` 带 hash `…229-a95898`（780×780 的方图）却传了
+`[[821,509],[829,610],[1072,595]]`，被 0.1.12 加的边界检查拦下（“不在图片 780x780 内”）。
+但紧接着两次成功的点击没有记录参数，看不清它点的是哪张图——于是同时补了三层。
+
+根因（执行树核对）：
+
+- `SceneTree.image_to_screen()` 是 `left + x * width / image_width`，
+  **要求图片宽高比与屏幕矩形一致**。`captcha_candidates` 的拼接图、`som_grid` 九宫格
+  这类图不满足这个前提，x 和 y 会按两个不同比例放大（方图对 1920×1080：x 方向 2.46 倍、
+  y 方向 1.38 倍），坐标直接被推到屏幕外。
+- `_normalize_shot()` 对 `screen.Shot` 用的是 `result.width/height`（**编码前**的物理尺寸），
+  而 `_encode` 会把宽度压到 1600。宽图不走 `scale_to_height` 时，节点记录的图片尺寸比真实
+  JPEG 大，比例就整体算错。
+
+修复：
+
+- `scene_tools._check_point`：宽高比与屏幕矩形相差超过 2% 的图，禁止坐标点击，
+  提示改用 `mark_scene`/`captcha_candidates` 的编号（`click_mark`）。
+- `scene_tools._check_screen_point`：换算结果必须落在虚拟屏幕内，否则报错而不是移动鼠标；
+  `click`/`drag`/`scroll` 统一走这道检查。
+- `_normalize_shot`：`Shot` 不再信任 `result.width/height`，一律用 JPEG 的真实尺寸。
+- `__init__.py` 新增 `CLICK_TOOLS`：`click_scene`/`click_mark`/`click_sequence`/`drag_scene`/
+  `scroll_scene` **成功时也记录参数**，下次能直接看出它点的是哪张图、哪个坐标。
+
+验证：新增 3 个护栏测试（变形图拒绝、屏幕外拒绝、正常点击仍返回 960,540），
+`pytest` 50 passed，8 个测试文件单独运行全部通过。
 
 ## 0.1.13 验证码 60 秒硬倒计时（已在本机验证）
 

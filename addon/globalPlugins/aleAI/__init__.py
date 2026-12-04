@@ -80,6 +80,14 @@ MUTATING_TOOLS = {
     "drag_scene",
     "scroll_scene",
 }
+# 鼠标类工具即使成功也要记参数：出问题时要能看到它点的是哪张图、哪个坐标。
+CLICK_TOOLS = {
+    "click_scene",
+    "click_mark",
+    "click_sequence",
+    "drag_scene",
+    "scroll_scene",
+}
 SCENE_PENALTY_MESSAGE = (
     "已连续失败两次：本轮不要再截图、放大或编号。"
     "若已经有坐标，直接用 click_scene 或 click_sequence 点；"
@@ -964,8 +972,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             brief = ""
                         if brief:
                             detail["brief"] = brief[:80]
-                        # 失败时一定要带上参数，否则事后查日志不知道模型传了什么。
-                        if call.name in SCENE_TOOLS or not ok:
+                        # 失败时一定要带上参数，否则事后查日志不知道模型传了什么；
+                        # 鼠标类成功时也记，方便核对点的是哪张图、哪个坐标。
+                        if not ok or call.name in SCENE_TOOLS or call.name in CLICK_TOOLS:
                             detail["args"] = str(call.arguments)[:200]
                         if not ok:
                             detail["error"] = output[:240]

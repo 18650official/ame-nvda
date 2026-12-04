@@ -360,6 +360,7 @@ class SceneSession:
         # 先校验图片坐标，再做屏幕映射：越界时不该先算出一个屏幕点。
         self._check_point(node, x, y)
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
+        self._check_screen_point(screen_x, screen_y)
         if button == "left" and int(count) == 1 and int(hold_ms) == 0:
             self.actions.click_human(screen_x, screen_y)
         else:
@@ -395,6 +396,8 @@ class SceneSession:
         self._check_point(node, x2, y2)
         screen_x1, screen_y1 = self.tree.point_to_screen(node.hash, float(x1), float(y1))
         screen_x2, screen_y2 = self.tree.point_to_screen(node.hash, float(x2), float(y2))
+        self._check_screen_point(screen_x1, screen_y1)
+        self._check_screen_point(screen_x2, screen_y2)
         self.actions.mouse_drag(
             screen_x1, screen_y1, screen_x2, screen_y2, duration_ms=duration_ms
         )
@@ -419,6 +422,7 @@ class SceneSession:
             raise RuntimeError("滚动格数不能为 0")
         self._check_point(node, x, y)
         screen_x, screen_y = self.tree.point_to_screen(node.hash, float(x), float(y))
+        self._check_screen_point(screen_x, screen_y)
         self.actions.mouse_scroll(screen_x, screen_y, clicks)
         stale = self._after_mouse()
         return {
@@ -462,7 +466,9 @@ class SceneSession:
         elif hasattr(result, "jpeg"):
             jpeg = result.jpeg
             rect = (result.left, result.top, result.width, result.height)
-            size = (result.width, result.height)
+            # 不要用 result.width/height：那是编码前的物理尺寸，screen._encode 可能
+            # 已经把 JPEG 缩到 max_width，两者不一致时坐标换算的放大比例就错了。
+            size = None
         else:
             raise RuntimeError("截图函数返回值无法识别")
         if not jpeg:
@@ -494,6 +500,38 @@ class SceneSession:
         if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
             raise RuntimeError(
                 f"坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内"
+            )
+        # 拼接图、九宫格这类图的宽高比和它对应的屏幕矩形不一致，
+        # 拿图片坐标去换算会按两个不同的比例放大，点出来能飞到屏幕外。
+        if node.image_width and node.image_height and node.width and node.height:
+            image_ratio = node.image_width / node.image_height
+            rect_ratio = node.width / node.height
+            if abs(image_ratio - rect_ratio) > max(0.02, rect_ratio * 0.02):
+                raise RuntimeError(
+                    f"这张图是拼接/变形图（图片 {node.image_width}x{node.image_height} 对应屏幕 "
+                    f"{node.width}x{node.height}，宽高比不一致），不能用坐标点击；"
+                    "请用 mark_scene 或 captcha_candidates 的编号 click_mark，或回原图再点"
+                )
+
+    @staticmethod
+    def _virtual_screen() -> tuple[int, int, int, int]:
+        try:
+            import screen as screen_mod
+
+            values = screen_mod.virtual_screen()
+            return (int(values[0]), int(values[1]), int(values[2]), int(values[3]))
+        except Exception:  # noqa: BLE001
+            return (0, 0, 0, 0)
+
+    def _check_screen_point(self, sx: int, sy: int) -> None:
+        """换算出来的屏幕坐标必须落在虚拟屏幕内，否则宁可报错也不要让鼠标飞出去。"""
+        vx, vy, vw, vh = self._virtual_screen()
+        if vw <= 0 or vh <= 0:
+            return
+        if not (vx <= sx < vx + vw and vy <= sy < vy + vh):
+            raise RuntimeError(
+                f"换算出的屏幕坐标 {sx},{sy} 不在屏幕范围 "
+                f"({vx},{vy},{vw}x{vh}) 内，已放弃这次点击；请重新截图后再算坐标"
             )
 
     @staticmethod

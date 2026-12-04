@@ -568,5 +568,50 @@ class MousePrimitiveTests(unittest.TestCase):
             actions.mouse_release("wheel")
 
 
+class CoordinateGuardTests(unittest.TestCase):
+    """坐标换算的两道护栏：变形图不许点、算出屏幕外的坐标不许点。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.session = SceneSession(
+            self.dir,
+            max_depth=3,
+            target_height=720,
+            max_variant_depth=8,
+            capture=FakeCapture(),
+            ops=FakeOps(),
+            actions=FakeActions(),
+            image=FakeImageProcess(),
+            image_port=37660,
+        )
+        self.master = self.session.capture()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_click_rejects_distorted_variant(self):
+        node = self.session.tree.nodes[self.master["hash"]]
+        # 模拟 candidates 那种拼接图：图片宽高比和屏幕矩形不一致
+        node.image_width, node.image_height = 600, 440
+        with self.assertRaises(RuntimeError) as ctx:
+            self.session.click(self.master["hash"], 10, 10)
+        self.assertIn("拼接", str(ctx.exception))
+
+    def test_click_rejects_off_screen_point(self):
+        original = SceneSession.__dict__["_virtual_screen"]
+        SceneSession._virtual_screen = staticmethod(lambda: (0, 0, 10, 10))
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                self.session.click(self.master["hash"], 640, 360)
+        finally:
+            SceneSession._virtual_screen = original
+        self.assertIn("不在屏幕范围", str(ctx.exception))
+
+    def test_normal_click_still_works(self):
+        result = self.session.click(self.master["hash"], 640, 360)
+        self.assertEqual(list(result["screen"]), [960, 540])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

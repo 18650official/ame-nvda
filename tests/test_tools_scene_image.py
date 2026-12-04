@@ -12,13 +12,20 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1] / "addon" / "globalPlugins" / "
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
-for _name in ("actions", "screen", "tree"):
-    if _name not in sys.modules:
+_saved_modules = {_name: sys.modules.get(_name) for _name in ("actions", "screen", "tree")}
+try:
+    for _name in ("actions", "screen", "tree"):
         _module = types.ModuleType(_name)
         _module.__getattr__ = lambda attr: (lambda *a, **k: None)  # type: ignore[attr-defined]
         sys.modules[_name] = _module
-
-import tools  # noqa: E402
+    import tools  # noqa: E402
+finally:
+    # 别把桩模块留在 sys.modules 里，否则会污染同一进程里的其它测试。
+    for _name, _module in _saved_modules.items():
+        if _module is None:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _module
 
 
 class FakeScene:

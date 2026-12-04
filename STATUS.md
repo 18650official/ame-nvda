@@ -42,8 +42,11 @@
     `capture_scene` 上限 3、`captcha_zoom` 4、`crop_scene` 4、`process_scene` 5。
     超限直接返回错误文案并把模型推向编号/点击，日志记 `captcha_tool_cap`。
     提示词劝不住 8 次截图，限额劝得住。
-- `tests/test_prompts.py`：守住“规则 50 必须包含 quantize/colorblind/som_grid/process_scene”、
-  “规则 58 禁止目测”、“催点话术不得鼓励盲点”。`pytest` 54 passed。
+- `scene_tools.py`：宽高比检查抽成 `_check_ratio()`，并接到 `mark()` 上——
+  在 som_grid/montage 这类拼接图上编号，算出的屏幕坐标一定是错的，直接报错，
+  提示改用等比变体（contrast/quantize/colorblind）再编号。
+- `tests/`：`test_prompts.py` 守提示词；`test_scene_tools.py` 补了“拼接图禁止编号”
+  与“marks 中心点换算到 1920×1080 应为 180,180”。`pytest` 56 passed。
 
 ## 0.1.14 坐标护栏：乱点和“鼠标飞出去”（已在本机验证）
 

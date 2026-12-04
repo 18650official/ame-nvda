@@ -494,6 +494,7 @@ namespace AleAIDoc
                     { "rev", _rev },
                     { "webview_ready", _webReady },
                     { "updated", _lastChange },
+                    { "zoom", _zoom },
                     { "api_only", _apiOnly },
                     { "window_title", string.IsNullOrEmpty(_file) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(_file) },
                 };

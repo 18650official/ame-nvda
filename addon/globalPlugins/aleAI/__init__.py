@@ -42,6 +42,7 @@ import consent as consent_mod  # noqa: E402
 import knowledge  # noqa: E402
 import policy  # noqa: E402
 import prompts  # noqa: E402
+import review as review_mod  # noqa: E402
 import scene_tools  # noqa: E402
 import tools as tools_mod  # noqa: E402
 import tree  # noqa: E402
@@ -70,16 +71,7 @@ SCENE_LOOK_TOOLS = {
     "captcha_zoom",
     "captcha_candidates",
 }
-MUTATING_TOOLS = {
-    "click",
-    "type_text",
-    "press_keys",
-    "focus_node",
-    "invoke_node",
-    "click_scene",
-    "drag_scene",
-    "scroll_scene",
-}
+MUTATING_TOOLS = set(review_mod.MUTATING_TOOLS)
 # 鼠标类工具即使成功也要记参数：出问题时要能看到它点的是哪张图、哪个坐标。
 CLICK_TOOLS = {
     "click_scene",
@@ -171,6 +163,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             capture=self._scene_capture,
         )
         self.runner = tools_mod.ToolRunner(self, self.scene_session)
+        # 动作后回看闸门：动作之后必须补一次截图 + 控件树，否则下一个动作直接拦下。
+        self.review = review_mod.ActionReview()
 
         self.window: ChatWindow | None = None
         self.busy = False
@@ -772,6 +766,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self._captcha_urge20 = False
             self._captcha_urge8 = False
             self._captcha_forced = False
+            # 新一轮：上一轮的截图哈希和坐标一律不许直接拿来点。
+            self.review.reset_turn()
             # 用户一开口提到验证码就开始计时，不等模型自己调 enter_captcha_mode：
             # 它不调的话，整套倒计时策略就永远不会生效。
             if "验证码" in _user_text or "captcha" in _user_text.lower():
@@ -957,14 +953,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     blocked = bool(over_budget) or (
                         call.name in SCENE_LOOK_TOOLS and self._scene_blocked
                     )
+                    review_block = "" if blocked else self._review_guard(call.name, call.arguments)
+                    blocked = blocked or bool(review_block)
                     if not blocked and call.name in MUTATING_TOOLS and self.policy.want_before_action():
                         shot = self._grab("操作前截图")
                         if shot:
                             action_images.append(shot)
                     log.info('Ale AI: 调用工具 %s %s', call.name, call.arguments[:200])
+                    ok = False
                     if blocked and over_budget:
                         output, image = over_budget, None
                         self.log_event("captcha_tool_cap", tool=call.name)
+                    elif blocked and review_block:
+                        output, image = review_block, None
+                        self.log_event("review_block", tool=call.name)
                     elif blocked:
                         output, image = (
                             '{"ok": false, "error": "本轮已停用截图、放大与编号（连续失败两次）。'
@@ -1011,6 +1013,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                     self.log_event("scene_penalty")
                             else:
                                 self._scene_failures = 0
+                    if not blocked:
+                        # 真实执行过的动作才更新回看状态：被拦下的调用什么都没改。
+                        self.review.note(call.name, ok, self._json_hash(output))
                     if not blocked and call.name in MUTATING_TOOLS and self.policy.want_after_action():
                         shot = self._grab("操作后截图")
                         if shot:
@@ -1139,6 +1144,52 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             )
         self._captcha_used[name] = used + 1
         return ""
+
+    def _review_guard(self, name: str, arguments: str) -> str:
+        """动作后没回看就直接拦下；返回错误文本，空串表示放行。
+
+        验证码最后 20 秒（催点话术已经禁止再截图）和"已停用看图"的惩罚状态例外，
+        否则会把封存的那套 60 秒流程卡死。
+        """
+        if self._scene_blocked:
+            return ""
+        if self.captcha_mode and self._captcha_urge20:
+            return ""
+        cap = CAPTCHA_TOOL_LIMITS["capture_scene"]
+        if self.captcha_mode and self._captcha_used.get("capture_scene", 0) >= cap:
+            # 截图额度已经用完，再逼它截图只会撞上限额，回看只能算作已完成。
+            self.review.mark_shot()
+        error = self.review.blocking(name)
+        if error:
+            return error
+        if name in review_mod.CLICK_TOOLS:
+            return self.review.stale(self._json_hash(arguments), self._ancestors)
+        return ""
+
+    @staticmethod
+    def _json_hash(text: str) -> str:
+        """从工具参数或工具返回值里取 hash；不是 JSON 就返回空串。"""
+        if isinstance(text, dict):
+            return str(text.get("hash", "") or "")
+        try:
+            data = json.loads(text or "{}")
+        except Exception:  # noqa: BLE001
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        return str(data.get("hash", "") or "")
+
+    def _ancestors(self, hash_value: str) -> list[str]:
+        """沿父节点往上走，返回哈希自己加全部祖先（用来判断是不是本轮截图的派生图）。"""
+        nodes = self.scene_session.tree.nodes
+        chain: list[str] = []
+        seen: set[str] = set()
+        node = nodes.get(str(hash_value))
+        while node is not None and node.hash not in seen:
+            seen.add(node.hash)
+            chain.append(node.hash)
+            node = nodes.get(node.parent) if node.parent else None
+        return chain
 
     def _brief_text(self, arguments: str) -> str:
         try:

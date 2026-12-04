@@ -1,8 +1,51 @@
-# 状态清单（更新：0.1.15 验证码图像工程）
+# 状态清单（更新：0.1.16 动作后强制回看）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.15
+- 当前版本：0.1.16（0.1.15 封存版仍在 `stable-0.1.15` 分支，未改动）
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.16 动作后强制回看，点击只认本轮截图
+
+0.1.15 部署后实测（`ale-ai.log` 17:42–17:44 三段）暴露三件事：
+
+- **动作后不回看**：17:42:52 点完 `click_sequence`，17:43:07 空手结束；17:43:11 和 17:44:10
+  两次用**同一个哈希、同一组坐标**原样重放，中间只多了一次截图，没有读控件树。
+  验证码输入和点“确定”之后也没有截图确认，凭“应该成功了”收尾。
+- **图像工程没成体系**：`scene.json` 里最近四轮（17:27–17:44）只出现过 1 次 `contrast`
+  （17:34:28 裁提示图标），`quantize`、`colorblind`、`som_grid` 一次都没有；`process_scene`
+  大多被当成裁图工具用（crop + scale），裁出来的非等比图再被 `captcha_candidates` 拒绝。
+  整段会话里 contrast + quantize 同时出现只有 17:05:09 那一次。`process_scene` 的工具说明
+  （模型每一步都能看到的那段 schema）也确实没列这三个操作，规则 50 则埋在 64 条规则里。
+- **验证码点击没有“操作后截图”**：`click_sequence` / `click_mark` 不在 `MUTATING_TOOLS` 里，
+  于是最关键的这次点击既不触发操作前截图，也不触发操作后截图。
+
+改动：
+
+- `prompts.py`
+  - 工作规则最前面加 ★1–★4 铁律：动作后必须 `capture_scene` 拿新图 + `read_tree`/`get_focus`
+    拿控件树，两样齐了才能做下一个动作；动作前的哈希、坐标、映射、旧结论全部作废；
+    失败不许原样重放；验证码同样适用（一轮内可以连着认图，但每次点击/输入/提交后必须回看）。
+  - 新增规则 65：图标类验证码看不清先做图像工程（contrast + quantize，必要时 colorblind、
+    som_grid），只放大不增强等于没看。
+  - `SUMMARIZE_PROMPT` 不再把截图哈希、坐标、编号映射写进摘要。
+- `tools.py`
+  - `process_scene` 说明补上 `contrast`、`quantize`、`colorblind` 并给示例。
+  - `mark_scene` 的 `boxes` 改为可选（`mark()` 本来就支持自动检测，schema 之前写错了）。
+  - `click_scene`/`click_sequence`/`click_mark` 说明加“动作之后必须重新截图确认”。
+- `review.py`（新增）：动作后回看闸门。
+  - 动作之后缺截图或缺控件树：下一个动作直接返回错误、不执行（`review_block` 事件）。
+  - 按哈希点击只认本回合 `capture_scene` 的图或它的派生图；动作之前、上一轮的哈希拒绝。
+  - 验证码最后 20 秒（催点话术已经禁止截图）、`_scene_blocked` 惩罚状态、
+    截图额度用尽这三种情况放行，不碰封存的 60 秒流程。
+- `__init__.py`
+  - `MUTATING_TOOLS` 改为引用 `review.MUTATING_TOOLS`，补上 `click_sequence`、`click_mark`、
+    `minimize_window`、`restore_chat`、`run_powershell`、`windows_action`。
+  - 工具分发接上闸门，新回合清空“可点击哈希”。
+  - 失败的动作不改变回看状态（被拦下的调用什么都没改）。
+
+测试：`tests/test_review.py` 新增 7 条，全套 63 passed。
+
+回退：`git checkout stable-0.1.15` 即回到 0.1.15 封存版；本改动在 `fix/post-action-review` 分支。
 
 ## 0.1.15 验证码恢复图像工程，堵住"乱点"
 

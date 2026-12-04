@@ -143,3 +143,16 @@ def test_click_sequence_keeps_plain_image_points():
     runner, scene = _click_runner()
     runner.tool_click_sequence({"hash": "m", "points": [[11, 22]], "delay_ms": 150})
     assert scene.clicks == [(11.0, 22.0)], scene.clicks
+
+
+def test_process_scene_refuses_crop():
+    """裁切会把图改小、屏幕矩形没变，坐标会被放大好几倍，必须在工具层拦住。"""
+    runner = tools.ToolRunner(FakePlugin(), FakeScene())
+    try:
+        runner.tool_process_scene(
+            {"hash": "h", "ops": [{"op": "crop", "x1": 0, "y1": 0, "x2": 10, "y2": 10}]}
+        )
+    except Exception as exc:  # noqa: BLE001
+        assert "crop_scene" in str(exc), str(exc)
+    else:
+        raise AssertionError("process_scene 不应该接受 crop")

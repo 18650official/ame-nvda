@@ -510,9 +510,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ops 是操作数组，例如 [{\"op\":\"contrast\",\"factor\":1.6},{\"op\":\"quantize\",\"colors\":256}]、"
                 "[{\"op\":\"colorblind\",\"mode\":\"protan\"}]、[{\"op\":\"threshold\",\"value\":120}]、"
                 "[{\"op\":\"canny\",\"low\":50,\"high\":150}]、[{\"op\":\"overlay_boxes\",\"boxes\":[[x1,y1,x2,y2]],"
-                "\"labels\":[\"A\"]}]。可用操作：contrast、quantize、colorblind、crop、scale、gray、invert、"
+                "\"labels\":[\"A\"]}]。可用操作：contrast、quantize、colorblind、scale、gray、invert、"
                 "channel、equalize、edges、denoise、threshold、som_grid、som_boxes、canny、template_match、"
-                "montage、overlay_boxes。图标颜色相近先用 contrast 加 quantize，再不行用 colorblind；"
+                "montage、overlay_boxes。裁切不要用这里，用 crop_scene（裁切会换屏幕矩形，这里的变体只改图）。"
+                "图标颜色相近先用 contrast 加 quantize，再不行用 colorblind；"
                 "处理后的变体坐标仍用同一哈希映射屏幕坐标。"
             ),
             "parameters": {
@@ -1412,6 +1413,15 @@ class ToolRunner:
         ops = args.get("ops")
         if not isinstance(ops, list) or not ops:
             raise RuntimeError("ops 必须是非空数组")
+        for item in ops:
+            name = str((item or {}).get("op", "") if isinstance(item, dict) else item).strip()
+            if name == "crop":
+                # 变体继承的是父图的屏幕矩形，图被裁小、矩形没变，坐标会被放大好几倍。
+                # 裁切必须走 crop_scene，那里会把新的屏幕矩形一起算出来。
+                raise RuntimeError(
+                    "process_scene 不做裁切：裁小图后屏幕矩形还是整张父图，坐标会被放大几倍、"
+                    "点出去就是乱飞。要裁切请用 crop_scene，裁完再 process_scene 做增强。"
+                )
         data = session.process(hash, ops)
         note = (
             f"已处理并保存为变体 {data['hash']}，图片 {data['width']}x{data['height']}，"

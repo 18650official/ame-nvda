@@ -82,11 +82,22 @@
 - `prompts.py` 规则 66：图片坐标就是那张图的像素（图宽不超过 1280）；编号图只读编号，
   点击用 `click_mark` 或 `click_sequence(points=[编号…])`；`marks` 的 screen 是屏幕坐标。
 
+同一轮还暴露了第二个坑，正是“特殊截图没有重新继承矩形”：
+
+- `process_scene(ops=[{"op":"crop"},…])` 建的变体只换图、**不换屏幕矩形**。日志里
+  节点 461（`crop,contrast,quantize,scale`，图片 532x276）和 463（`crop`，280x330）
+  的屏幕矩形都还是 0,0 1920x1080。在它们上面换算，坐标会被放大 3 倍以上。
+  模型这轮恰好用 464（原图）和 476（整屏 3 倍编号图）点击，没直接踩到，但 467/469/475
+  这条链已经是坏的（18:12:57 `mark_scene` 就被“拼接/变形图”拒了）。
+- 修法：`process_scene` 一律拒绝 `crop`（工具层和 `SceneSession._normalize_ops` 各拦一次），
+  裁切只能走 `crop_scene`——那里会把新的屏幕矩形算出来。`captcha_zoom` 内部用的是
+  `crop()` + `process(scale)`，不受影响。
+
 另外核实：18:13:37 那次“登录”点击**没有**重新截图，用的是 18:13:17 的 476；
 当时只剩 16 秒，处于催点豁免区，回看闸门放行——这次飞出去是坐标空间混了，不是闸门没开。
 
-测试：新增 5 条（编号图不超 1280、process 结果不超 1280、click_sequence 认编号、
-认 marks 的 screen、普通图片坐标照旧），全套 69 passed。
+测试：新增 6 条（编号图不超 1280、process 结果不超 1280、click_sequence 认编号、
+认 marks 的 screen、普通图片坐标照旧、process_scene 拒绝 crop），全套 70 passed。
 
 ### 0.1.16 修正：模块名 `review` 撞上 NVDA 自带的 review.py
 

@@ -588,6 +588,12 @@ class SceneSession:
             name = str(item.get("op", "")).strip()
             if not name:
                 raise RuntimeError("图像操作缺少 op 名称")
+            if name == "crop":
+                # 变体继承父图的屏幕矩形；图被裁小、矩形没变，坐标会被放大几倍。
+                raise RuntimeError(
+                    "process 不做裁切：裁小图后屏幕矩形还是整张父图，坐标会被放大几倍；"
+                    "要裁切请用 crop()，裁完再 process()"
+                )
             normalized.append({**item, "op": name})
         return normalized
 

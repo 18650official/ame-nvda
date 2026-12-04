@@ -28,6 +28,26 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
+def pad_region(
+    x1: float, y1: float, x2: float, y2: float, width: int, height: int, pad: float = 0.05
+) -> tuple[int, int, int, int]:
+    """把矩形四周各扩一点，再夹回图片范围。
+
+    裁得太紧会把首尾字符切掉一角：W 少一条左臂就读成 Y，5 少了右边的碗就读成 S。
+    2026-12-04 那张 YCDS（实际 WCD5）就是左右各被切了几像素，中间两个字母没碰到边缘才读对。
+    """
+    left, top, right, bottom = int(x1), int(y1), int(x2), int(y2)
+    if width <= 0 or height <= 0:
+        return left, top, right, bottom
+    span_x = max(1, int(round((right - left) * pad)))
+    span_y = max(1, int(round((bottom - top) * pad)))
+    left = max(0, min(left - span_x, width - 1))
+    top = max(0, min(top - span_y, height - 1))
+    right = min(width, max(right + span_x, left + 1))
+    bottom = min(height, max(bottom + span_y, top + 1))
+    return left, top, right, bottom
+
+
 # 易混字符的结构差异，给 verify_char 当默认判断依据。
 CHAR_HINTS: dict[tuple[str, ...], str] = {
     ("0", "D"): "0 是闭合椭圆，整圈都是弧，没有直边；D 有一条直边加一段弧，直边和弧相接处是尖角。",
@@ -1223,15 +1243,53 @@ class ToolRunner:
             raise RuntimeError(f"视觉模型没有返回任何字符（finish={finish}）")
         return text, client.model
 
+    def _padded_captcha_image(self, session: Any, hash: str) -> Any:
+        """模型常常只给一个裁好的哈希；如果是裁切节点，就回父图按留边距重裁一次。
+
+        裁切节点里只存了屏幕矩形，没有存源图上的位置，但父节点的矩形和图片尺寸都在，
+        所以可以把它换算回父图坐标，补上被切掉的那几像素。
+        """
+        nodes = session.tree.nodes
+        node = nodes.get(hash)
+        if node is None or getattr(node, "kind", "") == "capture":
+            return session.image(hash)
+        # 变体（放大/滤镜）的屏幕矩形和父裁切块相同，退到它上面那一层再算。
+        if getattr(node, "kind", "") == "variant" and node.parent in nodes:
+            node = nodes[node.parent]
+        parent = nodes.get(getattr(node, "parent", ""))
+        if (
+            parent is None
+            or getattr(node, "kind", "") != "crop"
+            or not parent.width
+            or not parent.height
+            or not parent.image_width
+            or not parent.image_height
+        ):
+            return session.image(hash)
+        scale_x = parent.image_width / parent.width
+        scale_y = parent.image_height / parent.height
+        x1 = (node.left - parent.left) * scale_x
+        y1 = (node.top - parent.top) * scale_y
+        x2 = x1 + node.width * scale_x
+        y2 = y1 + node.height * scale_y
+        box = pad_region(x1, y1, x2, y2, parent.image_width, parent.image_height)
+        return session.crop(parent.hash, *box)
+
     def tool_read_captcha(self, args: dict[str, Any]) -> Any:
         """原图加三种色盲滤镜，各自在不带上下文的新请求里读一次，取多数。"""
         session = self._scene()
         hash = str(args.get("hash") or "")
         count = int(args.get("count") or 0)
         if all(key in args for key in ("x1", "y1", "x2", "y2")):
-            data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
+            width, height = session.image_size(hash)
+            box = pad_region(
+                float(args["x1"]), float(args["y1"]),
+                float(args["x2"]), float(args["y2"]),
+                int(width), int(height),
+            )
+            data = session.crop(hash, *box)
         else:
-            data = session.image(hash)
+            data = self._padded_captcha_image(session, hash)
         height = int(data.get("height") or 0)
         if height and height < 300:
             pre_scale = [{"op": "scale", "factor": 2.0}, {"op": "scale", "factor": 2.5}]
@@ -1329,6 +1387,14 @@ class ToolRunner:
             raise RuntimeError("options 至少给两个候选字符，例如 [\"D\",\"0\"]")
         split = int(args.get("split") or 0)
         if split >= 2:
+            node = session.tree.nodes.get(hash)
+            if node is not None and (node.width > 600 or node.height > 300):
+                raise RuntimeError(
+                    f"这张图是 {node.width}x{node.height}，不是验证码那一块（太大了）。"
+                    "split 会在整张图上等分，切出来的是屏幕碎片，读出来的结论是假的；"
+                    "2026-12-04 那次就是拿整屏图切四份，最左边那条根本不含验证码却回了 Y。"
+                    "先用 crop_scene 裁到验证码图本身，或者直接传 x1/y1/x2/y2。"
+                )
             width, height = session.image_size(hash)
             index = max(1, min(split, int(args.get("index") or 1)))
             band = width / split

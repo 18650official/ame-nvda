@@ -121,10 +121,19 @@ namespace AleAIDoc
             {
                 if (!File.Exists(file))
                 {
-                    Fail("文件不存在：" + file);
-                    return;
+                    // 不弹模态框：窗口照样开，页面里会写明“文件不在这里”。
+                    // 弹框会把调用方卡住，之前就因为一个坏路径把整个工具调用挂死。
+                    Log("path missing, window will show it as missing: " + file);
                 }
-                _file = Path.GetFullPath(file);
+                try
+                {
+                    _file = Path.GetFullPath(file);
+                }
+                catch (Exception ex)
+                {
+                    Log("path rejected: " + ex.Message);
+                    _file = file;
+                }
                 PushHistory(_file);
                 _lastTicks = -1;
                 _lastLength = -1;

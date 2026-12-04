@@ -121,6 +121,9 @@ class ActionReview:
             return
         if name == "capture_scene":
             self.shot = True
+            # 截图工具现在会顺带返回一份控件树：一次调用就补齐两样证据，
+            # 模型不用再单独 read_tree，也就不会“只截图不看树”。
+            self.tree = True
             if hash_value:
                 self.fresh_hash = str(hash_value)
         elif name in SHOT_TOOLS:

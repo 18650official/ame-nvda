@@ -114,6 +114,9 @@ class ClickScene(FakeScene):
         self.clicks.append((x, y))
         return {"ok": True, "screen": [int(round(x * 1.5)), int(round(y * 1.5))], "hash": hash}
 
+    def capture(self, scope="screen"):
+        return {"hash": "h-cap", "width": 1280, "height": 720, "screen_rect": [0, 0, 1920, 1080]}
+
 
 def _click_runner():
     plugin = FakePlugin()
@@ -156,3 +159,13 @@ def test_process_scene_refuses_crop():
         assert "crop_scene" in str(exc), str(exc)
     else:
         raise AssertionError("process_scene 不应该接受 crop")
+
+
+def test_capture_scene_brings_the_tree_with_it():
+    """截图和控件树必须一起给：按钮位置从树里拿，比在图上估靠谱。"""
+    runner = tools.ToolRunner(FakePlugin(), ClickScene())
+    runner.tool_read_tree = lambda args: "按钮 确定 [960,700,80,32]"
+    output, image = runner.tool_capture_scene({"scope": "screen"})
+    assert '"tree"' in output, output
+    assert "确定" in output, output
+    assert image is None or isinstance(image, bytes)

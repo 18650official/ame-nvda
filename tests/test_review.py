@@ -43,10 +43,17 @@ def test_action_needs_both_screenshot_and_tree():
     assert "capture_scene" in error
     assert "read_tree" in error or "get_focus" in error
 
+    # capture_scene 现在自带控件树，一次调用就补齐两样证据。
     gate.note("capture_scene", True, "new")
-    assert gate.blocking("click_scene") != "", "只有截图、没有控件树也应该拦"
+    assert gate.blocking("click_scene") == ""
 
-    gate.note("get_focus", True)
+
+def test_plain_screenshot_alone_still_needs_the_tree():
+    gate = review.ActionReview()
+    gate.note("click_sequence", True)
+    gate.note("screenshot", True)
+    assert gate.blocking("click_scene") != "", "截图（不带树）不能当成回看"
+    gate.note("read_tree", True)
     assert gate.blocking("click_scene") == ""
 
 
@@ -57,7 +64,6 @@ def test_screenshot_counts_as_looking_but_gives_no_hash():
     gate.note("read_tree", True)
     assert gate.blocking("press_keys") == ""
     assert gate.stale("anything", _parents({})) != ""
-
 
 def test_only_capture_lineage_is_clickable():
     gate = review.ActionReview()

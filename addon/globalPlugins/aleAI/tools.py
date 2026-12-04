@@ -282,6 +282,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "截屏并建立场景树，返回场景哈希和图。需要精确坐标时用它，不要用 screenshot 估算。"
                 "后续 crop_scene/click_scene/drag_scene/scroll_scene 都用这个哈希。"
+                "它同时会返回当前窗口的控件树（tree 字段）：找按钮、输入框优先用树里的名字和 bounds。"
             ),
             "parameters": {
                 "type": "object",
@@ -1040,6 +1041,8 @@ class ToolRunner:
             "ops": data.get("ops"),
             "stale": data.get("stale", False),
         }
+        if data.get("tree"):
+            payload["tree"] = data["tree"]
         return _json(payload), jpeg
 
     def tool_capture_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:
@@ -1051,6 +1054,14 @@ class ToolRunner:
             f"图片 {data['width']}x{data['height']}，屏幕矩形 {data['screen_rect']}。"
             "裁切和点击都用这个哈希。"
         )
+        # 截图和控件树一起给，免得模型看完图还要再要一次树；按钮（确定、登录、刷新）
+        # 在树里有名字和位置，比在裁小的验证码图上估坐标可靠。
+        try:
+            data["tree"] = str(
+                self.tool_read_tree({"scope": "window", "depth": 6, "max_nodes": 160})
+            )
+        except Exception as exc:  # noqa: BLE001
+            data["tree"] = "控件树读取失败：" + str(exc)[:120]
         return self._scene_image(data, note)
 
     def tool_crop_scene(self, args: dict[str, Any]) -> tuple[str, bytes | None]:

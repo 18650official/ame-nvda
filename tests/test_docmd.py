@@ -67,7 +67,8 @@ def test_merge_adjacent_runs_does_not_emit_double_markers():
 
     ctx = {"assets": [], "images_dir": Path("."), "images": [], "ocr_texts": []}
     html = docmd._inlines([Inline("第二章"), Inline("：用户需求")], ctx)
-    assert html == "**第二章：用户需求**"
+    # 用 HTML 标签而不是 **：中文里 **甲：**乙 不是强调，会原样显示星号
+    assert html == "<b>第二章：用户需求</b>"
 
 
 def test_prune_images_keeps_capacity(tmp_path):

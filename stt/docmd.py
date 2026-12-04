@@ -220,16 +220,18 @@ def _inlines(items: Any, ctx: dict[str, Any]) -> str:
                 continue
             lead = text[: len(text) - len(text.lstrip())]
             trail = text[len(text.rstrip()) :]
+            # 用 HTML 标签而不是 ** / *：中文里 `**班级：**数字媒体` 这种写法
+            # 在 CommonMark 里不是强调（右界标点+字母），会原样显示成星号。
             out = core
             bold, italic, strike, code = key
             if code:
                 out = "`" + out + "`"
             if bold:
-                out = "**" + out + "**"
+                out = "<b>" + out + "</b>"
             if italic:
-                out = "*" + out + "*"
+                out = "<i>" + out + "</i>"
             if strike:
-                out = "~~" + out + "~~"
+                out = "<s>" + out + "</s>"
             parts.append(lead + out + trail)
             continue
         kind = item.kind
@@ -478,6 +480,15 @@ def write(work: Path, start: int, end: int, mode: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows 上 Python 的 stdout 默认按系统代码页（中文机器是 cp936）编码，
+    # 插件按 UTF-8 读就会把中文路径读成乱码，再把这个乱码路径丢给渲染窗口。
+    # 所以这里强制 UTF-8，输出永远是同一套字节。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
 

@@ -1328,6 +1328,19 @@ class ToolRunner:
             cwd=str(script.parent),
         )
         text = completed.stdout.decode("utf-8", "replace").strip()
+        if "\ufffd" in text:
+            # docmd 说好输出 UTF-8；万一碰上老版本按系统代码页输出，这里兜一下，
+            # 免得中文路径变成乱码再传给渲染窗口。
+            import locale
+
+            try:
+                fallback = completed.stdout.decode(
+                    locale.getpreferredencoding(False), "replace"
+                ).strip()
+                if fallback and "\ufffd" not in fallback:
+                    text = fallback
+            except Exception:
+                pass
         if not text:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise RuntimeError("文档转换没有输出：" + detail[-300:])
@@ -1407,6 +1420,8 @@ class ToolRunner:
             raise RuntimeError(str(written.get("error") or "写入缓冲区失败"))
 
         buffer_path = Path(str(written.get("buffer")))
+        if not buffer_path.is_file():
+            raise RuntimeError("转换完成但没有生成缓冲区：" + str(buffer_path))
         state = viewer.ensure(str(buffer_path))
         result = {
             "ok": True,

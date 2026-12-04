@@ -573,18 +573,37 @@ function Invoke-AleDownload {
     $part = $Destination + '.part'
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         $response = $null
+        $stream = $null
+        $file = $null
+        $have = [long]0
         try {
             Test-AleCancelled $Sync
-            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+            # 断点续传：.part 已经有内容就用 Range 接着下。镜像经常在中途把连接掐掉，
+            # 每次从头下 229 MB 的模型几乎不可能完成。
+            if (Test-Path -LiteralPath $part) {
+                $have = [long](Get-Item -LiteralPath $part).Length
+            }
             $request = New-AleWebRequest -Url $Url -Method 'GET' -Direct:$Direct
             $request.Timeout = $ConnectTimeoutSec * 1000
+            if ($have -gt 0) {
+                $request.AddRange($have)
+            }
             $response = $request.GetResponse()
+            $partial = ([int]$response.StatusCode -eq 206)
+            if ($have -gt 0 -and -not $partial) {
+                # 服务器不认 Range：只能把旧文件丢掉重来
+                $have = [long]0
+            }
             $total = [long]$response.ContentLength
+            if ($total -gt 0) { $total += $have }
             $stream = $response.GetResponseStream()
-            $file = [System.IO.File]::Open($part, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $mode = [System.IO.FileMode]::Create
+            if ($have -gt 0) { $mode = [System.IO.FileMode]::Append }
+            $file = [System.IO.File]::Open($part, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
             try {
                 $buffer = New-Object byte[] (1048576)
-                $got = [long]0
+                $got = $have
+                $startGot = $have
                 $started = [DateTime]::UtcNow
                 $lastReport = [DateTime]::MinValue
                 while ($true) {
@@ -598,7 +617,7 @@ function Invoke-AleDownload {
                         $fraction = 0.0
                         if ($total -gt 0) { $fraction = [Math]::Min(1.0, $got / [double]$total) }
                         $seconds = [Math]::Max(0.1, ($now - $started).TotalSeconds)
-                        $speed = ($got / 1MB) / $seconds
+                        $speed = (($got - $startGot) / 1MB) / $seconds
                         if ($total -gt 0) {
                             $text = '{0}：{1:N1} / {2:N1} MB（{3:N0}%，{4:N1} MB/s）' -f $Label, ($got / 1MB), ($total / 1MB), ($fraction * 100), $speed
                         } else {
@@ -609,8 +628,8 @@ function Invoke-AleDownload {
                     }
                 }
             } finally {
-                $file.Dispose()
-                $stream.Dispose()
+                if ($file) { $file.Dispose(); $file = $null }
+                if ($stream) { $stream.Dispose(); $stream = $null }
             }
             if ($total -gt 0 -and $got -ne $total) {
                 throw ('下载不完整：{0} / {1} 字节' -f $got, $total)
@@ -626,15 +645,21 @@ function Invoke-AleDownload {
             if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
             throw
         } catch {
-            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
             Test-AleCancelled $Sync
+            # 保留 .part：下一次从断点接着下，别让 229 MB 从头再来。
+            $kept = 0
+            if (Test-Path -LiteralPath $part) {
+                $kept = [math]::Round((Get-Item -LiteralPath $part).Length / 1MB, 1)
+            }
             if ($attempt -lt $Attempts) {
-                Add-AleLog $Sync ('下载失败（第 {0}/{1} 次）：{2}。{3} 秒后重试。' -f $attempt, $Attempts, $_.Exception.Message, (2 * $attempt))
+                Add-AleLog $Sync ('下载失败（第 {0}/{1} 次）：{2}。已保留 {3} MB，{4} 秒后从断点续传。' -f $attempt, $Attempts, $_.Exception.Message, $kept, (2 * $attempt))
                 Start-Sleep -Seconds (2 * $attempt)
             } else {
                 throw
             }
         } finally {
+            if ($file) { try { $file.Dispose() } catch { } }
+            if ($stream) { try { $stream.Dispose() } catch { } }
             if ($response) { $response.Close() }
         }
     }
@@ -663,7 +688,7 @@ function Invoke-AleDownloadFromUrls {
             $connectTimeout = 30
         }
         if ($index -gt 0) {
-            Add-AleLog $Sync ('主下载地址不可用，改用镜像：{0}' -f $url)
+            Add-AleLog $Sync ('上一个地址不可用，改用：{0}' -f $url)
         }
         try {
             Invoke-AleDownload -Url $url -Destination $Destination -Label $Label -Sync $Sync `
@@ -1133,8 +1158,10 @@ function Install-AleModel {
     }
     $mirrorUrl = 'https://hf-mirror.com/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
     $baseUrl = 'https://huggingface.co/csukuangfj/{0}/resolve/main' -f $script:ModelFolderName
-    $modelUrls = @(($mirrorUrl + '/model.int8.onnx'), ($baseUrl + '/model.int8.onnx'))
-    $tokensUrls = @(($mirrorUrl + '/tokens.txt'), ($baseUrl + '/tokens.txt'))
+    # huggingface.co 在国内多半解析不了，只给它一次快速尝试；三次重试留给 hf-mirror。
+    # 之前顺序反了：hf-mirror 只有一次机会，连接一被掐掉就转去 huggingface，然后连不上。
+    $modelUrls = @(($baseUrl + '/model.int8.onnx'), ($mirrorUrl + '/model.int8.onnx'))
+    $tokensUrls = @(($baseUrl + '/tokens.txt'), ($mirrorUrl + '/tokens.txt'))
 
     $usedModelUrl = Invoke-AleDownloadFromUrls -Urls $modelUrls `
         -Destination (Join-Path $Plan.ModelDir 'model.int8.onnx') -Label 'SenseVoice 模型' `

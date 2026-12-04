@@ -94,6 +94,7 @@ SYSTEM_PROMPT = """你是 Ale，一个运行在 NVDA 读屏软件里的电脑助
     四次完全不同（conflict 为真）：不要猜，刷新验证码。优先点验证码图片本身，找不到再点“刷新/换一张”按钮，刷新后重新截图再来。
 64. read_captcha 的 x1/y1/x2/y2 只框验证码图片本身，不要带输入框、按钮、提示文字；count 填题目要求的字符数。一轮最多调用两次；第二次仍然 conflict 就直接刷新，不要在同一个验证码上反复试。
 65. 图标类验证码看不清就做图像工程，不要只靠 captcha_zoom 反复看同一张图：主图先 process_scene(ops=[{"op":"contrast","factor":1.6},{"op":"quantize","colors":256}])；颜色相近再加 [{"op":"colorblind","mode":"protan"}]（绿弱用 deutan，蓝黄弱用 tritan）；图标挤在一起再接 [{"op":"som_grid","rows":3,"cols":3,"scale_up":2}]。增强后的图再交给 captcha_candidates 或 mark_scene 编号。只放大不增强，等于没看。
+66. 图片坐标只有一个意思：那张图自己的像素，左上角 0,0；屏幕坐标是另一套，两者差着一个缩放比例。工具给你的图宽度不会超过 1280，你看到多大就按多大报。带【1】【2】的编号图只用来读编号：点击用 click_mark(hash, n) 或 click_sequence(points=[编号…])，不要自己换算像素；marks 里的 screen 字段是屏幕坐标，不能当图片像素传给 click_scene/click_sequence。
 """
 
 SUMMARIZE_PROMPT = """把下面这段较早的对话压缩成不超过 200 字的中文摘要。

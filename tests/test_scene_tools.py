@@ -641,6 +641,17 @@ class CoordinateGuardTests(unittest.TestCase):
         self.assertEqual(marks[0]["n"], 1)
         self.assertEqual(marks[0]["box"], [100, 100, 140, 140])
 
+    def test_mark_never_sends_an_oversized_image(self):
+        # 3 倍编号图是 3840x2160；模型会按 1920x1080 读数，坐标点到一半的位置
+        data = self.session.mark(self.master["hash"], [[100, 100, 140, 140]], scale_up=3)
+        self.assertLessEqual(max(data["width"], data["height"]), 1280)
+        # 压回 1280 之后，编号中心对应的屏幕点不能变
+        self.assertEqual(data["marks"][0]["screen"], [180, 180])
+
+    def test_process_caps_oversized_variants(self):
+        data = self.session.process(self.master["hash"], [{"op": "scale", "factor": 3}])
+        self.assertLessEqual(max(data["width"], data["height"]), 1280)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

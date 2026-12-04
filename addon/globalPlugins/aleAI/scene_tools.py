@@ -25,6 +25,10 @@ MAX_SCROLL_CLICKS = 20
 IMAGE_PORT = 37660
 MAX_IMAGE_OPS = 24
 IMAGE_TIMEOUT = 30.0
+# 给模型看的图宽度上限。模型看不到真实像素数，图一旦比它以为的 1080p 还大，
+# 它报出来的坐标就小一圈：3840x2160 的编号图，它按 1920x1080 读数，我们再按
+# 3840 换算，点出去正好偏一半、飞到窗口外面。压到 1280 以内，模型看到多大就报多大。
+MAX_IMAGE_WIDTH = 1280
 
 
 def _wx():
@@ -195,6 +199,7 @@ class SceneSession:
         jpeg, rect, (width, height) = self._grab(scope)
         if height > self.target_height:
             jpeg, (width, height) = self.ops.scale_to_height(jpeg, self.target_height)
+        jpeg, (width, height) = self._fit_view(jpeg, width, height)
         node = self.tree.add_master(rect, (width, height))
         if node.hash not in self.tree.nodes:
             raise RuntimeError("场景节点已满，无法保存新截图")
@@ -253,9 +258,16 @@ class SceneSession:
             width = height = 0
         if width <= 0 or height <= 0:
             width, height = self.ops.size(processed)
+        # 超过模型能正确读坐标的尺寸就压回来；否则模型报的坐标会小一圈。
+        fitted, (fit_width, fit_height) = self._fit_view(processed, width, height)
+        shrunk = (fit_width, fit_height) != (int(width), int(height))
+        if shrunk:
+            processed, width, height = fitted, fit_width, fit_height
         applied = meta.get("ops")
         if not isinstance(applied, list) or not applied:
             applied = [str(op.get("op", "")) for op in normalized]
+        if shrunk:
+            applied = [str(value) for value in applied] + ["fit:1280"]
         child = self.tree.add_variant(node.hash, (width, height), "", [str(value) for value in applied])
         if child.hash not in self.tree.nodes:
             raise RuntimeError("场景节点过多，新变体已被淘汰，请重新 capture_scene")
@@ -293,17 +305,19 @@ class SceneSession:
         if not boxes:
             # 不给框就自动找候选，免得模型因为「不知道坐标」干脆不用编号。
             return self.candidates(hash)
+        node = self._node(hash)
+        scale = self._mark_scale(node, int(scale_up))
         data = self.process(
             hash,
-            [{"op": "som_boxes", "boxes": boxes, "scale_up": int(scale_up)}],
+            [{"op": "som_boxes", "boxes": boxes, "scale_up": scale}],
         )
         node = self.tree.nodes[data["hash"]]
         # 九宫格/montage 这类拼接图上编号，算出来的屏幕坐标是错的；先拦下来。
         self._check_ratio(node, "编号")
         marks = []
         for index, box in enumerate(boxes, start=1):
-            cx = (box[0] + box[2]) / 2.0 * int(scale_up)
-            cy = (box[1] + box[3]) / 2.0 * int(scale_up)
+            cx = (box[0] + box[2]) / 2.0 * scale
+            cy = (box[1] + box[3]) / 2.0 * scale
             sx, sy = self.tree.image_to_screen(node, cx, cy)
             marks.append(
                 {
@@ -495,6 +509,25 @@ class SceneSession:
         if node is None:
             raise RuntimeError("截图哈希不存在，请先 capture_scene")
         return node
+
+    @staticmethod
+    def _mark_scale(node: Any, wanted: int) -> int:
+        """编号图的放大倍数：输出宽度不能超过 MAX_IMAGE_WIDTH。"""
+        wanted = max(1, int(wanted))
+        longest = max(int(node.image_width or 0), int(node.image_height or 0))
+        if longest <= 0:
+            return wanted
+        return max(1, min(wanted, MAX_IMAGE_WIDTH // longest))
+
+    def _fit_view(
+        self, jpeg: bytes, width: int, height: int
+    ) -> tuple[bytes, tuple[int, int]]:
+        """把超过 MAX_IMAGE_WIDTH 的图等比压回来（长边为准）。"""
+        longest = max(int(width), int(height))
+        if longest <= MAX_IMAGE_WIDTH:
+            return jpeg, (int(width), int(height))
+        target_height = max(1, int(round(int(height) * MAX_IMAGE_WIDTH / longest)))
+        return self.ops.scale_to_height(jpeg, target_height)
 
     @staticmethod
     def _check_ratio(node: Any, action: str = "坐标点击") -> None:

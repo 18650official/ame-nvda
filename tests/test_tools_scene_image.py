@@ -93,3 +93,53 @@ def test_mark_scene_records_marks_on_plugin():
     runner.tool_mark_scene({"hash": "h2", "boxes": [[0, 0, 10, 10]]})
     assert "h-mark" in plugin.scene_marks, plugin.scene_marks
     assert plugin.scene_marks["h-mark"][0]["x"] == 10
+
+
+class ClickScene(FakeScene):
+    """点击类工具用：记下换算后的图片坐标。"""
+
+    def __init__(self):
+        self.clicks = []
+        self.tree = types.SimpleNamespace(nodes={})
+
+    def _node(self, hash):
+        return types.SimpleNamespace(
+            hash=hash, image_width=1280, image_height=720, left=0, top=0, width=1920, height=1080
+        )
+
+    def _check_point(self, node, x, y):
+        return None
+
+    def click(self, hash, x, y, **kwargs):
+        self.clicks.append((x, y))
+        return {"ok": True, "screen": [int(round(x * 1.5)), int(round(y * 1.5))], "hash": hash}
+
+
+def _click_runner():
+    plugin = FakePlugin()
+    # 编号图是放大过的：图片坐标 100,200 对应的屏幕坐标是 150,300
+    plugin.scene_marks["m"] = [
+        {"n": 1, "x": 100, "y": 200, "screen": [150, 300]},
+        {"n": 2, "x": 400, "y": 200, "screen": [600, 300]},
+    ]
+    scene = ClickScene()
+    return tools.ToolRunner(plugin, scene), scene
+
+
+def test_click_sequence_accepts_mark_numbers():
+    runner, scene = _click_runner()
+    runner.tool_click_sequence({"hash": "m", "points": [2, 1], "delay_ms": 150})
+    assert scene.clicks == [(400.0, 200.0), (100.0, 200.0)], scene.clicks
+
+
+def test_click_sequence_accepts_mark_screen_coordinates():
+    """规则 58 让模型拿 marks 的 screen 坐标去点：不能当成图片像素直接换算。"""
+    runner, scene = _click_runner()
+    runner.tool_click_sequence({"hash": "m", "points": [[150, 300]], "delay_ms": 150})
+    assert scene.clicks == [(100.0, 200.0)], scene.clicks
+
+
+def test_click_sequence_keeps_plain_image_points():
+    runner, scene = _click_runner()
+    runner.tool_click_sequence({"hash": "m", "points": [[11, 22]], "delay_ms": 150})
+    assert scene.clicks == [(11.0, 22.0)], scene.clicks

@@ -1358,8 +1358,8 @@ class ToolRunner:
             self.plugin.scene_marks[data["hash"]] = marks
             note = (
                 f"已自动编号 {len(marks)} 个候选，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
-                f"编号映射 {marks}。只回答编号，然后 click_mark(hash, n) 点击；"
-                "坐标由插件换算，不要自己填。"
+                f"编号映射 {marks}。只回答编号；点击用 click_mark(hash, n) 或 "
+                "click_sequence(points=[编号…])，坐标由插件换算，不要自己填。"
             )
         else:
             note = (
@@ -1400,7 +1400,9 @@ class ToolRunner:
         marks = data.get("marks") or []
         note = (
             f"已编号 {len(marks)} 个框，图 {data['hash']}，尺寸 {data['width']}x{data['height']}。"
-            f"编号映射 {marks}。只回答编号，然后 click_mark(hash, n) 点击，坐标由插件换算。"
+            f"编号映射 {marks}。只回答编号；点击用 click_mark(hash, n)，"
+            "或 click_sequence(points=[编号…])。marks 里的 screen 是屏幕坐标，"
+            "不要当图片像素传给 click_scene。"
         )
         return self._scene_image(data, note)
 
@@ -1432,6 +1434,67 @@ class ToolRunner:
         )
         return self._scene_image(data, note)
 
+    def _marks_for(self, hash_value: str) -> list:
+        marks = getattr(self.plugin, "scene_marks", None) or {}
+        return list(marks.get(hash_value) or [])
+
+    def _mark_center(self, marks: list, n: int) -> tuple[float, float]:
+        for mark in marks:
+            if int(mark.get("n", 0)) == int(n):
+                return float(mark["x"]), float(mark["y"])
+        raise RuntimeError(
+            f"编号 {n} 不存在；这张图上的编号是 {[m.get('n') for m in marks]}"
+        )
+
+    def _nearest_mark(self, marks: list, x: float, y: float) -> tuple[float, float] | None:
+        """点和某个编号的屏幕坐标对得上，就返回那个编号的图片坐标。"""
+        for mark in marks:
+            screen = mark.get("screen") or []
+            if len(screen) >= 2:
+                if abs(float(x) - float(screen[0])) <= 16 and abs(float(y) - float(screen[1])) <= 16:
+                    return float(mark["x"]), float(mark["y"])
+        return None
+
+    def _point_to_mark(self, hash_value: str, point: Any) -> tuple[float, float] | None:
+        """把“编号”或“编号的屏幕坐标”换算成这张图的像素坐标；都不是就返回 None。
+
+        规则 58 让模型直接拿 marks 里的 screen 坐标去 click_sequence，但 screen 是
+        屏幕像素，click_sequence 要的是图片像素；图一旦放大过（编号图），两边差好几倍，
+        点出去就飞到窗口外面。这里认一下：点和某个编号的屏幕坐标对得上，就按那个编号点。
+        """
+        if isinstance(point, bool):
+            return None
+        marks = self._marks_for(hash_value)
+        if not marks:
+            return None
+        if isinstance(point, (int, float)):
+            return self._mark_center(marks, int(point))
+        if isinstance(point, dict):
+            n = point.get("n", point.get("mark"))
+            if n is not None:
+                return self._mark_center(marks, int(n))
+            screen = point.get("screen")
+            if isinstance(screen, (list, tuple)) and len(screen) >= 2:
+                return self._nearest_mark(marks, float(screen[0]), float(screen[1]))
+            return None
+        if isinstance(point, (list, tuple)) and len(point) >= 2:
+            return self._nearest_mark(marks, float(point[0]), float(point[1]))
+        return None
+
+    def _log_click(self, name: str, hash_value: str, clicked: list, screens: list) -> None:
+        try:
+            node = self._scene().tree.nodes.get(hash_value)
+            self.plugin.log_event(
+                name,
+                hash=hash_value,
+                image=[int(node.image_width), int(node.image_height)] if node else None,
+                rect=[int(node.left), int(node.top), int(node.width), int(node.height)] if node else None,
+                clicked=clicked,
+                screen=screens,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def tool_click_sequence(self, args: dict[str, Any]) -> Any:
         session = self._scene()
         hash = str(args.get("hash") or "")
@@ -1441,31 +1504,54 @@ class ToolRunner:
             raise RuntimeError("points 不能为空")
         # 先把所有点校验完再开始点：否则第 3 个点越界时，前两个已经点出去了。
         node = session._node(hash)
+        resolved: list[tuple[float, float]] = []
         for index, point in enumerate(points, start=1):
-            if not isinstance(point, (list, tuple)) or len(point) < 2:
-                raise RuntimeError("points 里每一项都要是 [x,y]")
+            mapped = self._point_to_mark(hash, point)
+            if mapped is not None:
+                x, y = mapped
+            elif isinstance(point, (list, tuple)) and len(point) >= 2:
+                x, y = float(point[0]), float(point[1])
+            else:
+                raise RuntimeError(
+                    f"第 {index} 个点看不懂：要 [x,y] 图片坐标、编号数字，或 {{\"n\": 编号}}"
+                )
             try:
-                session._check_point(node, float(point[0]), float(point[1]))
+                session._check_point(node, x, y)
             except RuntimeError as exc:
                 raise RuntimeError(f"第 {index} 个点无法点击：{exc}") from exc
-        done = []
-        for point in points:
-            session.click(hash, float(point[0]), float(point[1]))
-            done.append([float(point[0]), float(point[1])])
+            resolved.append((x, y))
+        clicked = []
+        screens = []
+        for x, y in resolved:
+            result = session.click(hash, x, y)
+            clicked.append([x, y])
+            screens.append(list(result["screen"]))
             time.sleep(delay / 1000.0)
-        return {"ok": True, "clicked": done, "hash": hash, "delay_ms": delay}
+        self._log_click("click_sequence", hash, clicked, screens)
+        return {
+            "ok": True,
+            "clicked": clicked,
+            "screen": screens,
+            "hash": hash,
+            "delay_ms": delay,
+        }
 
     def tool_click_scene(self, args: dict[str, Any]) -> Any:
         session = self._scene()
         hash = str(args.get("hash") or "")
         x = int(args.get("x", 0))
         y = int(args.get("y", 0))
+        # 和 click_sequence 一样：如果给的是某个编号的屏幕坐标，按编号点。
+        mapped = self._point_to_mark(hash, [x, y])
+        if mapped is not None:
+            x, y = int(round(mapped[0])), int(round(mapped[1]))
         button = str(args.get("button", "left"))
         count = int(args.get("count", 1))
         hold_ms = int(args.get("hold_ms", 0))
         self.plugin.guard_action(f"场景点击 {hash} {x},{y}")
         self.plugin.mark_focus_moved()
         result = session.click(hash, x, y, button=button, count=count, hold_ms=hold_ms)
+        self._log_click("click_scene", hash, [[x, y]], [list(result["screen"])])
         result["note"] = (
             f"已在屏幕 {result['screen'][0]},{result['screen'][1]} 点击（{button}，{count} 次）。"
             "屏幕可能已变化，请重新 capture_scene。"

@@ -320,7 +320,12 @@ def _block(block: Any, ctx: dict[str, Any]) -> str:
     kind = block.kind
     if kind == "heading":
         level = max(1, min(6, int(block.level or 1)))
-        return "#" * level + " " + _inlines(block.content, ctx).strip()
+        line = "#" * level + " " + _inlines(block.content, ctx).strip()
+        anchor = re.sub(r"[^A-Za-z0-9_\-:.]", "", str(getattr(block, "anchor", "") or ""))
+        if anchor:
+            # Word 的交叉引用（#_Toc123456）就靠这个落点，否则点了没反应。
+            return f'<a id="{anchor}"></a>\n\n{line}'
+        return line
     if kind == "paragraph":
         return _inlines(block.content, ctx).strip()
     if kind == "list":

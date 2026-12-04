@@ -245,6 +245,39 @@
     fetch('/api/close', { method: 'POST' }).catch(function () { /* 已经关了 */ });
   }
 
+  // 文档里的链接不能把窗口顶掉：锚点自己滚，外部链接交给系统浏览器。
+  function scrollToAnchor(name) {
+    if (!name) return;
+    var el = document.getElementById(name);
+    if (!el) {
+      var named = document.getElementsByName(name);
+      if (named && named.length) el = named[0];
+    }
+    if (!el) return;
+    var scroller = document.scrollingElement || document.documentElement;
+    scroller.scrollTop = Math.max(0, absoluteTop(el) - 8);
+  }
+
+  docEl.addEventListener('click', function (event) {
+    var anchor = event.target && event.target.closest ? event.target.closest('a') : null;
+    if (!anchor) return;
+    var href = anchor.getAttribute('href') || '';
+    event.preventDefault();
+    event.stopPropagation();
+    if (!href) return;
+    if (href.charAt(0) === '#') {
+      scrollToAnchor(href.slice(1));
+      return;
+    }
+    fetch('/api/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: href })
+    }).then(function (response) { return response.json(); }).then(function (data) {
+      if (data && data.ok === false) setStatus('链接打不开：' + (data.error || ''), 'error');
+    }).catch(function () { /* 打不开就算了，别打断阅读 */ });
+  });
+
   histBtn.addEventListener('click', function () { togglePanel(); });
 
   document.addEventListener('keydown', function (event) {

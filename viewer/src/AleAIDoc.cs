@@ -223,12 +223,28 @@ namespace AleAIDoc
                     settings.IsZoomControlEnabled = true;
 
                     _webReady = true;
+                    // 页面就是应用本身：任何跳出 127.0.0.1 的导航都不许发生，
+                    // 一律交给系统默认浏览器打开。否则点一下正文里的超链接，
+                    // 整个文档界面就被一个网址顶掉了，用户还退不回来。
+                    _view.CoreWebView2.NavigationStarting += (s2, e2) =>
+                    {
+                        if (IsAppUrl(e2.Uri)) return;
+                        e2.Cancel = true;
+                        Log("blocked in-place navigation: " + e2.Uri);
+                        OpenExternal(e2.Uri);
+                    };
+                    _view.CoreWebView2.NewWindowRequested += (s2, e2) =>
+                    {
+                        e2.Handled = true;
+                        Log("new window request: " + e2.Uri);
+                        OpenExternal(e2.Uri);
+                    };
                     _view.CoreWebView2.NavigationCompleted += (s2, e2) =>
                     {
                         Log("navigation completed ok=" + e2.IsSuccess + " url=" + _view.CoreWebView2.Source);
                         WriteState();
                     };
-                    _view.CoreWebView2.Navigate("http://127.0.0.1:" + _port + "/");
+                    NavigateHome();
                     Log("webview ready");
                     WriteState();
                 }
@@ -247,12 +263,12 @@ namespace AleAIDoc
                 }
             };
 
-            // F5 手动刷新，Esc 关闭历史面板交给页面处理。
+            // F5 回到文档页面：万一界面被顶掉了，一个键就能救回来。
             form.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.F5)
                 {
-                    Bump("manual");
+                    NavigateHome();
                     e.Handled = true;
                 }
             };
@@ -294,6 +310,88 @@ namespace AleAIDoc
                     DwmSetWindowAttribute(hwnd, 19, ref on, sizeof(int));
             }
             catch { }
+        }
+
+        private static bool IsAppUrl(string uri)
+        {
+            if (string.IsNullOrEmpty(uri)) return true;
+            return uri.StartsWith("http://127.0.0.1:" + _port, StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void NavigateHome()
+        {
+            if (!_webReady || _view == null) return;
+            try
+            {
+                // 从 HTTP 线程调用时不能直接碰 WebView2，必须回到 UI 线程。
+                if (_form != null && !_form.IsDisposed && _form.InvokeRequired)
+                {
+                    _form.BeginInvoke((Action)NavigateHomeCore);
+                    return;
+                }
+                NavigateHomeCore();
+            }
+            catch (Exception ex) { Log("navigate home failed: " + ex.Message); }
+        }
+
+        private static void NavigateHomeCore()
+        {
+            try
+            {
+                _view.CoreWebView2.Navigate("http://127.0.0.1:" + _port + "/");
+            }
+            catch (Exception ex) { Log("navigate home failed: " + ex.Message); }
+        }
+
+        private static void OpenExternal(string url)
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(
+                    new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+                Log("opened externally: " + url);
+            }
+            catch (Exception ex) { Log("open external failed: " + ex.Message); }
+        }
+
+        // 文档里的链接：页内锚点自己滚，外部网址交给浏览器，相对路径交给默认程序。
+        private static Response OpenLink(Request req)
+        {
+            string url = BodyString(req, "url");
+            if (string.IsNullOrEmpty(url)) return Error(400, "缺少 url");
+            if (url.StartsWith("#"))
+                return Json(new Dictionary<string, object> { { "ok", true }, { "anchor", url.Substring(1) } });
+
+            string target = url;
+            if (url.IndexOf("://", StringComparison.Ordinal) < 0 &&
+                !url.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+            {
+                string directory;
+                lock (StateLock)
+                {
+                    directory = string.IsNullOrEmpty(_file) ? null : Path.GetDirectoryName(_file);
+                }
+                if (string.IsNullOrEmpty(directory)) return Error(400, "没有打开的文档");
+                try
+                {
+                    string root = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+                    string full = Path.GetFullPath(
+                        Path.Combine(directory, Uri.UnescapeDataString(url.Replace('/', Path.DirectorySeparatorChar))));
+                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        return Error(403, "链接指向文档目录之外");
+                    if (!File.Exists(full)) return Error(404, "链接目标不存在：" + url);
+                    target = full;
+                }
+                catch (Exception ex)
+                {
+                    return Error(400, "链接无法解析：" + ex.Message);
+                }
+            }
+            OpenExternal(target);
+            return Json(new Dictionary<string, object> { { "ok", true }, { "opened", target } });
         }
 
         private static void Fail(string message)
@@ -569,6 +667,15 @@ namespace AleAIDoc
 
             if (path == "/api/view")
                 return ViewCall(ParseBody(req));
+
+            if (path == "/api/link")
+                return OpenLink(req);
+
+            if (path == "/api/reload")
+            {
+                NavigateHome();
+                return Json(new Dictionary<string, object> { { "ok", true }, { "reloaded", true } });
+            }
 
             if (path == "/api/history")
             {

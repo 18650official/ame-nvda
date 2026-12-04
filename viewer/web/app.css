@@ -99,7 +99,7 @@ h5, h6 { font-size: 1em; color: var(--fg-muted); }
 
 p { margin: 0.85em 0; }
 
-a { color: var(--accent); text-underline-offset: 3px; }
+a { color: var(--accent); text-underline-offset: 3px; cursor: pointer; }
 a:hover { color: var(--accent-strong); }
 
 ul, ol { padding-left: 1.6em; margin: 0.85em 0; }

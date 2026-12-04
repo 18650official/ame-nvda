@@ -108,6 +108,27 @@ VK = {
     "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
     "num0": 0x60, "num1": 0x61, "num2": 0x62, "num3": 0x63, "num4": 0x64,
     "num5": 0x65, "num6": 0x66, "num7": 0x67, "num8": 0x68, "num9": 0x69,
+    # 标点也能用名字写：模型常写 ctrl+minus / ctrl+plus，而不是 ctrl+- / ctrl+=
+    "minus": 0xBD,
+    "dash": 0xBD,
+    "hyphen": 0xBD,
+    "equals": 0xBB,
+    "equal": 0xBB,
+    "plus": 0xBB,
+    "add": 0x6B,
+    "subtract": 0x6D,
+    "comma": 0xBC,
+    "period": 0xBE,
+    "dot": 0xBE,
+    "slash": 0xBF,
+    "backslash": 0xDC,
+    "semicolon": 0xBA,
+    "quote": 0xDE,
+    "apostrophe": 0xDE,
+    "backtick": 0xC0,
+    "grave": 0xC0,
+    "leftbracket": 0xDB,
+    "rightbracket": 0xDD,
 }
 
 for _ch in "abcdefghijklmnopqrstuvwxyz":

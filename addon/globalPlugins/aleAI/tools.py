@@ -275,7 +275,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "press_keys",
-            "description": "按组合键，例如 ctrl+s、alt+f4、enter、win+r。",
+            "description": (
+                "按组合键，例如 ctrl+s、alt+f4、enter、win+r。"
+                "如果当前前台是 AleAI 自己的文档渲染窗口，不要用这个："
+                "读位置/目录/正文/翻页用 document_view，改字号用 render_document。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"keys": {"type": "string"}},
@@ -808,9 +812,69 @@ class ToolRunner:
             result = handler(args)
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": str(exc)}), None
+        if name in self.HINT_TOOLS:
+            result = self._apply_hint(result)
         if isinstance(result, tuple):
             return result
         return _json({"ok": True, "result": result}), None
+
+    # 这些工具一旦作用在我们自己的渲染窗口上，就把“该用 document_view”这句塞回去，
+    # 否则模型会一路截图、找控件、按键，绕一大圈还没改到字号。
+    HINT_TOOLS = {
+        "read_tree",
+        "get_focus",
+        "find_node",
+        "press_keys",
+        "click",
+        "click_scene",
+        "scroll_scene",
+        "capture_scene",
+    }
+
+    def _renderer_hint(self) -> str:
+        import ctypes
+
+        try:
+            foreground = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            return ""
+        if not foreground:
+            return ""
+        state = self._renderer_state()
+        if not state or int(state.get("hwnd") or 0) != foreground:
+            return ""
+        return (
+            "【别在这里按键盘】前台是 AleAI 文档渲染窗口，它是网页，控件树里没有缩放按钮，"
+            "按 Ctrl+= / 滚轮也只会把焦点搞乱。要读位置、目录、这一页正文、翻页："
+            "document_view(action=position|outline|text|scroll)；要改字号："
+            "render_document(action=zoom_in|zoom_out|zoom_reset)。"
+        )
+
+    def _apply_hint(self, result: Any) -> Any:
+        hint = self._renderer_hint()
+        if not hint:
+            return result
+        try:
+            self.plugin.log_event("renderer_hint")
+        except Exception:
+            pass
+        if isinstance(result, tuple):
+            text, image = result[0], result[1] if len(result) > 1 else None
+            try:
+                payload = json.loads(text)
+                if isinstance(payload, dict):
+                    payload["hint"] = hint
+                    return _json(payload), image
+            except (ValueError, TypeError):
+                pass
+            return str(text) + "\n" + hint, image
+        if isinstance(result, dict):
+            merged = dict(result)
+            merged["hint"] = hint
+            return merged
+        if isinstance(result, str):
+            return result + "\n" + hint
+        return result
 
     # ---------- 读取 ----------
 
@@ -2189,6 +2253,9 @@ class ToolRunner:
         summary["note"] = (
             f"已在渲染窗口打开 {summary['name']}，窗口会一直跟随文件变化。"
             f"窗口句柄 {summary['hwnd_hex']}，标题「{summary['window_title']}」。"
+            "以后要动这个窗口：读位置/目录/正文、翻页、跳节用 document_view，"
+            "改字号用 render_document(action=zoom_in/zoom_out)，"
+            "不要在这个窗口上按 Ctrl+=、发送方向键或滚鼠标——它是网页，按键只会把焦点弄乱。"
         )
         return summary
 

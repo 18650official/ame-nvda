@@ -1134,7 +1134,9 @@ class ToolRunner:
         if all(key in args for key in ("x1", "y1", "x2", "y2")):
             data = session.crop(hash, int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"]))
         else:
-            data = session.revert(hash)
+            # 以前这里调 revert()，会把场景的当前节点退到父级（改全局状态），
+            # 而且哈希为空时报错信息也是空的。只取图，不动场景树。
+            data = session.image(hash)
         split = args.get("split")
         cells = args.get("cells")
         command: dict[str, Any] = {
@@ -1149,18 +1151,26 @@ class ToolRunner:
         else:
             command["cmd"] = "ocr"
         payload = _json.dumps(command).encode() + b"\n"
-        with socket.create_connection(("127.0.0.1", 37660), timeout=30) as sock:
-            sock.settimeout(60)
-            sock.sendall(payload)
-            buffer = b""
-            while b"\n" not in buffer:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                buffer += chunk
+        try:
+            with socket.create_connection(("127.0.0.1", 37660), timeout=30) as sock:
+                sock.settimeout(60)
+                sock.sendall(payload)
+                buffer = b""
+                while b"\n" not in buffer:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+        except OSError as exc:
+            raise RuntimeError(
+                f"连不上本地识别服务（127.0.0.1:37660）：{exc}。请先确认语音侧车在运行。"
+            ) from exc
+        if not buffer.strip():
+            raise RuntimeError("本地识别服务没有返回内容，可能模型还没加载完，稍后重试。")
         reply = _json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
         if not reply.get("ok"):
-            raise RuntimeError(str(reply.get("error", "OCR 失败")))
+            reason = str(reply.get("error") or "").strip() or "服务端没有给出原因"
+            raise RuntimeError(f"OCR 失败：{reason}")
         if command["cmd"] == "ocr_chars":
             reply["note"] = "逐字 OCR 只作交叉验证：和你读的不一致时，回到整串干净视图复查那个字的结构，不要直接采用 OCR。"
         return reply
@@ -1200,6 +1210,17 @@ class ToolRunner:
         )
         raw = str(result.content or "")
         text = "".join(re.findall(r"[A-Za-z0-9]", raw)).upper()
+        if not text:
+            # 空的读数不一定是模型看不清：如果是思考模型，max_tokens 会被推理吃光。
+            choice = ((result.raw or {}).get("choices") or [{}])[0]
+            reasoning = (choice.get("message") or {}).get("reasoning_content") or ""
+            finish = str(result.finish_reason or "")
+            if reasoning:
+                raise RuntimeError(
+                    f"视觉模型把 {len(reasoning)} 字花在思考上，没输出字符（finish={finish}）。"
+                    "设置里的 vision_model 要换成非思考模型。"
+                )
+            raise RuntimeError(f"视觉模型没有返回任何字符（finish={finish}）")
         return text, client.model
 
     def tool_read_captcha(self, args: dict[str, Any]) -> Any:
@@ -1246,35 +1267,55 @@ class ToolRunner:
             detail = "；".join(errors[:2]) if errors else "四次请求都没有返回字符"
             raise RuntimeError("权威识别失败：" + detail)
         counter = Counter(values)
-        text, hits = counter.most_common(1)[0]
-        agree = len(values) >= 2 and len(set(values)) == 1
-        diff_positions: list[int] = []
-        if not agree and len({len(value) for value in values}) == 1 and len(values) >= 2:
-            diff_positions = [
-                index + 1
-                for index in range(len(values[0]))
-                if len({value[index] for value in values}) > 1
-            ]
-        conflict = (not agree) and (hits <= 1 or hits * 2 <= len(values))
-        if not agree and not conflict and len({len(value) for value in values}) == 1:
+        text = counter.most_common(1)[0][0]
+        # 四条读数长度一致时按位取多数，比整串投票准；这一步只影响 text，不再回报任何标志位。
+        if len(values) >= 2 and len({len(value) for value in values}) == 1:
             text = "".join(
                 Counter(value[index] for value in values).most_common(1)[0][0]
                 for index in range(len(values[0]))
             )
+        self._reject_if_input_box(text)
         return {
             "ok": True,
             "text": text,
-            "agree": agree,
-            "conflict": conflict,
-            "diff_positions": diff_positions,
-            "votes": dict(counter),
             "reads": reads,
             "model": model,
-            "note": (
-                "四次独立读数一致时直接输入，不用再细看；只有个别位不同就复查那一位；"
-                "conflict 为真说明四次完全不同，不要猜，刷新验证码重来。"
-            ),
+            "note": "直接把这个 text 输进去，不要再复查单个字，也不要再调用 read_captcha。",
         }
+
+    def _focus_value(self) -> str:
+        """读焦点控件里已有的文本，用来判断刚才裁到的是不是输入框。"""
+
+        def work() -> str:
+            import api
+
+            obj = api.getFocusObject()
+            for name in ("value", "editTextInfo", "name"):
+                try:
+                    value = getattr(obj, name, "")
+                except Exception:  # noqa: BLE001
+                    continue
+                if value:
+                    return str(value)
+            return ""
+
+        try:
+            return str(self.plugin.call_main(work) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _reject_if_input_box(self, text: str) -> None:
+        """读数和输入框里已有的值一样，说明裁的是输入框——这是“越读越不准”的主因。"""
+        focused = re.sub(r"[^A-Za-z0-9]", "", self._focus_value()).upper()
+        if not focused or len(focused) < 2 or len(text) < 2:
+            return
+        if focused != text.upper():
+            return
+        raise RuntimeError(
+            f"读到的 {text} 和输入框里已有的值完全一样，说明刚才裁的是输入框，不是验证码图片。"
+            "先 read_tree 找到名字里带“验证码”的图片元素，用它的坐标 crop_scene 再读；"
+            "或者先清空输入框，避免读到旧值。"
+        )
 
     def tool_verify_char(self, args: dict[str, Any]) -> Any:
         """把单个可疑字符交给视觉模型做第二意见，降低主模型自说自话的概率。"""

@@ -95,12 +95,24 @@ SCENE_PENALTY_MESSAGE = (
 )
 # 验证码回合里给"看图"类工具硬限额。日志里见过一轮 60 秒截屏 8 次、放大 9 次，
 # 一次编号都没做就往回跳——提示词劝不住，限额才劝得住。
+# 文字验证码同理：一次 read_captcha 加两三次 verify_char 之后还不停手，
+# 就会在这个码上磨掉整轮时间，所以逐字复核也一并限额。
 CAPTCHA_TOOL_LIMITS = {
     "capture_scene": 3,
     "captcha_zoom": 4,
     "crop_scene": 4,
     "process_scene": 5,
+    "read_captcha": 2,
+    "verify_char": 3,
+    "ocr_scene": 2,
 }
+CAPTCHA_CAP_HINT = {
+    "read_captcha": "已经读过两次。直接用上次返回的 text 输入，不要再读、不要再换通道试。",
+    "verify_char": "逐字复核已经够了。直接按 read_captcha 的 text 输入，输错再整串重来。",
+    "ocr_scene": "OCR 已经用过两次。直接按 read_captcha 的 text 输入。",
+}
+# 这些工具成功时也要记参数：出错之后才能看出它裁的是哪块区域。
+CAPTCHA_TEXT_TOOLS = {"read_captcha", "verify_char", "ocr_scene", "type_text"}
 
 HOTKEY_SCRIPTS = {
     "settings": "settings",
@@ -993,7 +1005,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             detail["brief"] = brief[:80]
                         # 失败时一定要带上参数，否则事后查日志不知道模型传了什么；
                         # 鼠标类成功时也记，方便核对点的是哪张图、哪个坐标。
-                        if not ok or call.name in SCENE_TOOLS or call.name in CLICK_TOOLS:
+                        # 识别类以前只在失败时记，事后查不出它裁的是哪块区域。
+                        if (
+                            not ok
+                            or call.name in SCENE_TOOLS
+                            or call.name in CLICK_TOOLS
+                            or call.name in CAPTCHA_TEXT_TOOLS
+                        ):
                             detail["args"] = str(call.arguments)[:200]
                         if not ok:
                             detail["error"] = output[:240]
@@ -1130,12 +1148,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             counts = self._captcha_used = {}
         used = counts.get(name, 0)
         if used >= limit:
+            hint = CAPTCHA_CAP_HINT.get(
+                name,
+                "停止截图和放大：现在用 captcha_candidates 或 mark_scene 拿编号映射"
+                "（如果还没拿），然后 click_mark 或 click_sequence 把目标点出去。"
+                "坐标只能来自工具返回的 marks。",
+            )
             return (
                 '{"ok": false, "error": "本轮 ' + name + " 已经用了 " + str(used)
-                + " 次（上限 " + str(limit) + "）。停止截图和放大："
-                '现在用 captcha_candidates 或 mark_scene 拿编号映射（如果还没拿），'
-                '然后 click_mark 或 click_sequence 把目标点出去。'
-                '坐标只能来自工具返回的 marks。"}'
+                + " 次（上限 " + str(limit) + "）。" + hint + '"}'
             )
         self._captcha_used[name] = used + 1
         return ""

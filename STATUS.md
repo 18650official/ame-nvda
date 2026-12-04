@@ -1,8 +1,54 @@
-# 状态清单（更新：0.1.15 验证码图像工程）
+# 状态清单（更新：0.1.16 文字验证码）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.15
+- 当前版本：0.1.16
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.16 文字验证码：少读、直接输、去标志位
+
+现象：工信部那串四位码，模型每轮"读一次就停"，下一轮又来读，连着四轮都没输进去；
+而且越读越不准——`read_captcha` 读出来的居然是输入框里**上一次留下的旧值**。
+
+从 `shots/` 里的真实裁图（`1796365871973-328`）确认：那一轮传给 `read_captcha` 的矩形是
+屏幕 `1050,660 449x119`，也就是"输入框 + 一点验证码右边缘"；验证码图本身在
+`1422,684 113x89`。模型裁错了区域，工具照读，读回来的正是框里的旧值，于是"读得很自信、结果全错"。
+
+### 工具侧
+
+- `read_captcha` 只返回 `text`（按位多数）和四路 `reads`，删掉 `agree`、`conflict`、
+  `diff_positions`、`votes`。标志位会让模型盯着单个字形自我辩论，而它真正缺的是"该动手了"。
+- 新增 `_reject_if_input_box()`：读数和当前焦点输入框里的值完全一样时直接报错，
+  提示"这是输入框，不是验证码图"。这一条直接掐掉"读回旧值"的路径。
+- `ocr_scene` 不再调 `session.revert()`（那会改场景当前节点，是隐藏副作用），
+  改为只取 `hash` 的图；错误信息不再为空（之前出现过 `{"ok": false, "error": ""}`）。
+- `_vision_text` 读到空内容时区分原因：有 `reasoning_content` 就报"视觉模型把 token 花在思考上，
+  请把 vision_model 换成非思考模型"，否则报 finish_reason。
+- `__init__.py`：`read_captcha` 2 次 / `verify_char` 3 次 / `ocr_scene` 2 次上限，
+  超限直接提示"用上次的 text 输入"；识图类工具成功时也记录参数（以前只在失败时记，
+  事后查不出裁的是哪块）。
+
+### 提示词
+
+- 规则 60：用户已经在消息里给出验证码内容时，立刻清空 → `type_text` → 回车；
+  禁止 `read_captcha`、`ocr_scene`、`verify_char`，也禁止先截图确认。
+- 规则 61：`read_captcha` 读一次就定 text，不要逐位复核、不要读第二次校准；宁可输错重来。
+- 规则 62：先 `read_tree` 找名字含"验证码"的图片元素，用它的坐标 `crop_scene`；
+  只框图本身，不要带输入框。
+- 规则 63/64：结构判别只在完全读不出字符时用；一轮 40 秒，四步走完。
+
+### 另一件已确认的事：这条链路没有开 think
+
+用合成图（内容 `K7Q2`）直接打接口，四路变体各测一次：
+
+```
+deepseek-chat    finish=stop    content='K7Q2'   reasoning=无   tok=4/229
+deepseek-flash   finish=length  content=''       reasoning=有(63字)  tok=40/255
+```
+
+`read_captcha` 用的是 `vision_model`（默认 `deepseek-chat`），**没有思考**，四个 token 就答完，
+四路都读对。反而是主模型 `deepseek-flash` 会思考——`max_tokens=40` 时 token 全被推理吃光、
+content 为空。所以：识别链路本身不慢在不思考上，慢在"裁错区域 + 反复复核"。
+`tools/captcha_probe.py` 保留下来，随时可以重跑这个体检。
 
 ## 0.1.15 验证码恢复图像工程，堵住"乱点"
 
@@ -11,7 +57,7 @@
 B 站图片点选验证码到此封存，见 [docs/captcha-frozen.md](docs/captcha-frozen.md)
 （封存范围、硬参数、回归点都在里面）。**
 
-0.1.14 之后仍然乱点，日志（`%APPDATA%\NVDA\ale-ai\ale-ai.log`，14:07:50 那轮）显示：
+0.1.15 之后仍然乱点，日志（`%APPDATA%\NVDA\ale-ai\ale-ai.log`，14:07:50 那轮）显示：
 60 秒里 21 步，`capture_scene` 8 次、`captcha_zoom` 9 次、`captcha_candidates` 只有 1 次，
 然后连着 4 次 `click_sequence`/`click_scene` 用不同的哈希、彼此矛盾的坐标点击——就是乱点。
 
@@ -208,8 +254,8 @@ B 站图片点选验证码到此封存，见 [docs/captcha-frozen.md](docs/captc
 ## 0.1.6 验证码与上下文（已验证）
 
 - 验证码权威识别 `read_captcha`：只框验证码图，原图加红色盲、绿色盲、蓝色盲三种滤镜，
-  各放大 5 倍、对比度 1.3，分四次发给不带系统提示、不带工具、不带历史的新请求；按位投票，
-  返回 `text`、`agree`、`conflict`、`diff_positions`、`votes`。
+  各放大 5 倍、对比度 1.3，分四次发给不带系统提示、不带工具、不带历史的新请求；按位投票。
+  （0.1.16 起只返回 `text` 和四路 `reads`，不再回 `agree`/`conflict`/`diff_positions`/`votes`。）
 - 验证码决策链：四次一致直接输入；1-2 位不同只复查那几位（`verify_char`，`ocr_scene` 保底）；
   四次完全不同直接刷新验证码。
 - 上下文清空：说“清空上下文/缓存/历史记录/对话”等即清空消息、摘要、输入历史和思考记录，

@@ -20,7 +20,7 @@ The add-on runs inside NVDA. A small local service (Python 3.12, sherpa-onnx Sen
 - Explicit context reset: say "clear context" (清空上下文/缓存/历史记录) to drop messages, summary and history; toggle in settings; long-term archive is kept.
 - Upgrades keep `config.json` keys, the API key and chat history; new settings fall back to defaults. Python and wheel versions are recorded and reinstalled when they differ.
 - `uninstall.bat` is written to the install directory; it removes the add-on (including old `globalPlugins` copies) and optionally the config, history and models.
-- Text-captcha reader: four fresh-context vision passes (original plus red/green/blue colorblind filters), majority vote with agreement and conflict flags; retry only the differing characters, refresh on total disagreement.
+- Text-captcha reader: four fresh-context vision passes (original plus red/green/blue colorblind filters) and a per-character majority vote; it returns only the four readings and the winning string, never agreement/conflict flags, because the flags made the model argue with itself over single glyphs. One read, then type and submit.
 
 ## Requirements
 

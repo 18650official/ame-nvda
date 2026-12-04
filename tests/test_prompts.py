@@ -50,6 +50,30 @@ def test_force_message_lists_only_click_tools():
     assert "click_mark" in prompts.CAPTCHA_FORCE_NOW
 
 
+def test_user_supplied_code_is_typed_without_reading():
+    rule = _rule(60)
+    assert "type_text" in rule
+    assert "read_captcha" in rule and "禁止" in rule
+
+
+def test_text_captcha_prompt_drops_the_vote_flags():
+    """标志位会让模型在单个字形上自我辩论，规则里不能再出现。"""
+    for flag in ("agree", "conflict", "diff_positions"):
+        assert flag not in prompts.SYSTEM_PROMPT
+    assert "verify_char" in _rule(61)
+
+
+def test_reader_returns_values_only():
+    """read_captcha 的工具实现也不能再把标志位塞回去。"""
+    source = (Path(__file__).resolve().parents[1]
+              / "addon" / "globalPlugins" / "aleAI" / "tools.py").read_text(encoding="utf-8")
+    start = source.index("def tool_read_captcha")
+    end = source.index("def _focus_value", start)
+    body = source[start:end]
+    for flag in ('"agree"', '"conflict"', '"diff_positions"', '"votes"'):
+        assert flag not in body, f"read_captcha 又把 {flag} 加回来了"
+
+
 if __name__ == "__main__":
     test_rule50_keeps_the_image_engineering_pipeline()
     test_rule58_forbids_guessed_coordinates()

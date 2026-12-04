@@ -14,6 +14,9 @@ import screen
 import tree
 
 
+# 验证码总时长：B 站这类点选验证码 60 秒不出结果就算失败。
+CAPTCHA_SECONDS = 60
+
 # 权威识别用的提示词：不给上下文、不给工具，只读字符。
 CAPTCHA_READ_PROMPT = (
     "图中的验证码由大写字母和数字组成，不区分大小写。"
@@ -129,17 +132,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
                 "required": ["query"],
-            },
-        },
-    },    {
-        "type": "function",
-        "function": {
-            "name": "think",
-            "description": "停下来用一句话写下当前判断：卡在哪、下一步怎么做。不超过 5 秒，结果会记录到本地 thinking.jsonl。",
-            "parameters": {
-                "type": "object",
-                "properties": {"note": {"type": "string"}},
-                "required": ["note"],
             },
         },
     },
@@ -1112,19 +1104,23 @@ class ToolRunner:
         import time as _time
 
         self.plugin.captcha_mode = True
-        self.plugin.captcha_deadline = _time.monotonic() + 120
+        self.plugin.captcha_deadline = _time.monotonic() + CAPTCHA_SECONDS
+        self.plugin._captcha_urge20 = False
+        self.plugin._captcha_urge8 = False
+        self.plugin._captcha_forced = False
         try:
             self.plugin.say("进入验证码模式")
         except Exception:
             pass
-        self.plugin.log_event("captcha_mode")
+        self.plugin.log_event("captcha_mode", seconds=CAPTCHA_SECONDS)
         return {
             "ok": True,
             "mode": "captcha",
-            "budget_seconds": 120,
+            "budget_seconds": CAPTCHA_SECONDS,
             "rule": (
-                "文字验证码第一步先调用 read_captcha：agree 为真就直接输入，不再细看；"
-                "只有 1-2 位不同就复查那几位；conflict 为真就刷新验证码，不要猜。"
+                f"总共 {CAPTCHA_SECONDS} 秒，B 站这类点选验证码超时即失败。"
+                "剩 20 秒会被强制催点，剩 8 秒截图/放大/编号全部停用，只留 click_sequence。"
+                "所以：提示行看清一次就 mark_scene 编号，一次给顺序，立刻点；不要反复放大。"
             ),
         }
 

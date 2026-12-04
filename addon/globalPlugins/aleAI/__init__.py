@@ -177,6 +177,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.captcha_mode = False
         self.captcha_deadline = 0.0
         self._captcha_extended = False
+        self._captcha_urge20 = False
+        self._captcha_urge8 = False
+        self._captcha_forced = False
         self._scene_failures = 0
         self._scene_blocked = False
         self._scene_warned = False
@@ -745,35 +748,66 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self._scene_failures = 0
             self._scene_blocked = False
             self._scene_warned = False
+            # 验证码模式只在确认它的那一轮有效（规则 46），下一轮必须重新确认；
+            # 否则上一轮过期的 deadline 会把后面每一轮直接判超时。
+            self.captcha_mode = False
+            self.captcha_deadline = 0.0
+            self._captcha_urge20 = False
+            self._captcha_urge8 = False
+            self._captcha_forced = False
+            # 用户一开口提到验证码就开始计时，不等模型自己调 enter_captcha_mode：
+            # 它不调的话，整套倒计时策略就永远不会生效。
+            if "验证码" in _user_text or "captcha" in _user_text.lower():
+                self.captcha_mode = True
+                self.captcha_deadline = started + tools_mod.CAPTCHA_SECONDS
+                self.log_event("captcha_auto", seconds=tools_mod.CAPTCHA_SECONDS)
             self.log_event("turn_start", text_len=len(_user_text), budget=budget)
             for _step in range(max_steps):
                 if self.cancel.is_set():
                     raise Cancelled()
+                now = time.monotonic()
                 if self.captcha_mode and self.captcha_deadline:
                     if self.captcha_deadline > deadline:
                         deadline = self.captcha_deadline
-                        self.log_event("captcha_budget", seconds=120)
-                if not self._thought_hint and (_step >= 15 or time.monotonic() - started > 30):
-                    self._thought_hint = True
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": "已经超过 30 秒或 15 步，请先调用 think 写一句判断，再继续。",
-                        }
-                    )
-                if time.monotonic() > deadline:
-                    final = self._farewell()
-                    break
-                if not wrapup_mode and time.monotonic() > soft_deadline:
-                    wrapup_mode = True
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": "只剩 20 秒。请停止新的操作，用两句话总结已完成和未完成的部分。",
-                        }
-                    )
+                        self.log_event(
+                            "captcha_budget", seconds=int(self.captcha_deadline - started)
+                        )
+                    left = deadline - now
+                    # 倒计时是硬的：先催，再逼，最后只留“点击”这一个动作。
+                    if not self._captcha_forced and left <= 0:
+                        self._captcha_forced = True
+                        self._scene_blocked = True
+                        messages.append({"role": "user", "content": prompts.CAPTCHA_FORCE_NOW})
+                        self.log_event("captcha_force")
+                    elif not self._captcha_urge8 and left <= 8:
+                        self._captcha_urge8 = True
+                        self._scene_blocked = True
+                        messages.append({"role": "user", "content": prompts.CAPTCHA_URGE_8})
+                        self.log_event("captcha_urge", level=8, left=round(left, 1))
+                    elif not self._captcha_urge20 and left <= 20:
+                        self._captcha_urge20 = True
+                        messages.append({"role": "user", "content": prompts.CAPTCHA_URGE_20})
+                        self.log_event("captcha_urge", level=20, left=round(left, 1))
+                    # 已经逼过一次还没点，最多再等 8 秒就收尾
+                    if self._captcha_forced and left < -8:
+                        final = self._farewell()
+                        break
+                # 验证码模式不催 think，也不让它在最后 20 秒写总结：
+                # 这两条都会白送一轮模型调用，60 秒的验证码根本耗不起。
+                if not self.captcha_mode:
+                    if time.monotonic() > deadline:
+                        final = self._farewell()
+                        break
+                    if not wrapup_mode and time.monotonic() > soft_deadline:
+                        wrapup_mode = True
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "只剩 20 秒。请停止新的操作，用两句话总结已完成和未完成的部分。",
+                            }
+                        )
                 self.set_status("思考中…")
-                pruned = context_mod.prune_images(messages, keep=2)
+                pruned = context_mod.prune_images(messages, keep=1 if self.captcha_mode else 2)
                 if pruned:
                     self.log_event("prune_images", count=pruned)
                 result = self.client.chat(self._sanitize_messages(messages), tools=tools_mod.TOOL_SCHEMAS)
@@ -789,8 +823,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     ctok=int(usage.get("completion_tokens") or 0),
                 )
                 if not result.tool_calls:
+                    if self.captcha_mode and not self._captcha_forced:
+                        # 验证码里空手而归不能再去截图，只能逼它点
+                        self._captcha_forced = True
+                        self._scene_blocked = True
+                        self.log_event("captcha_force", reason="no_tool")
+                        messages.append({"role": "user", "content": prompts.CAPTCHA_FORCE_NOW})
+                        continue
                     if (
-                        not result.tool_calls
+                        not self.captcha_mode
                         and not self._tool_retry
                         and any(word in _user_text for word in ("截图", "标记", "验证码", "图片", "看看", "屏幕"))
                     ):

@@ -431,7 +431,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "click_mark",
-            "description": "按 mark_scene 返回的编号点击，坐标由插件换算，避免用错哈希。",
+            "description": "按 mark_scene 返回的编号点击，坐标由插件换算，避免用错哈希。动作之后必须重新截图确认结果。",
             "parameters": {"type": "object", "properties": {"hash": {"type": "string"}, "n": {"type": "integer"}}, "required": ["hash", "n"]},
         },
     },
@@ -473,7 +473,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "click_sequence",
-            "description": "按顺序连续点击多个点，一次调用完成，减少往返。points 为 [x,y] 数组或 mark_scene 的编号对象。",
+            "description": "按顺序连续点击多个点，一次调用完成，减少往返。points 为 [x,y] 数组或 mark_scene 的编号对象。动作之后必须重新截图确认结果，不许用同一个哈希再点一遍。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -489,7 +489,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mark_scene",
-            "description": "在截图哈希上给候选框画编号【1】【2】，返回带编号的图和“编号→图片坐标/屏幕坐标”的映射。",
+            "description": "在截图哈希上给候选框画编号【1】【2】，返回带编号的图和“编号→图片坐标/屏幕坐标”的映射。不给 boxes 时自动检测候选。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -497,7 +497,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "boxes": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                     "scale_up": {"type": "integer"},
                 },
-                "required": ["hash", "boxes"],
+                "required": ["hash"],
             },
         },
     },
@@ -507,10 +507,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "process_scene",
             "description": (
                 "对场景截图做图像处理，结果保存为共享同一屏幕矩形的变体节点，返回新哈希和图。"
-                "ops 是操作数组，例如 [{\"op\":\"canny\",\"low\":50,\"high\":150}]、"
-                "[{\"op\":\"threshold\",\"value\":120}]、[{\"op\":\"overlay_boxes\",\"boxes\":[[x1,y1,x2,y2]],"
-                "\"labels\":[\"A\"]}]。可用操作：crop、scale、gray、invert、channel、equalize、edges、"
-                "denoise、threshold、som_grid、som_boxes、canny、template_match、montage、overlay_boxes。"
+                "ops 是操作数组，例如 [{\"op\":\"contrast\",\"factor\":1.6},{\"op\":\"quantize\",\"colors\":256}]、"
+                "[{\"op\":\"colorblind\",\"mode\":\"protan\"}]、[{\"op\":\"threshold\",\"value\":120}]、"
+                "[{\"op\":\"canny\",\"low\":50,\"high\":150}]、[{\"op\":\"overlay_boxes\",\"boxes\":[[x1,y1,x2,y2]],"
+                "\"labels\":[\"A\"]}]。可用操作：contrast、quantize、colorblind、crop、scale、gray、invert、"
+                "channel、equalize、edges、denoise、threshold、som_grid、som_boxes、canny、template_match、"
+                "montage、overlay_boxes。图标颜色相近先用 contrast 加 quantize，再不行用 colorblind；"
                 "处理后的变体坐标仍用同一哈希映射屏幕坐标。"
             ),
             "parameters": {

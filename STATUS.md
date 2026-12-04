@@ -84,6 +84,31 @@
 
 **测试**：新增缩放钳制、音量脚本用例，全量 97 passed / 1 skipped（GUI 用例需 `ALEAI_TEST_GUI=1`）。
 
+### 0.1.17 修补（第二轮：渲染器对外开放接口，音量改走界面）
+
+**渲染器不再是“只能截图看”的窗口。** 它在自己的进程里暴露一组问答接口
+（`POST /api/view`，页面里的 `window.aleDocCall` 实现），助手直接调，不注入按键：
+
+| 动作 | 返回 / 作用 |
+| --- | --- |
+| `position` | 阅读位置百分比、第几页/共几页、当前标题与级别、标题总数、缩放、滚动像素 |
+| `outline` | 目录树：层级、标题、所在百分比 |
+| `text` `scope=page` | 当前这一屏的正文（公式给 TeX） |
+| `text` `scope=section` | 当前标题这一节 |
+| `text` `scope=all` | 整篇 |
+| `scroll` | `to=top/bottom/percent/page/heading/delta`，可直接跳到某个标题 |
+
+插件侧工具 `document_view`（action=position/outline/text/scroll）把这些原样暴露给模型。
+`capture_scene` 截到渲染器时也会附带 `document_position`。
+页内判定：当前标题取“视口上方十分之一处”所在的最近标题；页码按百分比在总页数上取整，
+到底时稳定显示最后一页。
+
+**音量：先界面，后接口。** 上一轮 `control_volume` 是可靠的，但用户希望助手像人一样操作。
+提示词第 80/81 条改成阶梯：先 `Win+B` 托盘或 `Win+A` 快速设置，鼠标点中音量滑块、方向键加减，
+最多两次，每次都用 `control_volume(get)` 复核；没变才用 `control_volume(set)`。
+并且明确：判断音量只信工具返回值，屏幕状态栏上的数字可能是 token 用量，不许拿它当音量。
+`windows-shortcuts.json` 与技能表也补了 Win+B / Win+A / 托盘扬声器的路径。
+
 ## 0.1.16 发布记录
 
 - tag `v0.1.16` → `a0b8aef`（`-s ours` 合并了 origin/main 的 WIP 线，内容取 0.1.15 封存线 + 本轮修复）

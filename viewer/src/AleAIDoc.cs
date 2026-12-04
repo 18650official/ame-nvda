@@ -558,6 +558,9 @@ namespace AleAIDoc
             if (path == "/api/text")
                 return PageText();
 
+            if (path == "/api/view")
+                return ViewCall(ParseBody(req));
+
             if (path == "/api/history")
             {
                 var items = new List<object>();
@@ -703,51 +706,48 @@ namespace AleAIDoc
             }
         }
 
-        // 把页面渲染出来的纯文本取回来。屏幕阅读器读公式会打结，助手要复述内容时，
-        // 拿这份文本比逐字抠 UIA 更稳。公式用 TeX 原文表示，代码块保留原文，
-        // 标题、列表、表格都给出行结构。
-        private const string TextScript =
-            "(function(){" +
-            "var root=document.getElementById('doc')||document.body;" +
-            "var out=[];" +
-            "function walk(node){" +
-            "if(node.nodeType===3){out.push(node.nodeValue);return;}" +
-            "if(node.nodeType!==1)return;" +
-            "var el=node,tag=el.tagName;" +
-            "if(el.classList&&el.classList.contains('katex')){" +
-            "var ann=el.querySelector('annotation');" +
-            "var tex=ann?ann.textContent:(el.getAttribute('aria-label')||'');" +
-            "out.push(' [公式：'+String(tex||'').trim()+'] ');return;}" +
-            "if(tag==='SCRIPT'||tag==='STYLE')return;" +
-            "if(tag==='PRE'){out.push('\\n```\\n'+el.textContent+'\\n```\\n');return;}" +
-            "if(tag==='TR'){var cells=el.querySelectorAll('th,td'),parts=[];" +
-            "for(var c=0;c<cells.length;c++){parts.push(cells[c].textContent.replace(/\\s+/g,' ').trim());}" +
-            "out.push('\\n| '+parts.join(' | ')+' |');return;}" +
-            "if(/^H[1-6]$/.test(tag)){out.push('\\n\\n'+new Array(parseInt(tag.charAt(1),10)+1).join('#')+' ');}" +
-            "else if(tag==='LI'){out.push('\\n- ');}" +
-            "else if(tag==='P'||tag==='DIV'||tag==='BLOCKQUOTE'){out.push('\\n');}" +
-            "else if(tag==='BR'){out.push('\\n');return;}" +
-            "for(var i=0;i<el.childNodes.length;i++)walk(el.childNodes[i]);}" +
-            "walk(root);" +
-            "return out.join('').replace(/\\n{3,}/g,'\\n\\n').trim();})()";
+        // 页面的“问答接口”：position / outline / text / scroll 都在 app.js 里实现，
+        // 宿主只负责把参数递进去、把 JSON 递回来。助手据此知道读到哪、这一页是什么，
+        // 不用往窗口里注入按键。
+        private static Dictionary<string, object> ParseBody(Request req)
+        {
+            if (req.Body == null || req.Body.Length == 0) return new Dictionary<string, object>();
+            try
+            {
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    Encoding.UTF8.GetString(req.Body));
+                return data ?? new Dictionary<string, object>();
+            }
+            catch
+            {
+                return new Dictionary<string, object>();
+            }
+        }
+
+        private static Response ViewCall(Dictionary<string, object> args)
+        {
+            if (_apiOnly) return Error(409, "当前是无窗口模式");
+            if (!_webReady || _view == null) return Error(409, "窗口还没准备好");
+
+            string argsJson = new JavaScriptSerializer().Serialize(args);
+            var outcome = RunScript("window.aleDocCall(" + Js(argsJson) + ")", 8000);
+            if (outcome.Error != null) return Error(500, outcome.Error.Message);
+            if (outcome.Value == null) return Error(504, "页面没有回应");
+
+            return new Response
+            {
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(outcome.Value),
+                CacheControl = "no-store",
+            };
+        }
 
         private static Response PageText()
         {
-            if (_apiOnly) return Error(409, "当前是无窗口模式");
-            var outcome = RunScript(TextScript, 5000);
-            if (outcome.Error != null) return Error(500, outcome.Error.Message);
-            if (outcome.Value == null) return Error(504, "页面没有回应");
-            string text = outcome.Value;
-            bool truncated = text.Length > 20000;
-            if (truncated) text = text.Substring(0, 20000);
-            return Json(new Dictionary<string, object>
+            return ViewCall(new Dictionary<string, object>
             {
-                { "ok", true },
-                { "file", _file },
-                { "zoom", _zoom },
-                { "text", text },
-                { "length", text.Length },
-                { "truncated", truncated },
+                { "action", "text" }, { "scope", "all" },
             });
         }
 

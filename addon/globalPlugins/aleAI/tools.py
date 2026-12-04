@@ -724,6 +724,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "document_view",
+            "description": (
+                "直接读写 AleAI 渲染窗口内部状态，不模拟按键，没有焦点问题。"
+                "action=position：读到哪了——百分比、第几页/共几页、当前标题和级别、缩放、总标题数；"
+                "action=outline：目录树（层级、标题、所在百分比）；"
+                "action=text：正文，scope=page 这一屏、section 当前标题这一节、all 整篇（公式给 TeX）；"
+                "action=scroll：滚动，to=top/bottom/percent/page/heading/delta，value 是百分比、页码或标题文字。"
+                "读论文、翻页、跳到某一节都用它，不要往窗口里注入按键或滚轮。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["position", "outline", "text", "scroll"],
+                    },
+                    "scope": {"type": "string", "enum": ["page", "section", "all"]},
+                    "to": {
+                        "type": "string",
+                        "enum": ["top", "bottom", "percent", "page", "heading", "delta"],
+                    },
+                    "value": {
+                        "type": ["number", "string"],
+                        "description": "滚动目标：百分比/页码/标题文字；delta 时是页数（可为负）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "control_volume",
             "description": (
                 "读取或调整系统音量。action=get 读当前音量（默认）；"
@@ -1209,10 +1241,42 @@ class ToolRunner:
         data["document_text"] = info.get("text", "")
         data["document_file"] = info.get("file", "")
         data["document_zoom"] = info.get("zoom")
+        try:
+            raw_pos = module.request(int(state["port"]), "/api/view", {"action": "position"}, timeout=8)
+            pos = json.loads(raw_pos.decode("utf-8"))
+            data["document_position"] = {
+                key: pos.get(key)
+                for key in ("percent", "page", "pages", "heading", "level", "headings_count")
+            }
+        except Exception:
+            data["document_position"] = None
         return (
             "前台是 AleAI 文档渲染窗口，页面正文已放在 document_text 字段里"
-            "（公式用 TeX 原文表示）。描述内容以这份正文为准，图片只用来确认版式。"
+            "（公式用 TeX 原文表示），阅读位置在 document_position（百分比、第几页、当前标题）。"
+            "要翻页、跳节或看目录，直接用 document_view，别往窗口里注入按键。"
         )
+
+    def tool_document_view(self, args: dict[str, Any]) -> Any:
+        """直接读写渲染窗口的内部状态：位置、目录、正文、滚动。不碰键盘鼠标。"""
+        module, viewer = self._viewer()
+        state = viewer.state()
+        if not state:
+            raise RuntimeError("渲染窗口没有打开，先 render_document 打开一个文件")
+        viewer.wait_ready()
+
+        action = str(args.get("action") or "position").strip().lower()
+        payload: dict[str, Any] = {"action": action}
+        if action == "text":
+            payload["scope"] = str(args.get("scope") or "page")
+        if action == "scroll":
+            payload["to"] = str(args.get("to") or "percent")
+            payload["value"] = args.get("value")
+
+        raw = module.request(int(state["port"]), "/api/view", payload, timeout=15)
+        result = json.loads(raw.decode("utf-8"))
+        if not result.get("ok"):
+            raise RuntimeError(str(result.get("error") or "渲染窗口没有回应"))
+        return result
 
     def tool_control_volume(self, args: dict[str, Any]) -> Any:
         import subprocess

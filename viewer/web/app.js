@@ -126,6 +126,10 @@
     var anchor = scrollAnchor();
     var html = sanitize(parser.render(text || ''));
     docEl.innerHTML = html;
+    var heads = docEl.querySelectorAll('h1,h2,h3,h4,h5,h6');
+    for (var i = 0; i < heads.length; i++) {
+      if (!heads[i].id) heads[i].id = 'h' + i;
+    }
     renderMath(docEl);
     highlightAll(docEl);
     restoreScroll(anchor);
@@ -293,6 +297,240 @@
     var saved = parseInt(window.localStorage.getItem('aleai.zoom') || '0', 10);
     if (saved >= MIN_ZOOM && saved <= MAX_ZOOM) applyZoom(saved);
   } catch (e) { /* 忽略 */ }
+
+  // ---------------------------------------------------------------------
+  // 给助手用的接口：宿主通过 window.aleDocCall(json) 调用，返回 JSON 字符串。
+  // 助手拿到的是“现在读到哪、这一页是什么、目录在哪”，不用往窗口里注入按键，
+  // 也就不存在焦点跑到别处的问题。
+  // ---------------------------------------------------------------------
+
+  function headings() {
+    return Array.prototype.slice.call(docEl.querySelectorAll('h1,h2,h3,h4,h5,h6'));
+  }
+
+  function headingTitle(el) {
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function absoluteTop(el) {
+    return el.getBoundingClientRect().top + (window.scrollY || document.documentElement.scrollTop || 0);
+  }
+
+  // 把一段 DOM 变成可读文本：标题带 #，表格按行，代码块原样，公式给 TeX。
+  function plainText(root) {
+    var out = [];
+    function walk(node) {
+      if (node.nodeType === 3) { out.push(node.nodeValue); return; }
+      if (node.nodeType !== 1) return;
+      var el = node;
+      var tag = el.tagName;
+      if (el.classList && el.classList.contains('katex')) {
+        var ann = el.querySelector('annotation');
+        var tex = ann ? ann.textContent : (el.getAttribute('aria-label') || '');
+        out.push(' [公式：' + String(tex || '').trim() + '] ');
+        return;
+      }
+      if (tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (tag === 'PRE') { out.push('\n```\n' + el.textContent + '\n```\n'); return; }
+      if (tag === 'TR') {
+        var cells = el.querySelectorAll('th,td');
+        var parts = [];
+        for (var c = 0; c < cells.length; c++) {
+          parts.push(cells[c].textContent.replace(/\s+/g, ' ').trim());
+        }
+        out.push('\n| ' + parts.join(' | ') + ' |');
+        return;
+      }
+      if (/^H[1-6]$/.test(tag)) {
+        out.push('\n\n' + new Array(parseInt(tag.charAt(1), 10) + 1).join('#') + ' ');
+      } else if (tag === 'LI') {
+        out.push('\n- ');
+      } else if (tag === 'P' || tag === 'DIV' || tag === 'BLOCKQUOTE') {
+        out.push('\n');
+      } else if (tag === 'BR') {
+        out.push('\n');
+        return;
+      }
+      for (var i = 0; i < el.childNodes.length; i++) walk(el.childNodes[i]);
+    }
+    walk(root);
+    return out.join('').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function scroller() {
+    return document.scrollingElement || document.documentElement;
+  }
+
+  function currentHeading() {
+    var heads = headings();
+    if (!heads.length) return null;
+    var el = scroller();
+    // 取视口靠上十分之一处作为判定点；整篇开头还在大标题之上时，就算第一个标题。
+    var probe = (el.scrollTop || 0) + Math.min(80, window.innerHeight * 0.1);
+    var current = null;
+    for (var i = 0; i < heads.length; i++) {
+      var top = absoluteTop(heads[i]);
+      if (top <= probe) current = heads[i];
+      else break;
+    }
+    return current || heads[0];
+  }
+
+  function positionInfo() {
+    var el = scroller();
+    var max = Math.max(1, el.scrollHeight - window.innerHeight);
+    var y = el.scrollTop || 0;
+    var head = currentHeading();
+    var pageHeight = Math.max(1, window.innerHeight);
+    var pages = Math.max(1, Math.ceil(el.scrollHeight / pageHeight));
+    var percent = Math.round((y / max) * 1000) / 10;
+    var page = Math.min(pages, 1 + Math.round((percent / 100) * (pages - 1)));
+    return {
+      ok: true,
+      file: state.file,
+      zoom: state.zoom,
+      percent: percent,
+      page: page,
+      pages: pages,
+      heading: head ? headingTitle(head) : '',
+      level: head ? parseInt(head.tagName.charAt(1), 10) : 0,
+      heading_id: head ? head.id : '',
+      heading_top: head ? Math.round(absoluteTop(head)) : 0,
+      headings_count: headings().length,
+      scroll_top: Math.round(y),
+      scroll_height: el.scrollHeight,
+      viewport: window.innerHeight,
+      text_length: (state.text || '').length
+    };
+  }
+
+  function outline() {
+    var heads = headings();
+    var el = scroller();
+    var max = Math.max(1, el.scrollHeight - window.innerHeight);
+    var out = [];
+    for (var i = 0; i < heads.length; i++) {
+      var top = absoluteTop(heads[i]);
+      out.push({
+        index: i + 1,
+        level: parseInt(heads[i].tagName.charAt(1), 10),
+        title: headingTitle(heads[i]),
+        percent: Math.round((Math.min(top, max) / max) * 1000) / 10,
+        top: Math.round(top)
+      });
+    }
+    return out;
+  }
+
+  function findHeading(wanted) {
+    var needle = String(wanted || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!needle) return null;
+    var heads = headings();
+    var i;
+    for (i = 0; i < heads.length; i++) {
+      if (headingTitle(heads[i]).toLowerCase() === needle) return heads[i];
+    }
+    for (i = 0; i < heads.length; i++) {
+      if (headingTitle(heads[i]).toLowerCase().indexOf(needle) >= 0) return heads[i];
+    }
+    return null;
+  }
+
+  // 取 [from, to) 这一段里的块级文本。
+  function textBetween(from, to) {
+    var blocks = docEl.children;
+    var chunks = [];
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i];
+      var top = absoluteTop(block);
+      var bottom = top + block.getBoundingClientRect().height;
+      if (bottom <= from) continue;
+      if (top >= to) break;
+      chunks.push(plainText(block));
+    }
+    return chunks.join('\n\n').trim();
+  }
+
+  function sectionText() {
+    var head = currentHeading();
+    if (!head) return plainText(docEl);
+    var from = absoluteTop(head);
+    var level = parseInt(head.tagName.charAt(1), 10);
+    var to = docEl.scrollHeight + 10000;
+    var heads = headings();
+    for (var i = 0; i < heads.length; i++) {
+      var top = absoluteTop(heads[i]);
+      if (top <= from + 1) continue;
+      if (parseInt(heads[i].tagName.charAt(1), 10) <= level) { to = top; break; }
+    }
+    return textBetween(from, to);
+  }
+
+  function scrollRequest(req) {
+    var el = scroller();
+    var to = String(req.to || 'percent').toLowerCase();
+    var value = req.value;
+    if (to === 'top') {
+      el.scrollTop = 0;
+    } else if (to === 'bottom') {
+      el.scrollTop = el.scrollHeight;
+    } else if (to === 'percent') {
+      var pct = Math.max(0, Math.min(100, Number(value == null ? 0 : value)));
+      el.scrollTop = (el.scrollHeight - window.innerHeight) * pct / 100;
+    } else if (to === 'page') {
+      var page = Math.max(1, Number(value == null ? 1 : value));
+      el.scrollTop = (page - 1) * window.innerHeight;
+    } else if (to === 'delta') {
+      el.scrollTop = (el.scrollTop || 0) + Number(value || 0) * window.innerHeight;
+    } else if (to === 'heading') {
+      var target = findHeading(value);
+      if (!target) return { ok: false, error: '没有找到标题：' + value };
+      el.scrollTop = Math.max(0, absoluteTop(target) - 8);
+    } else {
+      return { ok: false, error: '不认识的滚动目标：' + to };
+    }
+    var info = positionInfo();
+    info.scrolled_to = to;
+    return info;
+  }
+
+  function textRequest(req) {
+    var scope = String(req.scope || 'page').toLowerCase();
+    var body;
+    if (scope === 'all' || scope === 'document') {
+      body = plainText(docEl);
+    } else if (scope === 'section' || scope === 'current_section') {
+      body = sectionText();
+    } else {
+      var el = scroller();
+      var top = el.scrollTop || 0;
+      body = textBetween(top, top + window.innerHeight);
+    }
+    var info = positionInfo();
+    info.scope = scope;
+    info.text = body;
+    info.length = body.length;
+    info.truncated = body.length > 20000;
+    if (info.truncated) info.text = body.slice(0, 20000);
+    return info;
+  }
+
+  window.aleDocCall = function (payload) {
+    try {
+      var req = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+      var action = String(req.action || 'position').toLowerCase();
+      var result;
+      if (action === 'position' || action === 'state') result = positionInfo();
+      else if (action === 'outline') result = { ok: true, outline: outline() };
+      else if (action === 'text') result = textRequest(req);
+      else if (action === 'scroll') result = scrollRequest(req);
+      else if (action === 'headings') result = { ok: true, headings: outline() };
+      else result = { ok: false, error: '不认识的 action：' + action };
+      return JSON.stringify(result);
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String((e && e.message) || e) });
+    }
+  };
 
   poll();
   window.setInterval(poll, 500);

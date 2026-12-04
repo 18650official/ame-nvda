@@ -236,6 +236,61 @@ def test_zoom_is_clamped_and_persisted(sandbox):
         proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(not EXE.is_file(), reason="还没有编译 viewer/dist/AleAIDoc.exe")
+@pytest.mark.skipif(
+    not os.environ.get("ALEAI_TEST_GUI"),
+    reason="需要在窗口里跑脚本；设 ALEAI_TEST_GUI=1 才跑",
+)
+def test_document_view_reports_position_and_scrolls(sandbox):
+    data = Path(os.environ["ALEAI_DATA_DIR"])
+    data.mkdir(parents=True, exist_ok=True)
+    note = data / "long.md"
+    blocks = ["# 总标题\n"]
+    for index in range(1, 5):
+        blocks.append(f"\n## 第 {index} 节\n\n" + ("这一节的正文。" * 40) + "\n")
+    note.write_text("".join(blocks), encoding="utf-8")
+
+    viewer = dv.Viewer()
+    try:
+        state = viewer.ensure(str(note))
+        viewer.wait_ready()
+        port = int(state["port"])
+
+        def call(**payload):
+            raw = dv.request(port, "/api/view", payload, timeout=12)
+            return json.loads(raw.decode("utf-8"))
+
+        start = call(action="position")
+        assert start["ok"] is True
+        assert start["percent"] == 0
+        assert start["page"] == 1
+        assert start["heading"] == "总标题"
+        assert start["level"] == 1
+        assert start["headings_count"] == 5
+
+        outline = call(action="outline")["outline"]
+        assert [item["title"] for item in outline][:2] == ["总标题", "第 1 节"]
+        assert outline[1]["level"] == 2
+
+        moved = call(action="scroll", to="heading", value="第 3 节")
+        assert moved["ok"] is True
+        assert moved["heading"] == "第 3 节"
+        assert moved["percent"] > 40
+
+        section = call(action="text", scope="section")
+        assert section["ok"] is True
+        assert section["heading"] == "第 3 节"
+        assert "第 3 节" in section["text"]
+        assert "第 4 节" not in section["text"]
+
+        end = call(action="scroll", to="bottom")
+        assert end["percent"] == 100
+        assert end["page"] == end["pages"]
+    finally:
+        viewer.close()
+        time.sleep(0.5)
+
+
 def test_volume_script_reports_level():
     script = ROOT / "addon" / "globalPlugins" / "aleAI" / "scripts" / "volume.ps1"
     if not script.is_file():

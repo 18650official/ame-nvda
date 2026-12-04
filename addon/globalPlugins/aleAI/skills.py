@@ -80,10 +80,10 @@ SKILLS = [
         "name": "md_render",
         "category": "文档",
         "purpose": "把 Markdown 文件实时渲染成可读的文档窗口（公式、代码、表格、HTML）",
-        "scope": "本地 .md/.txt 文件；窗口独立于 NVDA 存活",
-        "trigger": "用户说“本地渲染/显示/给我看某个 md”，或者要边写边看论文笔记",
-        "condition": "窗口会自己跟随文件变化，写完文件不用反复调用；要换文件才再调用",
-        "impl": "render_document + write_document（viewer/AleAIDoc.exe）",
+        "scope": "本地 .md/.txt 文件；窗口独立于 NVDA 存活；自带位置/目录/正文/滚动接口",
+        "trigger": "用户说“本地渲染/显示/给我看某个 md”，或要边写边看论文笔记",
+        "condition": "窗口会自己跟随文件变化，写完文件不用反复调用；读位置、翻页、跳节用 document_view，不要注入按键",
+        "impl": "render_document + write_document + document_view（viewer/AleAIDoc.exe）",
     },
     {
         "name": "nvda_docs",
@@ -120,6 +120,15 @@ A11Y_KEYS = [
     ("Win+U", "打开辅助功能设置"),
 ]
 
+# 调音量这类“没有命令行入口”的操作，走界面最稳：先到托盘或快速设置，
+# 鼠标把焦点点上去，再用方向键加减。
+SOUND_KEYS = [
+    ("Win+B", "焦点跳到任务栏通知区域，方向键在图标间移动，Enter 打开扬声器面板"),
+    ("Win+A", "快速设置（Win11：音量/亮度/网络/蓝牙都在这一屏；Win10 项目较少）"),
+    ("Win+K", "投放与连接面板"),
+    ("Tab / 方向键 / Enter", "面板内移动与确认；Esc 关闭面板"),
+]
+
 
 def as_text() -> str:
     lines = ["【技能表】"]
@@ -130,4 +139,5 @@ def as_text() -> str:
         )
     lines.append("浏览器常用键：" + "；".join(f"{k}={v}" for k, v in BROWSER_KEYS))
     lines.append("无障碍系统键：" + "；".join(f"{k}={v}" for k, v in A11Y_KEYS))
+    lines.append("音量/托盘路径：" + "；".join(f"{k}={v}" for k, v in SOUND_KEYS))
     return "\n".join(lines)

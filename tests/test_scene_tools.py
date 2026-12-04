@@ -90,6 +90,18 @@ class FakeImageProcess:
         self.calls.append((jpeg, ops))
         width, height = jpeg_size(jpeg)
         names = [str(op.get("op", "")) for op in ops]
+        for op in ops:
+            name = str(op.get("op", ""))
+            if name == "scale":
+                factor = float(op.get("factor", 1.0))
+                width = max(1, int(round(width * factor)))
+                height = max(1, int(round(height * factor)))
+            elif name == "som_boxes":
+                up = int(op.get("scale_up", 2))
+                width, height = width * up, height * up
+            elif name == "montage":
+                # 拼接图故意用和屏幕不同的宽高比，模拟 candidates 的对照图
+                width, height = 600, 440
         return fake_jpeg(width, height, "processed"), {
             "width": width,
             "height": height,
@@ -611,6 +623,23 @@ class CoordinateGuardTests(unittest.TestCase):
     def test_normal_click_still_works(self):
         result = self.session.click(self.master["hash"], 640, 360)
         self.assertEqual(list(result["screen"]), [960, 540])
+
+    def test_mark_rejects_distorted_variant(self):
+        # montage 这类拼接图的宽高比和屏幕矩形不一致，在它上面编号等于乱点
+        montage = self.session.process(self.master["hash"], [{"op": "montage"}])
+        with self.assertRaises(RuntimeError) as ctx:
+            self.session.mark(montage["hash"], [[10, 10, 40, 40]])
+        self.assertIn("拼接", str(ctx.exception))
+        self.assertIn("编号", str(ctx.exception))
+
+    def test_mark_center_maps_to_screen(self):
+        data = self.session.mark(self.master["hash"], [[100, 100, 140, 140]])
+        marks = data["marks"]
+        self.assertEqual(len(marks), 1)
+        # som_boxes 把图放大两倍再编号，中心点 240,240 对 1920x1080 屏幕就是 180,180
+        self.assertEqual(marks[0]["screen"], [180, 180])
+        self.assertEqual(marks[0]["n"], 1)
+        self.assertEqual(marks[0]["box"], [100, 100, 140, 140])
 
 
 if __name__ == "__main__":

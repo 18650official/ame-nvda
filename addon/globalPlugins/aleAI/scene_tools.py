@@ -298,6 +298,8 @@ class SceneSession:
             [{"op": "som_boxes", "boxes": boxes, "scale_up": int(scale_up)}],
         )
         node = self.tree.nodes[data["hash"]]
+        # 九宫格/montage 这类拼接图上编号，算出来的屏幕坐标是错的；先拦下来。
+        self._check_ratio(node, "编号")
         marks = []
         for index, box in enumerate(boxes, start=1):
             cx = (box[0] + box[2]) / 2.0 * int(scale_up)
@@ -495,23 +497,27 @@ class SceneSession:
         return node
 
     @staticmethod
-    def _check_point(node: Any, x: float, y: float) -> None:
-        """点击/拖动/滚动前先校验图片坐标，越界要报清楚，不要先换算屏幕坐标。"""
-        if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
-            raise RuntimeError(
-                f"坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内"
-            )
-        # 拼接图、九宫格这类图的宽高比和它对应的屏幕矩形不一致，
-        # 拿图片坐标去换算会按两个不同的比例放大，点出来能飞到屏幕外。
+    def _check_ratio(node: Any, action: str = "坐标点击") -> None:
+        """拼接图、九宫格的宽高比和屏幕矩形不一致，换算会按两个比例放，点出去能飞到屏幕外。"""
         if node.image_width and node.image_height and node.width and node.height:
             image_ratio = node.image_width / node.image_height
             rect_ratio = node.width / node.height
             if abs(image_ratio - rect_ratio) > max(0.02, rect_ratio * 0.02):
                 raise RuntimeError(
                     f"这张图是拼接/变形图（图片 {node.image_width}x{node.image_height} 对应屏幕 "
-                    f"{node.width}x{node.height}，宽高比不一致），不能用坐标点击；"
-                    "请用 mark_scene 或 captcha_candidates 的编号 click_mark，或回原图再点"
+                    f"{node.width}x{node.height}，宽高比不一致），不能用于{action}；"
+                    "请改用原图或等比变体（contrast、quantize、colorblind），"
+                    "som_grid、montage 只用来读，不要拿来编号"
                 )
+
+    @staticmethod
+    def _check_point(node: Any, x: float, y: float) -> None:
+        """点击/拖动/滚动前先校验图片坐标，越界要报清楚，不要先换算屏幕坐标。"""
+        if not (0 <= float(x) < node.image_width and 0 <= float(y) < node.image_height):
+            raise RuntimeError(
+                f"坐标越界：{x},{y} 不在图片 {node.image_width}x{node.image_height} 内"
+            )
+        SceneSession._check_ratio(node)
 
     @staticmethod
     def _virtual_screen() -> tuple[int, int, int, int]:

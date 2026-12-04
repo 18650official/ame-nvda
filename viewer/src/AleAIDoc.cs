@@ -57,6 +57,9 @@ namespace AleAIDoc
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
+        [DllImport("user32.dll")]
+        private static extern int GetDpiForWindow(IntPtr hwnd);
+
         // ---------------------------------------------------------------- 入口
 
         [STAThread]
@@ -186,6 +189,7 @@ namespace AleAIDoc
             {
                 _hwnd = form.Handle;
                 ApplyDarkTitleBar(form.Handle);
+                ApplyDpiSize(form);
                 Log("hwnd=" + _hwnd.ToInt64() + " hex=" + _hwnd.ToString("X"));
                 WriteState();
             };
@@ -253,6 +257,23 @@ namespace AleAIDoc
                 return "AleAI 文档窗口";
             string name = Path.GetFileName(_file);
             return "AleAI 文档 — " + name;
+        }
+
+        // 声明了 PerMonitorV2 之后，窗口尺寸按真实像素算：125% 的屏幕上要把逻辑尺寸
+        // 乘回去，否则窗口会比以前小一圈。WinForms 自己那套 Font 缩放会算反，所以关掉它。
+        private static void ApplyDpiSize(Form form)
+        {
+            try
+            {
+                int dpi = GetDpiForWindow(form.Handle);
+                if (dpi <= 0) dpi = 96;
+                float scale = dpi / 96f;
+                form.AutoScaleMode = AutoScaleMode.None;
+                form.Size = new Size((int)(940 * scale), (int)(760 * scale));
+                form.MinimumSize = new Size((int)(420 * scale), (int)(320 * scale));
+                Log("dpi=" + dpi + " window=" + form.Width + "x" + form.Height);
+            }
+            catch (Exception ex) { Log("dpi size failed: " + ex.Message); }
         }
 
         private static void ApplyDarkTitleBar(IntPtr hwnd)

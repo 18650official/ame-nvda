@@ -1146,7 +1146,11 @@ class ToolRunner:
                 return screen.capture(rect, max_width=max_width).jpeg
             return screen.capture(None, max_width=max_width).jpeg
 
-        notes, foreground = self._prepare_screen()
+        # scope=chat 是要拍自己，这时候当然不能先把自己收起来。
+        if scope == "chat":
+            notes, foreground = [], 0
+        else:
+            notes, foreground = self._prepare_screen()
         jpeg = self.plugin.call_main(work)
         payload = {"ok": True, "attached": True, "note": "截图已附在下一轮消息里"}
         extra = self._document_context(payload, foreground)

@@ -1,8 +1,18 @@
-# 状态清单（更新：0.1.16 动作后强制回看）
+# 状态清单（更新：0.1.16 已发布）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.16（0.1.15 封存版仍在 `stable-0.1.15` 分支，未改动）
+- 当前版本：0.1.16（已发布：<https://github.com/18650official/ame-nvda/releases/tag/v0.1.16>）
+- 0.1.15 封存版仍在 `stable-0.1.15` 分支，tag `v0.1.15` 未动
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.16 发布记录
+
+- tag `v0.1.16` → `a0b8aef`（`-s ours` 合并了 origin/main 的 WIP 线，内容取 0.1.15 封存线 + 本轮修复）
+- 产物：`aleAI-0.1.16.nvda-addon`（219715 字节）、`AleAI-Setup.exe`（466944 字节），
+  已随 Release 上传，仓库根目录和 `D:\Dev\Rust\ALE\` 各留一份
+- 安装器走 IExpress：install.ps1 语法检查通过、负载 7 项、未签名
+- 测试：84 passed
+- 旧 WIP 线保留在 `wip/minimax-and-text-captcha`（1669c9c），origin 上仍可查
 
 ## 0.1.16 动作后强制回看，点击只认本轮截图
 

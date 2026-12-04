@@ -108,7 +108,6 @@
     if (value === state.zoom) return;
     state.zoom = value;
     document.documentElement.style.fontSize = (BASE_FONT * value / 100) + 'px';
-    try { window.localStorage.setItem('aleai.zoom', String(value)); } catch (e) { /* 忽略 */ }
   }
 
   function nudgeZoom(steps) {
@@ -292,11 +291,6 @@
       event.preventDefault();
     }
   });
-
-  try {
-    var saved = parseInt(window.localStorage.getItem('aleai.zoom') || '0', 10);
-    if (saved >= MIN_ZOOM && saved <= MAX_ZOOM) applyZoom(saved);
-  } catch (e) { /* 忽略 */ }
 
   // ---------------------------------------------------------------------
   // 给助手用的接口：宿主通过 window.aleDocCall(json) 调用，返回 JSON 字符串。
@@ -532,6 +526,7 @@
     }
   };
 
+  // 字号只有一个来源：宿主的 viewer-ui.json，页面自己不做第二份记忆。
   poll();
   window.setInterval(poll, 500);
 })();

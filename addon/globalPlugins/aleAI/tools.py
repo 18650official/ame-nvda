@@ -1320,6 +1320,21 @@ class ToolRunner:
             "要翻页、跳节或看目录，直接用 document_view，别往窗口里注入按键。"
         )
 
+    def _zoom_applied(self, port: int, wanted: int, module: Any, timeout: float = 2.5) -> int:
+        """问页面自己现在是多少字号，等它跟上；返回页面实际报告的值。"""
+        deadline = time.monotonic() + timeout
+        last = -1
+        while time.monotonic() < deadline:
+            try:
+                raw = module.request(port, "/api/view", {"action": "position"}, timeout=6)
+                last = int(json.loads(raw.decode("utf-8")).get("zoom") or 0)
+            except Exception:
+                last = -1
+            if last == wanted:
+                return last
+            time.sleep(0.2)
+        return last
+
     def tool_document_view(self, args: dict[str, Any]) -> Any:
         """直接读写渲染窗口的内部状态：位置、目录、正文、滚动。不碰键盘鼠标。"""
         module, viewer = self._viewer()
@@ -2210,6 +2225,7 @@ class ToolRunner:
             state = viewer.state()
             if not state:
                 raise RuntimeError("渲染窗口没有打开")
+            port = int(state["port"])
             payload: dict[str, Any] = {}
             if action == "zoom_in":
                 payload = {"delta": 10}
@@ -2219,9 +2235,19 @@ class ToolRunner:
                 payload = {"action": "reset"}
             else:
                 payload = {"value": int(args.get("zoom") or 100)}
-            raw = module.request(int(state["port"]), "/api/zoom", payload, timeout=6)
+            raw = module.request(port, "/api/zoom", payload, timeout=6)
             info = json.loads(raw.decode("utf-8"))
-            info["note"] = f"渲染窗口字号现在是 {info.get('zoom')}%"
+            wanted = int(info.get("zoom") or 0)
+            page_zoom = self._zoom_applied(port, wanted, module)
+            info["page_zoom"] = page_zoom
+            info["applied"] = page_zoom == wanted
+            if not info["applied"]:
+                # 宿主记下了新字号，但页面没跟上——这时候绝不能报成功。
+                raise RuntimeError(
+                    f"设置成了 {wanted}%，但窗口里还是 {page_zoom}%：页面没有跟上。"
+                    "先 document_view(action=position) 看实际字号，再重试一次；不要报告成功。"
+                )
+            info["note"] = f"字号已生效：{page_zoom}%（页面确认过）"
             return info
 
         if action == "read":

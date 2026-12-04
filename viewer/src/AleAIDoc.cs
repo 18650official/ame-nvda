@@ -813,9 +813,12 @@ namespace AleAIDoc
         {
             string path;
             long rev;
-            lock (StateLock) { path = _file; rev = _rev; }
+            int zoom;
+            lock (StateLock) { path = _file; rev = _rev; zoom = _zoom; }
 
-            string etag = "\"" + rev + "\"";
+            // 版本号要带上缩放：只改字号时 rev 不变，如果 ETag 只看 rev，
+            // 页面就会一直拿 304，永远看不到新字号。
+            string etag = "\"" + rev + "-" + zoom + "\"";
             string ifNone = req.Header("If-None-Match");
             if (ifNone != null && ifNone.Trim() == etag)
             {

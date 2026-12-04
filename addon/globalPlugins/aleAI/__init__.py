@@ -1125,7 +1125,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         limit = CAPTCHA_TOOL_LIMITS.get(name)
         if not limit:
             return ""
-        used = self._captcha_used.get(name, 0)
+        counts = getattr(self, "_captcha_used", None)
+        if counts is None:
+            counts = self._captcha_used = {}
+        used = counts.get(name, 0)
         if used >= limit:
             return (
                 '{"ok": false, "error": "本轮 ' + name + " 已经用了 " + str(used)

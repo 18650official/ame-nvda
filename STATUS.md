@@ -1,10 +1,31 @@
 # 状态清单（更新：0.1.17 开发中，文档渲染窗口）
 
-- 更新日期：2026-12-04
+- 更新日期：2026-12-05
 - 当前版本：0.1.17（开发中，未发布）；已发布的最新版是 0.1.16
   （<https://github.com/18650official/ame-nvda/releases/tag/v0.1.16>）
 - 0.1.15 封存版仍在 `stable-0.1.15` 分支，tag `v0.1.15` 未动
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.16 离线包修补：共享文件夹里安装失败
+
+有测试者在 Mac 虚拟机的 Windows 上安装，解压到 Parallels 映射出来的共享文件夹
+`\\Mac\Home\Downloads\AleAI-Offline-0.1.16\`，向导在“安装 NVDA 插件”这一步报
+“插件包无效……不支持给定路径的格式”。
+
+原因是 `Resolve-Path` 对这种路径会返回带 provider 前缀的字符串
+（`Microsoft.PowerShell.Core\FileSystem::\\Mac\Home\...`）：PowerShell 自己认得，
+但 `.NET` 的 `ZipFile.OpenRead` 不认，直接抛 `NotSupportedException`。
+在线安装器不受影响——它从 `%TEMP%\IXP*.TMP` 运行，路径是本地的。
+
+修法是加一个 `ConvertTo-AlePath`，把前缀去掉，所有交给 .NET 的路径都先过它：
+`$script:OfflineDir`、`Find-AleAddonPackage` / `Find-AleServerScript` 的返回值、
+`Test-AleAddonPackage` / `Get-AleAddonPackageVersion` / `Expand-AleZip` 的入参。
+已复现验证：带前缀时 `OpenRead` 报的就是那句“不支持给定路径的格式”，归一化之后
+正常读出 28 个条目。
+
+只重新打了 0.1.16 的离线整包（内容不变，只换 `install.ps1`），
+新 SHA256 `4E044151C3BB37F20978D109E3685E29F1C184CBE3F9C030E200D51EDE0E5F97`，
+已覆盖 Release 上的同名资产。0.1.17 的渲染器、Office 解析器都不在这次发布里。
 
 ## 0.1.17 文档渲染窗口（Markdown 链路打通）
 

@@ -14,6 +14,23 @@
 - 测试：84 passed
 - 旧 WIP 线保留在 `wip/minimax-and-text-captcha`（1669c9c），origin 上仍可查
 
+## 0.1.16 离线安装包（不走网络）
+
+21:00 那次在线安装卡在 `下载 sherpa-onnx ...` 一步，之后 4 分钟没有任何进展；再往前一次是
+229 MB 模型下到一半被掐断、回退到 huggingface.co 又解析不了。这条路在国内网络下不可靠，
+所以做了一个整包离线安装：
+
+- 内容：Python 3.12.10 embeddable、20 个 wheel（sherpa-onnx 1.10.46 + sherpa-onnx-core 2.0.3、
+  numpy 1.26.4、onnxruntime 1.18.1、opencv-python 4.10.0.84、rapidocr-onnxruntime 1.3.24、
+  PyAudio 0.2.14 等）、SenseVoice int8 模型 228 MB + tokens、插件 0.1.16、安装脚本。
+- 行为：除 `config.json` / `consent.json` 外，`%APPDATA%\nvda\ale-ai` 整个清空，再从包里
+  整份拷贝；`addons\aleAI` 删掉重新解压；最后自检模型大小和依赖导入。不比较、不替换、不合并。
+- 产物：`AleAI-Offline-0.1.16.zip`，288.9 MB，SHA256
+  `DCB148437057105CEF7E950594CBABCD2DEEDD95C51EDBB8C62D0F80113B5149`，已挂到 0.1.16 Release。
+- 脚本源码在 `installer/offline/`，沙箱里跑通过（解压 7.7s，安装 9s，插件 0.1.16，自检通过）。
+- 注意：`sherpa-onnx==1.10.21` 已从 PyPI 下架，离线包用 1.10.46（`from_sense_voice` 接口相同，
+  已用同一个模型实测加载成功）。
+
 ## 0.1.16 动作后强制回看，点击只认本轮截图
 
 0.1.15 部署后实测（`ale-ai.log` 17:42–17:44 三段）暴露三件事：

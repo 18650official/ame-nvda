@@ -93,6 +93,14 @@ SCENE_PENALTY_MESSAGE = (
     "若已经有坐标，直接用 click_scene 或 click_sequence 点；"
     "没有坐标就改用 read_tree，或 revert_scene 回上一层再裁。"
 )
+# 验证码回合里给"看图"类工具硬限额。日志里见过一轮 60 秒截屏 8 次、放大 9 次，
+# 一次编号都没做就往回跳——提示词劝不住，限额才劝得住。
+CAPTCHA_TOOL_LIMITS = {
+    "capture_scene": 3,
+    "captcha_zoom": 4,
+    "crop_scene": 4,
+    "process_scene": 5,
+}
 
 HOTKEY_SCRIPTS = {
     "settings": "settings",
@@ -756,6 +764,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self._scene_failures = 0
             self._scene_blocked = False
             self._scene_warned = False
+            self._captcha_used: dict[str, int] = {}
             # 验证码模式只在确认它的那一轮有效（规则 46），下一轮必须重新确认；
             # 否则上一轮过期的 deadline 会把后面每一轮直接判超时。
             self.captcha_mode = False
@@ -815,7 +824,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             }
                         )
                 self.set_status("思考中…")
-                pruned = context_mod.prune_images(messages, keep=1 if self.captcha_mode else 2)
+                # 保留最近两张：验证码要同时看"提示顺序"和"编号主图"。
+                # 只留一张时，编号图一到就把提示行挤掉，模型只能靠记忆乱点。
+                pruned = context_mod.prune_images(messages, keep=2)
                 if pruned:
                     self.log_event("prune_images", count=pruned)
                 result = self.client.chat(self._sanitize_messages(messages), tools=tools_mod.TOOL_SCHEMAS)
@@ -940,13 +951,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         brief = "正在执行 " + call.name
                     self.set_status(brief)
                     self.say(brief)
-                    blocked = call.name in SCENE_LOOK_TOOLS and self._scene_blocked
+                    over_budget = (
+                        self._captcha_tool_guard(call.name) if self.captcha_mode else ""
+                    )
+                    blocked = bool(over_budget) or (
+                        call.name in SCENE_LOOK_TOOLS and self._scene_blocked
+                    )
                     if not blocked and call.name in MUTATING_TOOLS and self.policy.want_before_action():
                         shot = self._grab("操作前截图")
                         if shot:
                             action_images.append(shot)
                     log.info('Ale AI: 调用工具 %s %s', call.name, call.arguments[:200])
-                    if blocked:
+                    if blocked and over_budget:
+                        output, image = over_budget, None
+                        self.log_event("captcha_tool_cap", tool=call.name)
+                    elif blocked:
                         output, image = (
                             '{"ok": false, "error": "本轮已停用截图、放大与编号（连续失败两次）。'
                             '点击仍然可用：用 click_scene 或 click_sequence 直接点已有坐标；'
@@ -1096,6 +1115,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.window.set_busy(False)
             self.window.set_status("已停止")
         self.earcon("stop")
+
+    def _captcha_tool_guard(self, name: str) -> str:
+        """验证码回合里限制截图/放大次数；超限返回错误文本，空串表示放行。
+
+        60 秒的回合里每多截一次图就多换一个哈希，编号和映射全部作废，
+        模型于是重新"看看"——这正是乱点的来源。到量就直接把它推到编号和点击。
+        """
+        limit = CAPTCHA_TOOL_LIMITS.get(name)
+        if not limit:
+            return ""
+        used = self._captcha_used.get(name, 0)
+        if used >= limit:
+            return (
+                '{"ok": false, "error": "本轮 ' + name + " 已经用了 " + str(used)
+                + " 次（上限 " + str(limit) + "）。停止截图和放大："
+                '现在用 captcha_candidates 或 mark_scene 拿编号映射（如果还没拿），'
+                '然后 click_mark 或 click_sequence 把目标点出去。'
+                '坐标只能来自工具返回的 marks。"}'
+            )
+        self._captcha_used[name] = used + 1
+        return ""
 
     def _brief_text(self, arguments: str) -> str:
         try:

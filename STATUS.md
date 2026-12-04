@@ -1,8 +1,49 @@
-# 状态清单（更新：0.1.14 坐标护栏）
+# 状态清单（更新：0.1.15 验证码图像工程）
 
 - 更新日期：2026-12-04
-- 当前版本：0.1.14
+- 当前版本：0.1.15
 - 运行环境：NVDA 2026.3.1 以上 / Windows 10-11 / 插件 Python 3.13（NVDA 自带）/ 侧车 Python 3.12
+
+## 0.1.15 验证码恢复图像工程，堵住"乱点"
+
+0.1.14 之后仍然乱点，日志（`%APPDATA%\NVDA\ale-ai\ale-ai.log`，14:07:50 那轮）显示：
+60 秒里 21 步，`capture_scene` 8 次、`captcha_zoom` 9 次、`captcha_candidates` 只有 1 次，
+然后连着 4 次 `click_sequence`/`click_scene` 用不同的哈希、彼此矛盾的坐标点击——就是乱点。
+
+三个根因：
+
+- **提示词被简化**（`89ec414` “Make captcha numbering produce clickable coordinates”）。
+  它把规则 50 里的 “quantize 256 色 + som_grid 九宫格 + mark_scene 编号” 整段换成了
+  “直接 mark_scene 自动检测候选”。图像工程那一步就此从规则里消失，只剩
+  `captcha_knowledge` 表格里一句不起眼的建议——模型不再做任何 `process_scene` 增强，
+  于是一路 `capture_scene` + `captcha_zoom` 反复看同一张图。
+- **`prune_images(keep=1)`**：验证码回合只留最后一帧图。`captcha_zoom`（提示行）和
+  `captcha_candidates`（编号主图）在同一步返回两张图时，后一张立刻把前一张挤掉；
+  再截一次屏，两张全没。模型只能凭记忆里的顺序去点，点错就成了乱点。
+- **规则 58/58c 与催点话术授权盲点**：`efc7029` 加的 “如果编号两次都不准，允许直接
+  click_scene 点你算出的坐标”、58c 的 “直接用已有坐标”，以及 `CAPTCHA_URGE_*` 里的
+  “看不清也要点”“宁可点错也得点”，把“没有依据也要点”写成了指令。
+
+修复：
+
+- `prompts.py`
+  - 规则 50 恢复三段式：① `captcha_zoom` 认顺序并**用文字记下**（截图会被清理，文字能留下）；
+    ② 主图先 `process_scene` 增强（`contrast` + `quantize`，颜色相近加 `colorblind`，
+    图标拥挤加 `som_grid`）再 `captcha_candidates`/`mark_scene` 拿编号映射；
+    ③ `click_sequence`/`click_mark` 批量点。
+  - 规则 45 说明“反复整屏截图会换哈希、编号作废”是超时首因；规则 46 改为“点已编号的目标”。
+  - 规则 58 恢复“禁止目测、禁止凭印象写坐标”，坐标必须来自工具返回的 marks；
+    58c 明确“没有映射就如实说识别不了并请用户刷新，绝对不要随机点”。
+  - `CAPTCHA_URGE_20/8`、`CAPTCHA_FORCE_NOW` 去掉“看不清也要点/宁可点错”，
+    改成“用已有 marks 的 screen 坐标点出去”。
+- `__init__.py`
+  - `prune_images` 固定 `keep=2`：提示行图与编号图可以同时在场。
+  - 新增 `CAPTCHA_TOOL_LIMITS` 与 `_captcha_tool_guard()`：验证码回合内
+    `capture_scene` 上限 3、`captcha_zoom` 4、`crop_scene` 4、`process_scene` 5。
+    超限直接返回错误文案并把模型推向编号/点击，日志记 `captcha_tool_cap`。
+    提示词劝不住 8 次截图，限额劝得住。
+- `tests/test_prompts.py`：守住“规则 50 必须包含 quantize/colorblind/som_grid/process_scene”、
+  “规则 58 禁止目测”、“催点话术不得鼓励盲点”。`pytest` 54 passed。
 
 ## 0.1.14 坐标护栏：乱点和“鼠标飞出去”（已在本机验证）
 

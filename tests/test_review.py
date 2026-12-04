@@ -11,8 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon" / "globalPlugins" / "aleAI"))
 
-import review
-
+import action_review as review
 
 def _parents(mapping):
     """把 {hash: parent} 转成"自己加全部祖先"的函数。"""
@@ -97,3 +96,4 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(func):
             func()
     print("ok")
+

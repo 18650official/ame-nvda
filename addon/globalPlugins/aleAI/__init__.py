@@ -42,7 +42,7 @@ import consent as consent_mod  # noqa: E402
 import knowledge  # noqa: E402
 import policy  # noqa: E402
 import prompts  # noqa: E402
-import review as review_mod  # noqa: E402
+import action_review as review_mod  # noqa: E402
 import scene_tools  # noqa: E402
 import tools as tools_mod  # noqa: E402
 import tree  # noqa: E402
@@ -629,6 +629,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     self.bindGesture(gesture, HOTKEY_SCRIPTS[name])
                 except Exception:
                     pass
+        log.info("Ale AI: 已绑定 %d 个快捷键", bound)
 
     # ------------------------------------------------------------------
     # 窗口

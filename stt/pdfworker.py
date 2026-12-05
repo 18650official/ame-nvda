@@ -30,8 +30,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -40,6 +43,31 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
 PROTO = sys.stdout.buffer
+
+
+def watch_parent(parent_pid: int) -> None:
+    """父进程（渲染窗口）没了就立刻退出。
+
+    否则窗口被强杀、崩溃、关掉之后，这个进程还会把手上那一页 OCR 跑完——
+    对 8G 内存的老机器来说，那就是“窗口已经关了，风扇还在狂转”。
+    """
+    if parent_pid <= 0:
+        return
+    SYNCHRONIZE = 0x00100000
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
+    if not handle:
+        return
+    try:
+        while True:
+            # 有信号 = 父进程退出；0 = 还在跑。
+            if kernel32.WaitForSingleObject(handle, 3000) == 0:
+                os._exit(0)
+    finally:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def send(payload: dict) -> None:
@@ -57,12 +85,17 @@ def main() -> None:
     parser.add_argument("--work", default="")
     parser.add_argument("--width", type=int, default=1400)
     parser.add_argument("--neighbors", type=int, default=1)
+    parser.add_argument("--parent-pid", type=int, default=0)
     args = parser.parse_args()
 
     # 协议通道先抓住，再把 stdout 指到 stderr：之后谁 print 都不影响协议。
     global PROTO
     PROTO = sys.stdout.buffer
     sys.stdout = sys.stderr
+
+    threading.Thread(
+        target=watch_parent, args=(args.parent_pid,), daemon=True, name="parent-watch"
+    ).start()
 
     try:
         import pdfdoc

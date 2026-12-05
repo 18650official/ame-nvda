@@ -778,7 +778,8 @@ namespace AleAIDoc
                 {
                     FileName = _pdfPython,
                     Arguments = "\"" + _pdfWorkerScript + "\" --source \"" + _pdfSource +
-                                "\" --work \"" + _pdfWork + "\" --width " + _pdfWidth,
+                                "\" --work \"" + _pdfWork + "\" --width " + _pdfWidth +
+                                " --parent-pid " + System.Diagnostics.Process.GetCurrentProcess().Id,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardInput = true,

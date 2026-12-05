@@ -1,0 +1,73 @@
+# 0.1.19：待打包清单（PDF 双视口 + 渲染器改动）
+
+- 编写日期：2026-12-05
+- 版本号：`addon/manifest.ini` = **0.1.19**（已改）
+- 上一发布版：0.1.16；0.1.17 / 0.1.18 是内部构建，**从未发布**
+- 目标：在这个版本里一次性把渲染器和 PDF 都发出去
+
+## 1. 这一版相比 0.1.16 多了什么
+
+| 改动 | 文件 | 影响面 |
+| --- | --- | --- |
+| PDF 双视口（左原页、右文字） | `stt/pdfdoc.py`、`stt/pdfworker.py`、`viewer/*` | 新能力 |
+| `read_pdf` 工具 + 规则 86–89 | `addon/…/tools.py`、`prompts.py` | 新能力 |
+| 文档渲染窗口（Markdown/Office） | `viewer/*`、`stt/docmd.py` | 新能力 |
+| 分栏宽度（拖拽 / `‹ ›` / 快捷键 / `pane`） | `viewer/web/*`、`viewer/src` | 新能力 |
+| 窗口不再把 PDF/Office 当文本读 | `viewer/src/AleAIDoc.cs` | 修错 |
+| 解析进程随窗口退出 | `stt/pdfworker.py` | 修错 |
+| 安装器共享文件夹路径修正 | `installer/install.ps1` | 修错（已在 0.1.16 补丁里） |
+
+## 2. 现在的部署状态（本机）
+
+| 位置 | 内容 | 部署方式 |
+| --- | --- | --- |
+| `%APPDATA%\nvda\addons\aleAI` | 0.1.19，含 `read_pdf` | `install-dev.ps1` |
+| `%APPDATA%\nvda\ale-ai\viewer` | 34 个文件，`AleAIDoc.exe` 含 `/api/pdf*` | 手工 `Copy-Item viewer\dist\*` |
+| `%APPDATA%\nvda\ale-ai\stt` | `pdfdoc.py`、`pdfworker.py` 等 | 手工拷贝 |
+| `D:\Dev\Rust\ALE\ame-nvda\stt` | 侧车实际运行位置（`config.json` 指向这里） | 仓库 |
+
+注意：`document_viewer.find_viewer_exe()` 的查找顺序是
+**`%APPDATA%\nvda\ale-ai\viewer` → 插件目录 → 仓库 `viewer\dist`**。
+所以只改仓库不部署 `viewer` 目录，用户拿到的还是旧 exe（这次就踩了这个坑，
+`/api/pdfopen` 回 404）。
+
+## 3. 打包前必须做的事
+
+1. `addon/manifest.ini` 版本已改 0.1.19；确认 `changelog`（如果 manifest 里有）同步。
+2. **离线包要补 `pypdfium2` 的 wheel**。`stt/requirements.txt` 已加，但
+   `installer\build-installer.ps1` 的 wheels 清单是手写的，需要把
+   `pypdfium2-5.15.2-*.whl`（含 `pypdfium2_raw`，里面是 pdfium.dll，约 8 MB）
+   下载到离线包的 `downloads` 目录。
+3. `$script:ServerModules` 已加 `pdfdoc.py`、`pdfworker.py`（已确认在列表里）。
+4. `viewer.zip` 由 `build-installer.ps1` 重新从 `viewer\dist` 打包，先跑
+   `viewer\build-viewer.ps1`。
+5. 跑 `installer\build-installer.ps1 -Check` 做 dry-run。
+6. 安装脚本、`build-installer.ps1` 必须是 **UTF-8 BOM**；编辑后检查前三个字节
+   `EF BB BF`（这两个文件今天已经被编辑器删过一次 BOM）。
+
+## 4. 已知缺口（不阻塞打包，但要写进 release notes）
+
+- 扫描件插图还没接“让大模型框出插图再截图”那条路；文字版的页面位图能提取。
+- 单页 PDF 交给大模型在线识别没接。
+- 书上页码 ≠ PDF 页序时，只“把两个数都报出来”，没有“问一次记住”。
+- 目录页 OCR 有点线噪声（“……131”），交给助手整理。
+- 扫描页一页 5–8 秒；i3-2310M 那档机器会更慢，目标是把整页 OCR 收敛到视口范围。
+- 复杂表格（位域表、跨页表）仍会散成段落。
+
+## 5. 打包命令（照抄即可）
+
+```powershell
+cd D:\Dev\Rust\ALE\ame-nvda
+powershell -NoProfile -ExecutionPolicy Bypass -File viewer\build-viewer.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Check
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1
+```
+
+产物：`aleAI-0.1.19.nvda-addon`、`AleAI-Setup.exe`。
+
+**离线整包**目前还没有专门的构建脚本，是 `offline-build\` 里手工组装的
+（`install-offline.ps1` + `payload\` + `downloads\`；0.1.16 那次补丁的 recipe 在
+`_probe\patch_offline.ps1`）。这一版要重做时，除了替换 `payload\aleAI.nvda-addon`
+和 `viewer.zip`，还要把 `pypdfium2` 的 wheel 放进 `downloads\`，否则空机器上
+`read_pdf` 会因为缺 pdfium 直接失败。建议顺手把这一步写成脚本，别再手工拼。

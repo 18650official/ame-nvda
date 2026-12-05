@@ -1588,7 +1588,18 @@ class ToolRunner:
         raw = document_viewer.request(port, "/api/pdfopen", payload, timeout=30)
         import json as _json
 
-        return _json.loads(raw.decode("utf-8"))
+        opened = _json.loads(raw.decode("utf-8"))
+        # 解析进程要算文件摘要、读书签，几十兆的扫描本要一两秒。
+        # 这里等它把总页数报上来，别让模型拿到一个“正在打开”就去猜。
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            current = self._pdf_state(port)
+            if current.get("error"):
+                return current
+            if int(current.get("total") or 0) > 0:
+                return current
+            time.sleep(0.4)
+        return opened
 
     def _pdf_state(self, port: int, with_toc: bool = False) -> dict:
         import document_viewer

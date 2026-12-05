@@ -1137,7 +1137,7 @@ class Pdf:
                 "ok": True,
                 "source": "bookmarks",
                 "entries": real,
-                "pages": self.total,
+                "total": self.total,
                 "note": "page 是 PDF 页序号（从 1 起），不是书上印的页码。",
             }
 
@@ -1150,7 +1150,7 @@ class Pdf:
                     "ok": True,
                     "source": "font_sizes",
                     "entries": entries,
-                    "pages": self.total,
+                    "total": self.total,
                     "note": (
                         "这本书没有书签，标题是按字号和编号规则从文字层推出来的，"
                         "page 是 PDF 页序号；位置可能有几页偏差，跳过去后请核对标题。"

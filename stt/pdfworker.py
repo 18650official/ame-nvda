@@ -199,6 +199,17 @@ def main() -> None:
             elif cmd == "outline":
                 result = book.outline(int(request.get("toc_pages") or 2))
                 send({"event": "outline", **result})
+            elif cmd in ("raw", "apply", "revert"):
+                number = int(request.get("n") or 1)
+                if cmd == "raw":
+                    result = book.page(number - 1)
+                    send({"event": "raw", **result})
+                elif cmd == "apply":
+                    result = book.apply_page(number - 1, str(request.get("markdown") or ""))
+                    send({"event": "applied", **result})
+                else:
+                    result = book.revert_page(number - 1)
+                    send({"event": "reverted", **result})
             elif cmd in ("quit", "close"):
                 send({"event": "bye"})
                 break

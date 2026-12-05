@@ -803,7 +803,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "outline 给这本书大概的目录章节（有书签用书签，扫描本自动去 OCR 目录页）；"
                 "toc 列书签明细；text 取当前页文字；"
                 "zoom 调原页大小（in/out/reset 或 value=宽像素）；"
-                "pane 调左边的宽度（in/out/reset 或 value=百分比，20-75）。"
+                "pane 调左边的宽度（in/out/reset 或 value=百分比，20-75）；"
+                "raw 取某一页现在的文字（校对前先看原文，可给 page）；"
+                "apply 把校对后的整页 Markdown 写回去（给 page 和 markdown），之后这一页就用这份；"
+                "revert 撤销校对，回到 OCR 结果。"
                 "用户说“PDF 区域宽一点/窄一点”就用 pane；说“字大一点”用 render_document(zoom)。"
                 "不要用 convert_document 处理 PDF；也不要猜页码，先用 status/toc 看清再跳。"
             ),
@@ -824,12 +827,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "text",
                             "zoom",
                             "pane",
+                            "raw",
+                            "apply",
+                            "revert",
                             "close",
                         ],
                     },
                     "file": {"type": "string", "description": "PDF 路径或书名（open 用）"},
                     "page": {"type": "integer", "minimum": 1, "description": "页码，从 1 起"},
                     "heading": {"type": "string", "description": "目录里的标题，可只给一部分"},
+                    "markdown": {
+                        "type": "string",
+                        "description": "apply 时要写入的整页 Markdown（公式用 $...$ / $$...$$）",
+                    },
                     "value": {
                         "type": "integer",
                         "description": "zoom 时是原页渲染宽度（像素 600-2400）；pane 时是左窗格宽度百分比（20-75）",
@@ -1698,6 +1708,56 @@ class ToolRunner:
                 data["note"] + " 这些都是 PDF 页序号，跳到它用 action=go。"
             ).strip()
             return data
+        if action == "raw":
+            import json as _json
+
+            page = int(args.get("page") or 0)
+            path = "/api/pdftext" + (f"?n={page}" if page > 0 else "")
+            raw = document_viewer.request(port, path, {}, timeout=90)
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "取这一页文字失败"))
+            return {
+                "ok": True,
+                "page": data.get("page"),
+                "kind": data.get("kind"),
+                "edited": bool(data.get("edited")),
+                "markdown": data.get("markdown") or "",
+                "math": data.get("math"),
+                "note": (
+                    "这是渲染器现在用的这一页文字。要改就用 action=apply 把整页写回去："
+                    "公式用 $...$（行内）和 $$...$$（独立成行），上下标用 _{}/^{}。"
+                    "只改看得清的地方，看不清就保留原样并说明。"
+                ),
+            }
+        if action == "apply":
+            import json as _json
+
+            page = int(args.get("page") or 0)
+            markdown = str(args.get("markdown") or "")
+            if page <= 0 or not markdown.strip():
+                raise RuntimeError("apply 要给 page 和 markdown")
+            raw = document_viewer.request(
+                port, "/api/pdfapply", {"page": page, "markdown": markdown}, timeout=60
+            )
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "写回失败"))
+            result = self._pdf_payload(port, self._pdf_state(port))
+            result["applied_page"] = page
+            result["note"] = f"第 {page} 页已用校对稿替换，翻回来也是这份；要撤回用 action=revert。"
+            return result
+        if action == "revert":
+            import json as _json
+
+            page = int(args.get("page") or 0)
+            if page <= 0:
+                raise RuntimeError("revert 要给 page")
+            raw = document_viewer.request(port, "/api/pdfrevert", {"page": page}, timeout=60)
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "撤销失败"))
+            return {"ok": True, "page": page, "note": "已回到 OCR 结果。"}
         if action == "close":
             return viewer.close()
 

@@ -80,6 +80,7 @@ namespace AleAIDoc
         private static string _pdfStatus = "";
         private static string _pdfError = "";
         private static System.Threading.Tasks.TaskCompletionSource<string> _outlineWait;
+        private static string _outlineWaitEvent = "outline";
         private static string _pdfOutline = "";
 
         [DllImport("dwmapi.dll")]
@@ -968,7 +969,16 @@ namespace AleAIDoc
                             HandleWorkerError(data);
                             break;
                         case "outline":
-                            HandleWorkerOutline(line);
+                            HandleWorkerReply("outline", line);
+                            break;
+                        case "raw":
+                            HandleWorkerReply("raw", line);
+                            break;
+                        case "applied":
+                            HandleWorkerReply("applied", line);
+                            break;
+                        case "reverted":
+                            HandleWorkerReply("reverted", line);
                             break;
                     }
                 }
@@ -1039,15 +1049,17 @@ namespace AleAIDoc
             Bump("pdf page " + page);
         }
 
-        private static void HandleWorkerOutline(string line)
+        // 工人回的“一问一答”事件（outline / raw / applied / reverted）：
+        // 只交给正在等它的那个请求，别的事件照常走各自的分支。
+        private static void HandleWorkerReply(string eventName, string line)
         {
             System.Threading.Tasks.TaskCompletionSource<string> waiter;
             lock (PdfLock)
             {
-                _pdfOutline = line;
-                waiter = _outlineWait;
+                if (eventName == "outline") _pdfOutline = line;
+                waiter = _outlineWaitEvent == eventName ? _outlineWait : null;
             }
-            Log("outline ready (" + line.Length + " bytes)");
+            Log(eventName + " ready (" + line.Length + " bytes)");
             if (waiter != null) waiter.TrySetResult(line);
         }
 
@@ -1149,43 +1161,138 @@ namespace AleAIDoc
             }
         }
 
-        // 目录：先看书签；书签没用（很多扫描本是“1、2、3”这种页码书签）就去 OCR 目录页。
-        // 这一步可能要 OCR 一两页，所以是“发命令→等事件”，不是同步算。
-        private static Response PdfOutline(Request req)
+        // 给“发命令 → 等某个事件”用：目录、取整页文字、写入校对结果都走它。
+        // 一次只允许一个等待者——这些操作本来就该串行。
+        private static string WaitWorker(string command, string eventName, int timeoutMs, out bool timedOut)
         {
-            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
-            int wait = 90000;
-            string raw = BodyString(req, "wait");
-            int parsed;
-            if (!string.IsNullOrEmpty(raw) && int.TryParse(raw, out parsed)) wait = Math.Max(1000, parsed);
+            timedOut = false;
             var pending = new System.Threading.Tasks.TaskCompletionSource<string>();
-            lock (PdfLock) { _outlineWait = pending; }
-            if (!SendWorker("{\"cmd\":\"outline\"}"))
+            lock (PdfLock)
+            {
+                _outlineWaitEvent = eventName;
+                _outlineWait = pending;
+            }
+            if (!SendWorker(command))
             {
                 lock (PdfLock) { _outlineWait = null; }
-                return Error(409, "解析进程没有在运行");
+                return null;
             }
             try
             {
-                if (!pending.Task.Wait(wait))
-                    return Error(504, "取目录超时（扫描本的目录页要 OCR，可能比较慢）");
-                var response = new Response
+                if (!pending.Task.Wait(timeoutMs))
                 {
-                    Status = 200,
-                    ContentType = "application/json; charset=utf-8",
-                    Body = Encoding.UTF8.GetBytes(pending.Task.Result),
-                    CacheControl = "no-store",
-                };
-                return response;
+                    timedOut = true;
+                    return null;
+                }
+                return pending.Task.Result;
             }
             catch (Exception ex)
             {
-                return Error(500, "取目录失败：" + ex.GetBaseException().Message);
+                Log("worker wait failed: " + ex.Message);
+                return null;
             }
             finally
             {
                 lock (PdfLock) { if (_outlineWait == pending) _outlineWait = null; }
             }
+        }
+
+        private static Response WorkerWaitResponse(Request req, string command, string eventName, int defaultWait, string timeoutMessage)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            int wait = defaultWait;
+            string raw = BodyString(req, "wait");
+            int parsed;
+            if (!string.IsNullOrEmpty(raw) && int.TryParse(raw, out parsed)) wait = Math.Max(1000, parsed);
+            bool timedOut;
+            string reply = WaitWorker(command, eventName, wait, out timedOut);
+            if (reply == null && !timedOut) return Error(409, "解析进程没有在运行");
+            if (reply == null) return Error(504, timeoutMessage);
+            return new Response
+            {
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(reply),
+                CacheControl = "no-store",
+            };
+        }
+
+        // 目录：先看书签；书签没用（很多扫描本是“1、2、3”这种页码书签）就去 OCR 目录页。
+        // 这一步可能要 OCR 一两页，所以是“发命令→等事件”，不是同步算。
+        private static Response PdfOutline(Request req)
+        {
+            return WorkerWaitResponse(
+                req,
+                "{\"cmd\":\"outline\"}",
+                "outline",
+                90000,
+                "取目录超时（扫描本的目录页要 OCR，可能比较慢）");
+        }
+
+        // 取某一页现在的 Markdown（校对前先看清楚原文）。
+        private static Response PdfText(Request req)
+        {
+            int page;
+            lock (PdfLock) { page = _pdfPage; }
+            string raw = BodyString(req, "page");
+            int parsed;
+            if (string.IsNullOrEmpty(raw)) raw = QueryString(req, "n");
+            if (!string.IsNullOrEmpty(raw) && int.TryParse(raw, out parsed) && parsed > 0) page = parsed;
+            return WorkerWaitResponse(
+                req,
+                "{\"cmd\":\"raw\",\"n\":" + page + "}",
+                "raw",
+                60000,
+                "取这一页文字超时");
+        }
+
+        // 写入校对过的整页：之后这一页就用这份，OCR 结果留在缓存里可回退。
+        private static Response PdfApply(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            int page;
+            lock (PdfLock) { page = _pdfPage; }
+            page = ToInt(ParseBody(req), "page", page);
+            string markdown = BodyString(req, "markdown");
+            if (string.IsNullOrEmpty(markdown)) return Error(400, "缺少 markdown");
+            string command = "{\"cmd\":\"apply\",\"n\":" + page + ",\"markdown\":" + Js(markdown) + "}";
+            bool timedOut;
+            string reply = WaitWorker(command, "applied", 30000, out timedOut);
+            if (reply == null) return Error(timedOut ? 504 : 409, timedOut ? "写入超时" : "解析进程没有在运行");
+            // 让右窗格马上按新内容重排这一页
+            lock (PdfLock)
+            {
+                PdfPages[page] = markdown;
+                if (page != _pdfPage) _pdfPage = page;
+            }
+            WriteComposed();
+            Bump("pdf apply " + page);
+            return Json(new Dictionary<string, object>
+            {
+                { "ok", true }, { "page", page }, { "chars", markdown.Length },
+                { "note", "这一页现在用校对稿，重新翻到它也会用这份。" },
+            });
+        }
+
+        // 撤销校对，回到 OCR 结果。
+        private static Response PdfRevert(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            int page;
+            lock (PdfLock) { page = _pdfPage; }
+            page = ToInt(ParseBody(req), "page", page);
+            bool timedOut;
+            string reply = WaitWorker("{\"cmd\":\"revert\",\"n\":" + page + "}", "reverted", 20000, out timedOut);
+            if (reply == null) return Error(timedOut ? 504 : 409, "撤销失败");
+            lock (PdfLock) { PdfPages.Remove(page); }
+            RequestWindow(page);
+            return Json(new Dictionary<string, object> { { "ok", true }, { "page", page }, { "reverted", true } });
+        }
+
+        private static string QueryString(Request req, string key)
+        {
+            string value;
+            return req.Query.TryGetValue(key, out value) ? value : null;
         }
 
         private static Response PdfState(Request req = null)
@@ -1348,6 +1455,15 @@ namespace AleAIDoc
 
             if (path == "/api/pdfoutline")
                 return PdfOutline(req);
+
+            if (path == "/api/pdftext")
+                return PdfText(req);
+
+            if (path == "/api/pdfapply")
+                return PdfApply(req);
+
+            if (path == "/api/pdfrevert")
+                return PdfRevert(req);
 
             if (path == "/api/pdfopen")                return PdfOpen(req);
 

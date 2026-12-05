@@ -430,6 +430,145 @@ def _title_like(text: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- 数学
+
+# 扫描件里的数学符号：OCR 认出来常常是“长得像”的错字（∅ 认成 の、× 认成 x），
+# 而 KaTeX 只认 ASCII 宏，不认绝大多数 Unicode 符号。所以两头都要翻一次：
+# 先把常见的错字改回来，再换成 TeX 宏，交给页面上的 KaTeX 渲染。
+MATH_SYMBOLS = {
+    "×": r"\times", "÷": r"\div", "±": r"\pm", "∓": r"\mp",
+    "≤": r"\leq", "≥": r"\geq", "≠": r"\neq", "≈": r"\approx",
+    "≡": r"\equiv", "∼": r"\sim", "≅": r"\cong", "∝": r"\propto",
+    "∈": r"\in", "∉": r"\notin", "⊂": r"\subset", "⊆": r"\subseteq",
+    "⊃": r"\supset", "⊇": r"\supseteq", "∪": r"\cup", "∩": r"\cap",
+    "∅": r"\emptyset", "∞": r"\infty", "∀": r"\forall", "∃": r"\exists",
+    "→": r"\to", "←": r"\leftarrow", "↔": r"\leftrightarrow",
+    "⇒": r"\Rightarrow", "⇐": r"\Leftarrow", "⇔": r"\Leftrightarrow",
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∮": r"\oint",
+    "√": r"\sqrt", "∂": r"\partial", "∇": r"\nabla", "⋅": r"\cdot",
+    "∘": r"\circ", "…": r"\dots", "⋯": r"\cdots", "°": r"^{\circ}",
+    "α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "δ": r"\delta",
+    "ε": r"\epsilon", "ζ": r"\zeta", "η": r"\eta", "θ": r"\theta",
+    "λ": r"\lambda", "μ": r"\mu", "π": r"\pi", "ρ": r"\rho",
+    "σ": r"\sigma", "τ": r"\tau", "φ": r"\phi", "ϕ": r"\phi",
+    "χ": r"\chi", "ψ": r"\psi", "ω": r"\omega",
+    "Γ": r"\Gamma", "Δ": r"\Delta", "Θ": r"\Theta", "Λ": r"\Lambda",
+    "Π": r"\Pi", "Σ": r"\Sigma", "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega",
+}
+
+# OCR 在数学里最容易认错的几个（只在公式里改，正文里不动）。
+MATH_LITERAL_FIXES = (
+    ("の", "∅"),          # 念作“空集”的那个符号
+    ("ø", "∅"),
+    ("∞", "φ"),           # 这页把 φ 认成了 ∞；只在公式块里改
+    ("é", "e"),
+    ("ê", "e"),
+    ("（", "("), ("）", ")"),   # 公式里的全角括号一律转半角
+    ("，", ","), ("；", ";"), ("：", ":"),
+    ("＜", "<"), ("＞", ">"),
+)
+
+MATH_CHARS = set(MATH_SYMBOLS) | set("=+<>^_/|()[]{},")
+MATH_TEXT = re.compile(r"[=<>+\-×÷±≤≥≠≈∈∉⊂⊆∪∩∅∞∀∃→←↔⇒⇔∑∏∫√∂∇α-ωΑ-Ω]")
+
+# 只匹配真正的汉字（不含全角标点）：公式里允许出现“，”“（”，句子里的汉字才要排除。
+IDEOGRAPH = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _looks_math(text: str) -> bool:
+    """一句话里有没有数学：符号、或者 a=b 这种等式、或者 f(x) 这种函数。"""
+    if MATH_TEXT.search(text):
+        return True
+    if re.search(r"[A-Za-zα-ω]\s*[=<>≈≤≥]\s*[A-Za-z0-9(]", text):
+        return True
+    return bool(re.search(r"\b[A-Za-z]\s*\(\s*[A-Za-z0-9]", text))
+
+
+def _to_tex(text: str, *, block: bool = False) -> str:
+    """把一段数学换成 TeX 源码（不负责加 $ 号）。"""
+    out = text
+    for wrong, right in MATH_LITERAL_FIXES:
+        out = out.replace(wrong, right)
+    # 编程式的写法先收掉：-> <= >= != 和“字母 x 字母”的乘号。
+    out = out.replace("->", "→").replace("<-", "←")
+    out = out.replace("<=", "≤").replace(">=", "≥").replace("!=", "≠")
+    out = re.sub(r"(?<=[A-Za-z0-9])x(?=[A-Za-z0-9])", "×", out)
+    out = re.sub(r"(?<=[A-Za-z0-9])\*(?=[A-Za-z0-9])", "·", out)
+    for symbol, macro in MATH_SYMBOLS.items():
+        out = out.replace(symbol, macro + " ")
+    # 公式块里把“字母 + 数字”当作下标（v1 → v_{1}）；正文里不动，免得 RV32G 被拆。
+    if block:
+        out = re.sub(r"(?<=[A-Za-z])(\d{1,2})(?![\d.])", r"_{\1}", out)
+    # “\phi (G)” 里的空格没必要留
+    out = re.sub(r"(\\[A-Za-z]+)\s+(?=[(){}\[\],=<>])", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out
+
+
+def _mathify(text: str) -> tuple[str, int]:
+    """把正文里的数学片段包进 $...$，返回（新文本, 包了几段）。
+
+    规矩只有一条：**宁可不包，也不能把英文单词当公式**。
+    片段必须带严格数学符号（= < > 或 ∑ ∫ 之类），括号要成对；
+    “(graph)G”“(vertex set)”这种就不该进公式模式。
+    """
+    if not text or not _looks_math(text):
+        return text, 0
+    strict = "=<>×÷±≤≥≠≈∈∉∪∩∅∞→⇒⇔∑∏∫√∂" + "αβγδεζηθλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ"
+    spans = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal spans
+        piece = match.group(0).strip()
+        # 中文标点（，。；）不算汉字，公式里可以用；只有真正的汉字才说明这是句子。
+        tail = ""
+        while piece and piece[-1] in "，,。.；;":
+            tail = piece[-1] + tail
+            piece = piece[:-1]
+        if len(piece) < 3 or len(piece) > 120:
+            return match.group(0)
+        if IDEOGRAPH.search(piece):
+            return match.group(0)
+        if any(ch in piece for ch in "。！？；"):
+            return match.group(0)
+        if piece.startswith("$") or piece.endswith("$"):
+            return match.group(0)
+        if piece.count("(") != piece.count(")") or piece.count("{") != piece.count("}"):
+            return match.group(0)
+        if not any(ch in strict for ch in piece):
+            return match.group(0)
+        if not re.search(r"[A-Za-z0-9]", piece):
+            return match.group(0)
+        spans += 1
+        return " $" + _to_tex(piece) + "$ " + tail.replace(",", "，")
+
+    # 候选：一整串不含汉字的字符。中文逗号允许出现（公式里常用“，”“（”），
+    # 但句号叹号问号一出现就说明那是句子，不是公式。
+    pattern = re.compile(r"[^\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9_.]{0,4}[^\u3400-\u4dbf\u4e00-\u9fff]{3,120}")
+    result = pattern.sub(replace, text)
+    result = re.sub(r"\s{2,}", " ", result).strip()
+    return result, spans
+
+
+def _display_math(line) -> bool:
+    """整行是不是一条独立公式：短、没有汉字、以等号或箭头为主。
+
+    line 可以是一段文字，也可以是带 text 的 dict（两种取词路径都调它）。
+    """
+    text = line if isinstance(line, str) else str(line.get("text") or "")
+    text = text.strip()
+    if not text or len(text) > 90:
+        return False
+    if CJK.search(text):
+        return False
+    letters = len(re.findall(r"[A-Za-z0-9]", text))
+    symbols = len(re.findall(r"[=<>+\-×÷±≤≥≠≈∈∉∪∩∅∞→⇒⇔∑∏∫√∂Φφ]", text)) + len(MATH_TEXT.findall(text))
+    if symbols < 1 or letters < 1:
+        return False
+    visible = len(text.replace(" ", "")) or 1
+    return (letters + symbols) >= visible * 0.5
+
+
 def _blocks_to_markdown(blocks: list[dict]) -> str:
     chunks: list[str] = []
     for block in blocks:
@@ -437,7 +576,11 @@ def _blocks_to_markdown(blocks: list[dict]) -> str:
         if kind == "heading":
             chunks.append("#" * block["level"] + " " + block["text"])
         elif kind == "para":
-            chunks.append(block["text"])
+            text, spans = _mathify(block["text"])
+            block["math"] = spans
+            chunks.append(text)
+        elif kind == "formula":
+            chunks.append("$$" + _to_tex(block["text"], block=True) + "$$")
         elif kind == "table":
             rows = block["rows"]
             if len(rows) < 2:
@@ -748,6 +891,9 @@ def _ocr_blocks(
                     blocks.append({"kind": "para", "text": _paragraph_text(buffer)})
                     buffer = []
                 blocks.append({"kind": "heading", "level": toc_level or 2, "text": text})
+            elif _display_math(text) and not buffer:
+                # 独立一行的公式（扫描本里很常见：居中、没有汉字、以等号为主）。
+                blocks.append({"kind": "formula", "text": text})
             else:
                 if buffer and (gap > typical * 1.1 or indented):
                     blocks.append({"kind": "para", "text": _paragraph_text(buffer)})
@@ -898,6 +1044,29 @@ class Pdf:
         """第 index 页（0 起）的 Markdown。结果按 (文件, 页, 版本) 缓存。"""
         index = max(0, min(self.total - 1, int(index)))
         kind = force or self.kind(index)
+
+        # 人（或助手）校对过的整页优先：OCR 再准也不如把错字改正一次。
+        edited = self._edited_path(index)
+        if edited.is_file():
+            try:
+                text = edited.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            if text.strip():
+                return {
+                    "ok": True,
+                    "page": index + 1,
+                    "total": self.total,
+                    "kind": kind,
+                    "label": self.labels.get(index + 1, ""),
+                    "markdown": text,
+                    "images": 0,
+                    "math": {"formulas": text.count("$$"), "spans": text.count("$") // 2},
+                    "edited": True,
+                    "ms": 0,
+                    "cached": True,
+                }
+
         cached = self._cache_get(index, kind)
         if cached is not None:
             return {**cached, "cached": True}
@@ -915,6 +1084,8 @@ class Pdf:
         markdown = _blocks_to_markdown(blocks)
         if not markdown.strip():
             markdown = "*这一页没有可提取的内容。*"
+        formulas = sum(1 for block in blocks if block["kind"] == "formula")
+        spans = sum(int(block.get("math") or 0) for block in blocks)
         payload = {
             "ok": True,
             "page": index + 1,
@@ -923,6 +1094,7 @@ class Pdf:
             "label": self.labels.get(index + 1, ""),
             "markdown": markdown,
             "images": images,
+            "math": {"formulas": formulas, "spans": spans},
             "ms": int((_now() - started) * 1000),
         }
         self._cache_put(index, kind, payload)
@@ -969,6 +1141,11 @@ class Pdf:
                 level = toc_level or (_heading_level(line, body, scale_factors) if headings_trusted else 0)
                 if level:
                     blocks.append({"kind": "heading", "level": level, "text": line["text"]})
+                    index_line += 1
+                    continue
+                # 独立成行的公式：单独一段，用 $$ 显示，交给 KaTeX。
+                if _display_math(line["text"]):
+                    blocks.append({"kind": "formula", "text": line["text"]})
                     index_line += 1
                     continue
                 if CAPTION.match(line["text"]):
@@ -1113,6 +1290,33 @@ class Pdf:
         # 注意：这里要传“像素宽度”，不是 PDF 点宽度——识别出来的框是像素坐标，
         # 拿点宽度当中线会把两栏判断错，读出来的目录就是两栏交错。
         return _ocr_blocks(image, float(image.width), heads, toc_authoritative)
+
+    # -- 校对过的页 -------------------------------------------------------
+
+    def _edited_path(self, index: int) -> Path:
+        folder = self.work / "edited"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / f"{index + 1:05d}.md"
+
+    def apply_page(self, index: int, markdown: str) -> dict:
+        """把校对过的整页写下来，之后这一页永远用这份。"""
+        index = max(0, min(self.total - 1, int(index)))
+        text = (markdown or "").strip()
+        if not text:
+            raise ValueError("没有给要写入的内容")
+        target = self._edited_path(index)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(text + "\n", encoding="utf-8")
+        tmp.replace(target)
+        return {"ok": True, "page": index + 1, "chars": len(text), "path": str(target)}
+
+    def revert_page(self, index: int) -> dict:
+        """撤销校对，回到 OCR 结果。"""
+        index = max(0, min(self.total - 1, int(index)))
+        target = self._edited_path(index)
+        if target.is_file():
+            target.unlink()
+        return {"ok": True, "page": index + 1, "reverted": True}
 
     # -- 目录 -------------------------------------------------------------
 

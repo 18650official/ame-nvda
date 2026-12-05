@@ -26,24 +26,25 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* 窗口是“应用”，不是网页：整页不滚，滚的是两个窗格各自的内容。
+   否则一翻页整页滚一下，提示条和栏目标题就被顶到粘性标题栏底下去了。 */
+html, body { height: 100%; overflow: hidden; }
+
 /* 基准字号：html 16px，正文 1.25rem = 20px；Ctrl+= / Ctrl+- 改 html 的字号，
    所有用 rem/em 的地方一起缩放，行宽也跟着变。 */
 html { font-size: 16px; }
 body { font-size: 1.25rem; line-height: 1.8; }
 
-body { padding-bottom: 60vh; }
+body { padding-bottom: 0; }
 
 #bar {
-  position: sticky;
-  top: 0;
-  z-index: 10;
+  height: 53px;
   display: flex;
   align-items: center;
   gap: 14px;
   padding: 12px 22px;
   background: rgba(15, 17, 21, 0.96);
   border-bottom: 1px solid var(--border);
-  backdrop-filter: blur(6px);
 }
 
 #title {
@@ -80,28 +81,78 @@ body { padding-bottom: 60vh; }
 
 /* ---- 双视口 ---- */
 
-#split { display: block; }
+#split { height: calc(100vh - 53px); }
 
 body.pdf #split {
   display: grid;
-  grid-template-columns: minmax(280px, 34%) 1fr;
-  align-items: start;
+  /* 左窗格宽度由 --pdfpane 控制（20%~75%），中间 12px 是可以拖动的分隔条。 */
+  grid-template-columns: var(--pdfpane, 42%) 12px 1fr;
+  align-items: stretch;
 }
 
 body.pdf.nopdf #split { display: block; }
 
+#divider {
+  display: none;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #0b0e13;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  cursor: col-resize;
+  user-select: none;
+  outline: none;
+}
+body.pdf #divider { display: flex; }
+body.pdf.nopdf #divider { display: none; }
+#divider:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+
+#divider button {
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--fg-muted);
+  background: #151b25;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+#divider button:hover { color: var(--accent-strong); border-color: var(--accent); }
+
+#grip {
+  flex: 1 1 auto;
+  width: 4px;
+  max-height: 46px;
+  min-height: 24px;
+  border-radius: 2px;
+  background: repeating-linear-gradient(
+    to bottom,
+    #39424f 0,
+    #39424f 4px,
+    transparent 4px,
+    transparent 8px
+  );
+}
+
+body.pdf #pdfpane {
+  display: flex;
+  flex-direction: column;
+}
+body.pdf.nopdf #pdfpane { display: none; }
+
 #pdfpane {
   display: none;
-  position: sticky;
-  top: 53px;
-  height: calc(100vh - 53px);
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
   border-right: 1px solid var(--border);
   background: #0a0c10;
   outline: none;
 }
-body.pdf #pdfpane { display: flex; flex-direction: column; }
-body.pdf.nopdf #pdfpane { display: none; }
 #pdfpane:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
 
 #pdfhead {
@@ -148,6 +199,29 @@ body.noinvert { --bg: #0f1115; }
 #pdfwait[hidden] { display: none; }
 
 /* ---- 文字窗格 ---- */
+
+/* 两个窗格各自的快捷键提示：看得见，但读屏不用念（aria-hidden）。 */
+.dochint {
+  display: none;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 26px 0;
+  font-size: 12px;
+  color: #6f7b8c;
+  max-width: 52rem;
+  margin: 0 auto;
+}
+body.pdf .dochint { display: flex; }
+
+#docwrap {
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* 非 PDF 模式：右窗格仍然占满整屏。 */
+body:not(.pdf) #docwrap { height: 100%; }
 
 main#doc {
   max-width: 52rem;
@@ -323,3 +397,4 @@ section.pg .pending { color: var(--fg-muted); }
 ::-webkit-scrollbar-track { background: var(--bg); }
 ::-webkit-scrollbar-thumb { background: #39424f; border-radius: 7px; border: 3px solid var(--bg); }
 ::-webkit-scrollbar-thumb:hover { background: #4a5568; }
+

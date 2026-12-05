@@ -12,16 +12,16 @@
 <div id="bar">
   <div id="title">还没有打开文件</div>
   <div id="meta" aria-hidden="true"><span id="status">等待</span></div>
-  <button id="pdfBtn" type="button" aria-pressed="true" title="原页显示/隐藏（Ctrl+Shift+P）" hidden>原页</button>
-  <button id="invBtn" type="button" aria-pressed="true" title="原页反色（Ctrl+Shift+D）" hidden>反色</button>
+  <button id="pdfBtn" type="button" aria-pressed="true" title="显示/隐藏左边的原页（Ctrl+Shift+P）" hidden>原页</button>
+  <button id="invBtn" type="button" aria-pressed="true" title="原页反色，关掉就是白底（Ctrl+Shift+D）" hidden>反色</button>
   <button id="histBtn" type="button" aria-expanded="false" aria-controls="panel">历史记录</button>
 </div>
 
 <div id="split">
   <aside id="pdfpane" tabindex="0" role="group" aria-label="PDF 原页" hidden>
-    <div id="pdfhead" aria-hidden="true">
-      <span id="pdfpage">—</span>
-      <span id="pdfhint">Ctrl+上/下 翻页 · Ctrl+Shift+=/− 缩放</span>
+    <div id="pdfhead">
+      <span id="pdfpage" aria-hidden="true">—</span>
+      <span id="pdfhint" aria-hidden="true">Ctrl+上/下 翻页 · Ctrl+Shift+=/− 原页 · Ctrl+Shift+←/→ 宽度</span>
     </div>
     <div id="pdfscroll">
       <img id="pdfimg" alt="PDF 原页" src="data:,">
@@ -29,9 +29,23 @@
     </div>
   </aside>
 
-  <main id="doc" role="document" tabindex="0" aria-label="文档内容">
-    <div id="empty">这里会实时显示正在渲染的 Markdown 文件。文件一改，内容就跟着变。</div>
-  </main>
+  <div id="divider" role="separator" aria-orientation="vertical" aria-label="分栏宽度（Ctrl+Shift+左右箭头）" aria-valuemin="20" aria-valuemax="75" aria-valuenow="38" tabindex="0" hidden>
+    <button id="narrow" type="button" tabindex="-1" title="左边窄一点（Ctrl+Shift+←）" aria-label="左边窄一点">‹</button>
+    <span id="grip" aria-hidden="true"></span>
+    <button id="wide" type="button" tabindex="-1" title="左边宽一点（Ctrl+Shift+→）" aria-label="左边宽一点">›</button>
+  </div>
+
+  <div id="docwrap">
+    <div class="dochint" aria-hidden="true">
+      <span>文字字号 Ctrl+= / Ctrl+−</span>
+      <span>翻页 Ctrl+↑ / Ctrl+↓</span>
+      <span>原页宽度 Ctrl+Shift+← / →</span>
+      <span>Tab 换窗格，Ctrl+W 关闭</span>
+    </div>
+    <main id="doc" role="document" tabindex="0" aria-label="文档内容">
+      <div id="empty">这里会实时显示正在渲染的 Markdown 文件。文件一改，内容就跟着变。</div>
+    </main>
+  </div>
 </div>
 
 <section id="panel" hidden aria-label="最近渲染过的文件">

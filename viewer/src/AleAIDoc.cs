@@ -75,9 +75,12 @@ namespace AleAIDoc
         private static int _pdfPage = 1;
         private static int _pdfTotal = 0;
         private static int _pdfWidth = 1400;
+        private static int _panePercent = 42;
         private static long _pdfBatch;
         private static string _pdfStatus = "";
         private static string _pdfError = "";
+        private static System.Threading.Tasks.TaskCompletionSource<string> _outlineWait;
+        private static string _pdfOutline = "";
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -524,6 +527,12 @@ namespace AleAIDoc
                     if (int.TryParse(Convert.ToString(value), out zoom))
                         _zoom = ClampZoom(zoom);
                 }
+                if (data != null && data.TryGetValue("pane", out value))
+                {
+                    int pane;
+                    if (int.TryParse(Convert.ToString(value), out pane))
+                        _panePercent = ClampPane(pane);
+                }
             }
             catch (Exception ex) { Log("zoom load failed: " + ex.Message); }
         }
@@ -533,7 +542,11 @@ namespace AleAIDoc
             try
             {
                 if (string.IsNullOrEmpty(_uiPath)) return;
-                var data = new Dictionary<string, object> { { "zoom", _zoom } };
+                var data = new Dictionary<string, object>
+                {
+                    { "zoom", _zoom },
+                    { "pane", _panePercent },
+                };
                 File.WriteAllText(_uiPath, new JavaScriptSerializer().Serialize(data), new UTF8Encoding(false));
             }
             catch (Exception ex) { Log("zoom save failed: " + ex.Message); }
@@ -544,6 +557,42 @@ namespace AleAIDoc
             if (value < 70) return 70;
             if (value > 200) return 200;
             return value;
+        }
+
+        // 左窗格宽度：窄了看不清原页，宽了右边没地方。20%~75% 之间。
+        private static int ClampPane(int value)
+        {
+            if (value < 20) return 20;
+            if (value > 75) return 75;
+            return value;
+        }
+
+        // 分栏宽度也是套接字接口：助手说“PDF 区域宽一点”就走这里。
+        private static Response SetPane(Request req)
+        {
+            int next = _panePercent;
+            string action = BodyString(req, "action");
+            string raw = BodyString(req, "value");
+            string delta = BodyString(req, "delta");
+            if (action == "reset") next = 38;
+            else if (action == "in") next = _panePercent + 5;
+            else if (action == "out") next = _panePercent - 5;
+            else if (action == "wide") next = _panePercent + 8;
+            else if (action == "narrow") next = _panePercent - 8;
+            else if (!string.IsNullOrEmpty(raw))
+            {
+                int parsed;
+                if (int.TryParse(raw, out parsed)) next = parsed;
+            }
+            else if (!string.IsNullOrEmpty(delta))
+            {
+                int parsed;
+                if (int.TryParse(delta, out parsed)) next = _panePercent + parsed;
+            }
+            _panePercent = ClampPane(next);
+            SaveZoom();
+            Log("pane -> " + _panePercent + "%");
+            return PdfState();
         }
 
         private static Response SetZoom(Request req)
@@ -918,6 +967,9 @@ namespace AleAIDoc
                         case "error":
                             HandleWorkerError(data);
                             break;
+                        case "outline":
+                            HandleWorkerOutline(line);
+                            break;
                     }
                 }
             }
@@ -985,6 +1037,18 @@ namespace AleAIDoc
             if (!inWindow) return;   // 预取到的页先存着，等翻过去再拼
             WriteComposed();
             Bump("pdf page " + page);
+        }
+
+        private static void HandleWorkerOutline(string line)
+        {
+            System.Threading.Tasks.TaskCompletionSource<string> waiter;
+            lock (PdfLock)
+            {
+                _pdfOutline = line;
+                waiter = _outlineWait;
+            }
+            Log("outline ready (" + line.Length + " bytes)");
+            if (waiter != null) waiter.TrySetResult(line);
         }
 
         private static void HandleWorkerError(Dictionary<string, object> data)
@@ -1085,6 +1149,45 @@ namespace AleAIDoc
             }
         }
 
+        // 目录：先看书签；书签没用（很多扫描本是“1、2、3”这种页码书签）就去 OCR 目录页。
+        // 这一步可能要 OCR 一两页，所以是“发命令→等事件”，不是同步算。
+        private static Response PdfOutline(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            int wait = 90000;
+            string raw = BodyString(req, "wait");
+            int parsed;
+            if (!string.IsNullOrEmpty(raw) && int.TryParse(raw, out parsed)) wait = Math.Max(1000, parsed);
+            var pending = new System.Threading.Tasks.TaskCompletionSource<string>();
+            lock (PdfLock) { _outlineWait = pending; }
+            if (!SendWorker("{\"cmd\":\"outline\"}"))
+            {
+                lock (PdfLock) { _outlineWait = null; }
+                return Error(409, "解析进程没有在运行");
+            }
+            try
+            {
+                if (!pending.Task.Wait(wait))
+                    return Error(504, "取目录超时（扫描本的目录页要 OCR，可能比较慢）");
+                var response = new Response
+                {
+                    Status = 200,
+                    ContentType = "application/json; charset=utf-8",
+                    Body = Encoding.UTF8.GetBytes(pending.Task.Result),
+                    CacheControl = "no-store",
+                };
+                return response;
+            }
+            catch (Exception ex)
+            {
+                return Error(500, "取目录失败：" + ex.GetBaseException().Message);
+            }
+            finally
+            {
+                lock (PdfLock) { if (_outlineWait == pending) _outlineWait = null; }
+            }
+        }
+
         private static Response PdfState(Request req = null)
         {
             bool withToc = req != null && req.Query.ContainsKey("toc");
@@ -1100,6 +1203,8 @@ namespace AleAIDoc
                 payload["page"] = _pdfPage;
                 payload["total"] = _pdfTotal;
                 payload["width"] = _pdfWidth;
+                payload["pane"] = _panePercent;
+                payload["text_zoom"] = _zoom;
                 payload["image"] = image ?? "";
                 payload["status"] = _pdfStatus;
                 payload["error"] = _pdfError;
@@ -1237,6 +1342,12 @@ namespace AleAIDoc
 
             if (path == "/api/pdfzoom")
                 return PdfZoom(req);
+
+            if (path == "/api/pdfpane")
+                return SetPane(req);
+
+            if (path == "/api/pdfoutline")
+                return PdfOutline(req);
 
             if (path == "/api/pdfopen")                return PdfOpen(req);
 

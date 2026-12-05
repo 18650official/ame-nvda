@@ -408,6 +408,28 @@ def _match_toc(text: str, heads: list[dict]) -> int:
     return 0
 
 
+def _title_like(text: str) -> bool:
+    """像不像一个标题：至少几个汉字或几个字母，不能是散开的字母汤。
+
+    文字层里被拆散的西文（“o a o re”“a n co nve n o n”）会被字号规则选中，
+    读屏念出来是一串字母，比没有标题更糟。
+    """
+    text = (text or "").strip()
+    if not text:
+        return False
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    letters = len(re.findall(r"[A-Za-z]", text))
+    if cjk >= 2 or letters >= 4:
+        pass
+    else:
+        return False
+    spaces = text.count(" ")
+    visible = len(text.replace(" ", "")) or 1
+    if spaces / visible > 0.34:
+        return False
+    return True
+
+
 def _blocks_to_markdown(blocks: list[dict]) -> str:
     chunks: list[str] = []
     for block in blocks:
@@ -504,6 +526,9 @@ class _Ocr:
           * 行数太少（封面、整页截图、整页插图）直接判成“没有文字”，不 OCR；
           * 单行太高（一大块墨迹）不做“只识别”，改用整页检测兜底；
           * 全过程有时限，超了就把已经认到的交出去，剩下说“没认完”。
+
+        另外先分栏再切行。双栏页（教材目录、论文正文）如果按整页宽度切行，
+        左右两栏同一高度的文字会被拼进同一行，读出来是两句话交错。
         """
         import numpy as np
         from PIL import ImageOps
@@ -512,6 +537,45 @@ class _Ocr:
         gray = ImageOps.grayscale(image)
         arr = np.asarray(gray)
         mask = arr < 160  # 纸白为 0，墨为 1
+        height, width = mask.shape
+
+        started = _now()
+        out: list[dict] = []
+        for left_edge, right_edge in self._column_regions(mask):
+            sub = mask[:, left_edge:right_edge]
+            bands = self._bands(sub)
+            if len(bands) < 2:
+                continue
+            if len(bands) > 220:
+                out.extend(self._full_page(image))
+                continue
+            typical = sorted(bottom - top for top, bottom in bands)[len(bands) // 2]
+            if typical > height * 0.25:
+                continue
+            for top, bottom in bands:
+                if (_now() - started) > OCR_BUDGET_S:
+                    out.append(
+                        {
+                            "text": "（本页文字太多，后面的行没有识别）",
+                            "x0": left_edge,
+                            "y0": top,
+                            "x1": right_edge,
+                            "y1": bottom,
+                        }
+                    )
+                    return out
+                line = self._read_band(
+                    gray, sub, left_edge, top, bottom, typical, width, height
+                )
+                if line:
+                    out.append(line)
+        return out
+
+    @staticmethod
+    def _bands(mask) -> list[tuple[int, int]]:
+        """水平投影切行。"""
+        import numpy as np
+
         height, width = mask.shape
         rows = mask.sum(axis=1)
         threshold = max(3, int(width * 0.004))
@@ -527,70 +591,91 @@ class _Ocr:
                 start = None
         if start is not None and height - start >= 6:
             bands.append((start, height))
+        return bands
 
-        # 整页只有一两块大墨迹：封面、插图、整页扫描图。这里没有“行”可切，
-        # 硬跑检测模型只会烧 CPU，还往往认出一堆噪声。
-        if len(bands) < 2:
-            return []
-        if len(bands) > 220:
-            return self._full_page(image)
-        typical = sorted(bottom - top for top, bottom in bands)[len(bands) // 2]
-        if typical > height * 0.25:
-            return []
+    @staticmethod
+    def _column_regions(mask) -> list[tuple[int, int]]:
+        """找一条“几乎没墨”的竖沟，把页面切成左右两栏。
 
-        started = _now()
-        out: list[dict] = []
-        for top, bottom in bands:
-            if (_now() - started) > OCR_BUDGET_S:
-                out.append(
-                    {
-                        "text": f"（本页文字太多，剩下约 {len(bands) - len(out)} 行没有识别）",
-                        "x0": 0,
-                        "y0": top,
-                        "x1": width,
-                        "y1": bottom,
-                    }
-                )
-                break
-            band = mask[top:bottom]
-            columns = band.sum(axis=0)
-            keep = np.where(columns > 0)[0]
-            if keep.size == 0:
-                continue
-            left, right = int(keep[0]), int(keep[-1]) + 1
-            pad = max(2, int((bottom - top) * 0.25))
-            crop = gray.crop(
-                (
-                    max(0, left - pad),
-                    max(0, top - pad),
-                    min(width, right + pad),
-                    min(height, bottom + pad),
-                )
+        沟必须够窄（不超过页宽 6%）、位置在中段、两侧都有足够多的字，
+        否则宁可当单栏——把单栏强行切开，读出来的顺序反而更乱。
+        """
+        import numpy as np
+
+        height, width = mask.shape
+        ink = mask.sum(axis=0)
+        limit = max(1, int(height * 0.004))
+        low = width * 0.28
+        high = width * 0.72
+        best = None
+        run_start = None
+        for x in range(int(low), int(high)):
+            if ink[x] <= limit:
+                if run_start is None:
+                    run_start = x
+            else:
+                if run_start is not None:
+                    if best is None or (x - run_start) > (best[1] - best[0]):
+                        best = (run_start, x)
+                    run_start = None
+        if run_start is not None:
+            if best is None or (int(high) - run_start) > (best[1] - best[0]):
+                best = (run_start, int(high))
+        if best is None:
+            return [(0, width)]
+        gap = best[1] - best[0]
+        if gap < width * 0.015 or gap > width * 0.06:
+            return [(0, width)]
+        left_ink = int(mask[:, : best[0]].sum())
+        right_ink = int(mask[:, best[1] :].sum())
+        total = max(1, int(mask.sum()))
+        if left_ink / total < 0.2 or right_ink / total < 0.2:
+            return [(0, width)]
+        return [(0, (best[0] + best[1]) // 2), ((best[0] + best[1]) // 2, width)]
+
+    def _read_band(self, gray, mask, left_edge, top, bottom, typical, width, height):
+        """一行：左右裁到实际墨迹范围，放大到够识别的高度，交给识别模型。"""
+        import numpy as np
+
+        sub = mask[top:bottom]
+        columns = sub.sum(axis=0)
+        keep = np.where(columns > 0)[0]
+        if keep.size == 0:
+            return None
+        left = left_edge + int(keep[0])
+        right = left_edge + int(keep[-1]) + 1
+        pad = max(2, int((bottom - top) * 0.25))
+        crop = gray.crop(
+            (
+                max(0, left - pad),
+                max(0, top - pad),
+                min(width, right + pad),
+                min(height, bottom + pad),
             )
-            if crop.height < 8 or crop.width < 8:
-                continue
-            # 一行超过它该有的高度：说明若干行粘成一块，单行识别不再可靠。
-            if crop.height > typical * 2.5:
-                continue
-            if crop.height < 40:
-                scale = 40 / crop.height
-                crop = crop.resize((int(crop.width * scale), 40))
-            try:
-                result, _elapse = self._engine(crop, use_det=False, use_cls=False, use_rec=True)
-            except Exception:  # noqa: BLE001
-                continue
-            # 只识别时返回的是 (文字, 置信度)；整页检测时是 (框, 文字, 置信度)。
-            pieces = []
-            for row in result or []:
-                if len(row) >= 3:
-                    pieces.append(str(row[1]).strip())
-                elif len(row) == 2:
-                    pieces.append(str(row[0]).strip())
-            text = " ".join(piece for piece in pieces if piece).strip()
-            if not text:
-                continue
-            out.append({"text": text, "x0": left, "y0": top, "x1": right, "y1": bottom})
-        return out
+        )
+        if crop.height < 8 or crop.width < 8:
+            return None
+        # 一行超过它该有的高度：说明若干行粘成一块，单行识别不再可靠。
+        if crop.height > typical * 2.5:
+            return None
+        if crop.height < 40:
+            scale = 40 / crop.height
+            crop = crop.resize((int(crop.width * scale), 40))
+        try:
+            result, _elapse = self._engine(crop, use_det=False, use_cls=False, use_rec=True)
+        except Exception:  # noqa: BLE001
+            return None
+        # 只识别时返回的是 (文字, 置信度)；整页检测时是 (框, 文字, 置信度)。
+        pieces = []
+        for row in result or []:
+            if len(row) >= 3:
+                pieces.append(str(row[1]).strip())
+            elif len(row) == 2:
+                pieces.append(str(row[0]).strip())
+        text = " ".join(piece for piece in pieces if piece).strip()
+        if not text:
+            return None
+        return {"text": text, "x0": left, "y0": top, "x1": right, "y1": bottom}
 
     def _full_page(self, image) -> list[dict]:
         result, _elapse = self._engine(image)
@@ -1025,7 +1110,138 @@ class Pdf:
             image = _render_pil(page, scale).convert("RGB")
         finally:
             page.close()
-        return _ocr_blocks(image, page_width, heads, toc_authoritative)
+        # 注意：这里要传“像素宽度”，不是 PDF 点宽度——识别出来的框是像素坐标，
+        # 拿点宽度当中线会把两栏判断错，读出来的目录就是两栏交错。
+        return _ocr_blocks(image, float(image.width), heads, toc_authoritative)
+
+    # -- 目录 -------------------------------------------------------------
+
+    def outline(self, toc_pages: int = 2) -> dict:
+        """这本书大概的目录、章节。
+
+        顺序是“先信作者、再认字”：
+          1. 书签里有像样标题的（不是“1、2、3”这种页码书签）→ 直接用；
+          2. 没有像样书签，但书里标了“目录/Contents”页 → OCR 那几页，
+             把文字原样交出去，让助手整理（扫描本的目录页往往双栏、带点线，
+             机器不必硬猜结构，模型归纳比正则可靠）。
+        """
+        import re as _re
+
+        def meaningful(title: str) -> bool:
+            letters = _re.sub(r"[\W\d_]", "", title or "")
+            return len(letters) >= 2
+
+        real = [entry for entry in self.toc if meaningful(entry["title"])]
+        if len(real) >= 8:
+            return {
+                "ok": True,
+                "source": "bookmarks",
+                "entries": real,
+                "pages": self.total,
+                "note": "page 是 PDF 页序号（从 1 起），不是书上印的页码。",
+            }
+
+        # 没书签，但有文字层：全书扫一遍字号就能把标题捞出来（一页几毫秒）。
+        sample = [self.kind(index) for index in range(0, self.total, max(1, self.total // 12))]
+        if sample and sample.count("text") >= max(1, int(len(sample) * 0.7)):
+            entries = self._text_outline()
+            if len(entries) >= 5:
+                return {
+                    "ok": True,
+                    "source": "font_sizes",
+                    "entries": entries,
+                    "pages": self.total,
+                    "note": (
+                        "这本书没有书签，标题是按字号和编号规则从文字层推出来的，"
+                        "page 是 PDF 页序号；位置可能有几页偏差，跳过去后请核对标题。"
+                    ),
+                }
+
+        candidates: list[int] = []
+        for entry in self.toc:
+            if _re.search(r"目录|contents", entry["title"], _re.I):
+                if entry["page"] not in candidates:
+                    candidates.append(entry["page"])
+        if not candidates:
+            candidates = list(range(2, min(self.total, 14) + 1))
+        else:
+            # 目录常常跨两三页：从第一页往后顺延，别只 OCR 一页。
+            first = candidates[0]
+            for step in range(1, max(1, toc_pages)):
+                if first + step <= self.total:
+                    candidates.append(first + step)
+
+        pages = []
+        for number in candidates[: max(1, toc_pages)]:
+            if not 1 <= number <= self.total:
+                continue
+            result = self.page(number - 1)
+            pages.append(
+                {
+                    "page": number,
+                    "kind": result["kind"],
+                    "text": result["markdown"][:6000],
+                }
+            )
+        if not pages:
+            return {"ok": False, "error": "找不到目录页，也没有可用的书签"}
+        return {
+            "ok": True,
+            "source": "toc_pages",
+            "bookmarks": len(self.toc),
+            "pages": pages,
+            "total": self.total,
+            "note": (
+                "这是目录页的原始识别结果，双栏和点线容易带噪声。"
+                "请把它整理成“篇章标题 + 书上页码”，并说明哪些是识别不清的。"
+            ),
+        }
+
+    def _text_outline(self) -> list[dict]:
+        """没有书签的文字版：把全书每页的标题候选串起来。
+
+        一页几毫秒，四百页也就一两秒，比让用户一页页翻过去找章节快得多。
+        """
+        out: list[dict] = []
+        for index in range(self.total):
+            page = self._doc[index]
+            try:
+                textpage = page.get_textpage()
+                try:
+                    chars = _chars_of(textpage)
+                finally:
+                    textpage.close()
+                height = float(page.get_height())
+            finally:
+                page.close()
+            if not chars:
+                continue
+            lines = [line for line in _lines_of(chars) if not _is_furniture(line, height)]
+            if not lines:
+                continue
+            # 目录页/索引页本身也是“短行 + 字号偏大”，会把整页条目当标题。
+            # 判据：大部分行以 1-3 位数字收尾（书上的页码）。
+            numbered = sum(1 for line in lines if re.search(r"\d{1,3}$", line["text"].strip()))
+            if len(lines) >= 8 and numbered / len(lines) > 0.35:
+                continue
+            body = _body_size(lines)
+            sizes = sorted(
+                {round(line["s"], 1) for line in lines if line["s"] >= body * 1.18}, reverse=True
+            )
+            factors = [round(size / body, 2) for size in sizes[:3]]
+            for line in lines:
+                level = _heading_level(line, body, factors)
+                title = line["text"].strip()
+                # 印在“目录”页上的条目会带着书上页码（“致谢 7”），那不是标题。
+                if re.search(r"\s\d{1,3}$", title):
+                    continue
+                if not _title_like(title):
+                    continue
+                if level and len(title) <= 40:
+                    out.append({"level": min(4, level), "title": title, "page": index + 1})
+                    if len(out) >= 400:
+                        return out
+        return out
 
     # -- 缓存 -------------------------------------------------------------
 

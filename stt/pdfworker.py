@@ -196,6 +196,9 @@ def main() -> None:
             elif cmd == "pit":
                 number = int(request.get("n") or 1)
                 send({"event": "pit", "page": number, "kind": book.kind(number - 1)})
+            elif cmd == "outline":
+                result = book.outline(int(request.get("toc_pages") or 2))
+                send({"event": "outline", **result})
             elif cmd in ("quit", "close"):
                 send({"event": "bye"})
                 break

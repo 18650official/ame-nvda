@@ -29,6 +29,10 @@
   var pdfPageEl = document.getElementById('pdfpage');
   var pdfWait = document.getElementById('pdfwait');
   var liveEl = document.getElementById('live');
+  var docWrap = document.getElementById('docwrap');
+  var divider = document.getElementById('divider');
+  var narrowBtn = document.getElementById('narrow');
+  var wideBtn = document.getElementById('wide');
 
   var BASE_FONT = 16;
   var MIN_ZOOM = 70;
@@ -51,6 +55,7 @@
     total: 0,
     image: '',
     width: 1400,
+    pane: 42,
     status: '',
     shownPage: 0
   };
@@ -96,15 +101,20 @@
     } catch (e) { /* 公式有问题就留原文 */ }
   }
 
+  // 文字窗格自己是滚动容器：整个窗口不滚，栏目标题和提示条就不会被顶走。
+  function docScroll() {
+    return docWrap || document.scrollingElement || document.documentElement;
+  }
+
   function scrollAnchor() {
-    var scroller = document.scrollingElement || document.documentElement;
+    var scroller = docScroll();
     var top = scroller.scrollTop;
-    var atBottom = top + window.innerHeight >= scroller.scrollHeight - 48;
+    var atBottom = top + docScroll().clientHeight >= scroller.scrollHeight - 48;
     return { top: top, atBottom: atBottom };
   }
 
   function restoreScroll(anchor) {
-    var scroller = document.scrollingElement || document.documentElement;
+    var scroller = docScroll();
     if (anchor.atBottom) {
       scroller.scrollTop = scroller.scrollHeight;
     } else {
@@ -191,7 +201,7 @@
     document.body.classList.toggle('pdf', on);
     pdfBtn.hidden = !on;
     invBtn.hidden = !on;
-    pdfPane.hidden = !on && false; // 由 CSS 控制显示，这里只保留语义
+    divider.hidden = !on;
     if (!on) {
       pdf.on = false;
       return;
@@ -211,8 +221,9 @@
     // 原页的“缩放”就是把图片渲染得更宽：1400 像素宽算 100%，铺满窗格。
     var percent = Math.round((pdf.width || 1400) / 1400 * 100);
     pdfImg.style.setProperty('--pdfw', percent + '%');
+    applyPane(typeof data.pane === 'number' ? data.pane : pdf.pane);
     pdfPageEl.textContent = pdf.total
-      ? '第 ' + pdf.page + ' / ' + pdf.total + ' 页 · ' + percent + '%'
+      ? '第 ' + pdf.page + ' / ' + pdf.total + ' 页 · 原页 ' + percent + '% · 宽 ' + pdf.pane + '%'
       : '第 ' + (pdf.page || '—') + ' 页';
     pdfImg.alt = 'PDF 第 ' + pdf.page + ' 页原样';
     if (data.image && data.image !== pdf.image) {
@@ -229,11 +240,42 @@
     }
   }
 
-  function focusCurrentSection() {
-    var section = docEl.querySelector('section.pg[data-current="1"]');
+  // 左窗格宽度：拖动分隔条、按 ‹ ›、Ctrl+Shift+左右都走同一个接口改的是宿主里的值，
+  // 页面只是照着画——这样助手在会话里说“PDF 区域宽一点”也是同一个数字。
+  function applyPane(percent) {
+    var value = Math.round(percent);
+    if (!isFinite(value)) return;
+    if (value < 20) value = 20;
+    if (value > 75) value = 75;
+    if (value === pdf.pane) return;
+    pdf.pane = value;
+    document.documentElement.style.setProperty('--pdfpane', value + '%');
+    divider.setAttribute('aria-valuenow', String(value));
+    divider.title = '左边占 ' + value + '%（拖动或 Ctrl+Shift+←/→）';
+  }
+
+  function setPane(payload) {
+    return fetch('/api/pdfpane', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (data && data.ok) applyPdfMode(data);
+      return data;
+    }).catch(function () { });
+  }
+
+  function nudgePane(delta) {
+    // 先本地画，再让宿主记住；松手后的轮询会以宿主的值校正。
+    applyPane(pdf.pane + delta);
+    setPane({ delta: delta });
+    announce('左边占 ' + pdf.pane + '%');
+  }
+
+  function focusCurrentSection() {    var section = docEl.querySelector('section.pg[data-current="1"]');
     var target = section || docEl;
-    var top = target.getBoundingClientRect().top + (window.scrollY || 0);
-    (document.scrollingElement || document.documentElement).scrollTop = Math.max(0, top - 8);
+    var top = target.getBoundingClientRect().top + (docScroll().scrollTop);
+    docScroll().scrollTop = Math.max(0, top - 8);
     pdf.shownPage = pdf.page;
   }
 
@@ -296,7 +338,7 @@
         renderDocument(state.text);
         if (state.first) {
           state.first = false;
-          (document.scrollingElement || document.documentElement).scrollTop = 0;
+          docScroll().scrollTop = 0;
         } else {
           restoreScroll(anchor);
         }
@@ -385,7 +427,7 @@
       }
     }
     if (!el) return;
-    var scroller = document.scrollingElement || document.documentElement;
+    var scroller = docScroll();
     scroller.scrollTop = Math.max(0, absoluteTop(el) - 8);
   }
 
@@ -429,6 +471,50 @@
     invBtn.setAttribute('aria-pressed', off ? 'false' : 'true');
   });
 
+  // 分隔条：鼠标拖动（拖动时只改样式，松手才告诉宿主）、‹ › 按钮、左右箭头。
+  (function wireDivider() {
+    var dragging = false;
+    function percentFromEvent(event) {
+      var width = window.innerWidth || 1;
+      var left = Math.min(Math.max(event.clientX, width * 0.2), width * 0.75);
+      return Math.round((left / width) * 100);
+    }
+    divider.addEventListener('pointerdown', function (event) {
+      if (event.target === narrowBtn || event.target === wideBtn) return;
+      dragging = true;
+      divider.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    divider.addEventListener('pointermove', function (event) {
+      if (!dragging) return;
+      applyPane(percentFromEvent(event));
+    });
+    divider.addEventListener('pointerup', function (event) {
+      if (!dragging) return;
+      dragging = false;
+      try { divider.releasePointerCapture(event.pointerId); } catch (e) { /* 已经松了 */ }
+      applyPane(percentFromEvent(event));
+      setPane({ value: pdf.pane });
+      announce('左边占 ' + pdf.pane + '%');
+    });
+    divider.addEventListener('pointercancel', function () {
+      if (!dragging) return;
+      dragging = false;
+      setPane({ value: pdf.pane });
+    });
+    divider.addEventListener('keydown', function (event) {
+      if (event.key === 'ArrowLeft') {
+        nudgePane(-4);
+        event.preventDefault();
+      } else if (event.key === 'ArrowRight') {
+        nudgePane(4);
+        event.preventDefault();
+      }
+    });
+    narrowBtn.addEventListener('click', function () { nudgePane(-8); });
+    wideBtn.addEventListener('click', function () { nudgePane(8); });
+  })();
+
   // 原页窗格里：上下键滚这一页，Home/End 到页首页尾。
   pdfPane.addEventListener('keydown', function (event) {
     if (event.ctrlKey || event.altKey || event.metaKey) return;
@@ -468,12 +554,23 @@
     // Ctrl+Shift+上/下：只滚文字窗格（焦点在别处也能用）。
     if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && pdf.on) {
       if (event.key === 'ArrowDown') {
-        (document.scrollingElement || document.documentElement).scrollBy(0, window.innerHeight * 0.8);
+        docScroll().scrollBy(0, docScroll().clientHeight * 0.8);
         event.preventDefault();
         return;
       }
       if (event.key === 'ArrowUp') {
-        (document.scrollingElement || document.documentElement).scrollBy(0, -window.innerHeight * 0.8);
+        docScroll().scrollBy(0, -docScroll().clientHeight * 0.8);
+        event.preventDefault();
+        return;
+      }
+      // Ctrl+Shift+左右：调左窗格宽度（“原页看不全”时第一步就该按这个）。
+      if (event.key === 'ArrowLeft') {
+        nudgePane(-6);
+        event.preventDefault();
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        nudgePane(6);
         event.preventDefault();
         return;
       }
@@ -546,7 +643,7 @@
   }
 
   function absoluteTop(el) {
-    return el.getBoundingClientRect().top + (window.scrollY || document.documentElement.scrollTop || 0);
+    return el.getBoundingClientRect().top + docScroll().scrollTop;
   }
 
   // 把一段 DOM 变成可读文本：标题带 #，表格按行，代码块原样，公式给 TeX。
@@ -591,7 +688,7 @@
   }
 
   function scroller() {
-    return document.scrollingElement || document.documentElement;
+    return docScroll();
   }
 
   function currentHeading() {
@@ -599,7 +696,7 @@
     if (!heads.length) return null;
     var el = scroller();
     // 取视口靠上十分之一处作为判定点；整篇开头还在大标题之上时，就算第一个标题。
-    var probe = (el.scrollTop || 0) + Math.min(80, window.innerHeight * 0.1);
+    var probe = (el.scrollTop || 0) + Math.min(80, docScroll().clientHeight * 0.1);
     var current = null;
     for (var i = 0; i < heads.length; i++) {
       var top = absoluteTop(heads[i]);
@@ -611,10 +708,10 @@
 
   function positionInfo() {
     var el = scroller();
-    var max = Math.max(1, el.scrollHeight - window.innerHeight);
+    var max = Math.max(1, el.scrollHeight - docScroll().clientHeight);
     var y = el.scrollTop || 0;
     var head = currentHeading();
-    var pageHeight = Math.max(1, window.innerHeight);
+    var pageHeight = Math.max(1, docScroll().clientHeight);
     var pages = Math.max(1, Math.ceil(el.scrollHeight / pageHeight));
     var percent = Math.round((y / max) * 1000) / 10;
     var page = Math.min(pages, 1 + Math.round((percent / 100) * (pages - 1)));
@@ -632,7 +729,7 @@
       headings_count: headings().length,
       scroll_top: Math.round(y),
       scroll_height: el.scrollHeight,
-      viewport: window.innerHeight,
+      viewport: docScroll().clientHeight,
       text_length: (state.text || '').length
     };
     if (pdf.on) {
@@ -647,7 +744,7 @@
   function outline() {
     var heads = headings();
     var el = scroller();
-    var max = Math.max(1, el.scrollHeight - window.innerHeight);
+    var max = Math.max(1, el.scrollHeight - docScroll().clientHeight);
     var out = [];
     for (var i = 0; i < heads.length; i++) {
       var top = absoluteTop(heads[i]);
@@ -718,12 +815,12 @@
       el.scrollTop = el.scrollHeight;
     } else if (to === 'percent') {
       var pct = Math.max(0, Math.min(100, Number(value == null ? 0 : value)));
-      el.scrollTop = (el.scrollHeight - window.innerHeight) * pct / 100;
+      el.scrollTop = (el.scrollHeight - docScroll().clientHeight) * pct / 100;
     } else if (to === 'page') {
       var page = Math.max(1, Number(value == null ? 1 : value));
-      el.scrollTop = (page - 1) * window.innerHeight;
+      el.scrollTop = (page - 1) * docScroll().clientHeight;
     } else if (to === 'delta') {
-      el.scrollTop = (el.scrollTop || 0) + Number(value || 0) * window.innerHeight;
+      el.scrollTop = (el.scrollTop || 0) + Number(value || 0) * docScroll().clientHeight;
     } else if (to === 'heading') {
       var target = findHeading(value);
       if (!target) return { ok: false, error: '没有找到标题：' + value };
@@ -746,7 +843,7 @@
     } else {
       var el = scroller();
       var top = el.scrollTop || 0;
-      body = textBetween(top, top + window.innerHeight);
+      body = textBetween(top, top + docScroll().clientHeight);
     }
     var info = positionInfo();
     info.scope = scope;
@@ -810,3 +907,5 @@
   window.setInterval(poll, 500);
   window.setInterval(pollPdf, 1200);
 })();
+
+

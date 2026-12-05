@@ -800,7 +800,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "（文字层直接取，扫描页用本地 OCR，书里带书签的标题直接当目录）。"
                 "action=open 打开文件（file 给路径或书名）；status 看当前页/总页数/有没有就绪；"
                 "next/prev 翻一页；go 配合 page 跳到某一页；heading 配合 heading 按目录标题跳；"
-                "toc 列目录；text 取当前页文字；zoom 调原页大小（in/out/reset 或 value=宽像素）。"
+                "outline 给这本书大概的目录章节（有书签用书签，扫描本自动去 OCR 目录页）；"
+                "toc 列书签明细；text 取当前页文字；"
+                "zoom 调原页大小（in/out/reset 或 value=宽像素）；"
+                "pane 调左边的宽度（in/out/reset 或 value=百分比，20-75）。"
+                "用户说“PDF 区域宽一点/窄一点”就用 pane；说“字大一点”用 render_document(zoom)。"
                 "不要用 convert_document 处理 PDF；也不要猜页码，先用 status/toc 看清再跳。"
             ),
             "parameters": {
@@ -815,16 +819,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "prev",
                             "go",
                             "heading",
+                            "outline",
                             "toc",
                             "text",
                             "zoom",
+                            "pane",
                             "close",
                         ],
                     },
                     "file": {"type": "string", "description": "PDF 路径或书名（open 用）"},
                     "page": {"type": "integer", "minimum": 1, "description": "页码，从 1 起"},
                     "heading": {"type": "string", "description": "目录里的标题，可只给一部分"},
-                    "value": {"type": "integer", "description": "原页渲染宽度（像素，600-2400）"},
+                    "value": {
+                        "type": "integer",
+                        "description": "zoom 时是原页渲染宽度（像素 600-2400）；pane 时是左窗格宽度百分比（20-75）",
+                    },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 },
             },
@@ -1646,6 +1655,32 @@ class ToolRunner:
             import json as _json
 
             return self._pdf_payload(port, _json.loads(raw.decode("utf-8")))
+        if action == "pane":
+            body = {}
+            if args.get("value") is not None:
+                body["value"] = int(args["value"])
+            raw = document_viewer.request(port, "/api/pdfpane", body, timeout=15)
+            import json as _json
+
+            return self._pdf_payload(port, _json.loads(raw.decode("utf-8")))
+        if action == "outline":
+            import json as _json
+
+            raw = document_viewer.request(port, "/api/pdfoutline", {}, timeout=120)
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "取目录失败"))
+            state = self._pdf_state(port)
+            if data.get("source") == "bookmarks":
+                entries = data.get("entries") or []
+                data["entries_count"] = len(entries)
+                data["entries"] = entries[: int(args.get("limit") or 60)]
+            data["page_now"] = state.get("page") or 1
+            data.setdefault("note", "")
+            data["note"] = (
+                data["note"] + " 这些都是 PDF 页序号，跳到它用 action=go。"
+            ).strip()
+            return data
         if action == "close":
             return viewer.close()
 
@@ -1694,6 +1729,9 @@ class ToolRunner:
             "pending": pending,
             "status": state.get("status") or "",
             "source": state.get("source") or "",
+            "pane": state.get("pane"),
+            "page_zoom": state.get("width"),
+            "text_zoom": state.get("text_zoom"),
         }
         if state.get("error"):
             payload["error"] = state["error"]

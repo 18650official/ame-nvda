@@ -47,11 +47,34 @@ AleAIDoc.exe（渲染窗口，C#）
 ## 4. 翻页与跳转
 
 * `Ctrl+↑ / Ctrl+↓`：翻页。**不用 PageUp/PageDown**——不是每把键盘都有那两个键。
-* `Ctrl+= / Ctrl+-`：右窗格字号；`Ctrl+Shift+= / Ctrl+Shift+-`：左窗格原页缩放。
+* 左窗格：`Ctrl+Shift+= / Ctrl+Shift+-` 缩放原页；`Ctrl+Shift+← / →` 调分栏宽度；
+  也可以直接拖中间那条分隔条，或者点它上面的 `‹` `›`。
+* 右窗格：`Ctrl+= / Ctrl+-` 改文字字号（只影响右窗格，不是整页缩放）。
 * `Tab`：在两个窗格之间切焦点；`Ctrl+W`：关窗。
-* 助手接口：`POST /api/pdfgo {page|delta|heading}`，`heading` 直接匹配 PDF 书签标题。
+* 两个窗格各有一行常驻的快捷键提示（`aria-hidden`，读屏不念）。
 
 跳到还没算出来的页时：立即渲原页（几十毫秒），右窗格先放"正在识别"，算完只替换这一块，不重拼整篇。
+
+### 4.1 助手能直接改的套接字
+
+| 接口 | 作用 | 对应工具 |
+| --- | --- | --- |
+| `POST /api/pdfgo` | `{page}` / `{delta}` / `{heading}` | `read_pdf(next/prev/go/heading)` |
+| `POST /api/pdfzoom` | `{value}` 宽像素，或 `{action:in/out/reset}` | `read_pdf(zoom)` |
+| `POST /api/pdfpane` | `{value}` 百分比（20–75）或 `{delta}` | `read_pdf(pane)` |
+| `POST /api/zoom` | `{value}` 右窗格字号（不是整页缩放） | `render_document(zoom)` |
+| `POST /api/pdfoutline` | 取目录 | `read_pdf(outline)` |
+
+这四样都只落在宿主（AleAIDoc.exe）里，页面照着画；助手说"PDF 区域宽一点"
+和用户拖分隔条改的是同一个数字。
+
+### 4.2 目录从哪来
+
+1. 书签里有像样标题 → 直接用（428 页《计算机系统结构》2 毫秒拿到 256 条）。
+2. 没有书签但有文字层 → 全书扫字号（164 页 2 秒，得到 160 条）。
+3. 都没有（纯扫描 + 垃圾书签）→ 找"目录"页 OCR 那两页，把原文交给助手整理
+   （《离散数学》459 页、452 条"1、2、3"页码书签，走的就是这条，约 11 秒）。
+
 
 ## 5. 扫描页怎么认
 

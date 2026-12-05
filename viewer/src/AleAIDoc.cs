@@ -1695,6 +1695,19 @@ namespace AleAIDoc
                 payload["markdown"] = "";
                 payload["missing"] = true;
             }
+            else if (IsBinaryDocument(path))
+            {
+                // 把 PDF/Office 文件当成 Markdown 读，等于每 500 毫秒读几兆二进制，
+                // 页面上还会出现一堆乱码。正解是走 read_pdf 或 convert_document。
+                payload["markdown"] =
+                    "## 这不是文本文件\n\n" +
+                    "`" + Path.GetFileName(path) + "` 是 " +
+                    Path.GetExtension(path).TrimStart('.').ToUpperInvariant() +
+                    " 文件，不能用 Markdown 直接渲染。\n\n" +
+                    "- PDF：用助手的 read_pdf 打开（左边原页、右边文字，可翻页、跳章节）。\n" +
+                    "- Word/Excel/PPT：用 convert_document。\n";
+                payload["binary"] = true;
+            }
             else
             {
                 string text;
@@ -1711,6 +1724,29 @@ namespace AleAIDoc
             response.Headers["ETag"] = etag;
             response.Headers["Cache-Control"] = "no-store";
             return response;
+        }
+
+        // 这些扩展名不是文本：读进来只会得到乱码，还白占内存。
+        private static bool IsBinaryDocument(string path)
+        {
+            string extension = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+            switch (extension)
+            {
+                case ".pdf":
+                case ".doc":
+                case ".docx":
+                case ".xls":
+                case ".xlsx":
+                case ".ppt":
+                case ".pptx":
+                case ".odt":
+                case ".ods":
+                case ".odp":
+                case ".epub":
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private static void ReadText(string path, out string text, out bool truncated, out long mtimeMs)

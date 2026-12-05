@@ -1424,6 +1424,12 @@ class ToolRunner:
         source = Path(path)
         if not source.is_file():
             raise RuntimeError("文件不存在：" + str(source))
+        if source.suffix.lower() == ".pdf":
+            # 说清楚该走哪条路，别让模型拿 PDF 去试 docmd，最后报一堆看不懂的错。
+            raise RuntimeError(
+                "PDF 要用 read_pdf（action=open）打开，不是 convert_document。"
+                "read_pdf 会开一个左右对照的窗口：左边原页、右边这一页的文字。"
+            )
         if source.suffix.lower() not in self.OFFICE_SUFFIXES:
             raise RuntimeError(
                 "这条路只处理 Word/Excel/PPT 这类文档，"

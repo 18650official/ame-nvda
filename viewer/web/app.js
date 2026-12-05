@@ -8,6 +8,9 @@
 //   1. 状态栏每 500 毫秒都可能被轮询碰到。只在文字真的变了的时候写 DOM，
 //      否则 Chromium 会一直发无障碍事件，NVDA 的朗读就会被打断（用户说的“断断续续”）。
 //   2. 状态栏对屏幕阅读器是装饰，统一 aria-hidden，避免整页朗读时被念到。
+//
+// PDF 模式：左边是这一页的原样图片，右边是同一页的可重排文字。
+// 翻页只用 Ctrl+上/下 和助手接口——不依赖 PageUp/PageDown，那两个键不是每把键盘都有。
 
 (function () {
   'use strict';
@@ -18,6 +21,14 @@
   var histBtn = document.getElementById('histBtn');
   var panel = document.getElementById('panel');
   var histList = document.getElementById('histList');
+  var pdfBtn = document.getElementById('pdfBtn');
+  var invBtn = document.getElementById('invBtn');
+  var pdfPane = document.getElementById('pdfpane');
+  var pdfImg = document.getElementById('pdfimg');
+  var pdfScroll = document.getElementById('pdfscroll');
+  var pdfPageEl = document.getElementById('pdfpage');
+  var pdfWait = document.getElementById('pdfwait');
+  var liveEl = document.getElementById('live');
 
   var BASE_FONT = 16;
   var MIN_ZOOM = 70;
@@ -33,6 +44,17 @@
     status: ''
   };
 
+  // PDF 这一侧的状态全部来自宿主 /api/pdfstate，页面自己不留第二份。
+  var pdf = {
+    on: false,
+    page: 0,
+    total: 0,
+    image: '',
+    width: 1400,
+    status: '',
+    shownPage: 0
+  };
+
   var parser = window.markdownit({
     html: true,
     linkify: true,
@@ -43,7 +65,7 @@
   function sanitize(html) {
     if (!window.DOMPurify) return html;
     return window.DOMPurify.sanitize(html, {
-      ADD_ATTR: ['target', 'rel', 'align', 'colspan', 'rowspan', 'start'],
+      ADD_ATTR: ['target', 'rel', 'align', 'colspan', 'rowspan', 'start', 'data-page', 'data-current'],
       FORBID_TAGS: ['script', 'style', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'form', 'input', 'button'],
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'srcdoc']
     });
@@ -101,6 +123,13 @@
     statusEl.className = kind || '';
   }
 
+  // 翻页播报：只在页码真的变了的时候说一句，平时不碰 DOM。
+  function announce(text) {
+    if (!liveEl || !text) return;
+    if (liveEl.textContent === text) return;
+    liveEl.textContent = text;
+  }
+
   function applyZoom(percent) {
     var value = Math.round(percent);
     if (value < MIN_ZOOM) value = MIN_ZOOM;
@@ -147,8 +176,98 @@
       titleEl.textContent = '还没有打开文件';
     }
     var zoom = data.zoom || 100;
-    var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
-    setStatus('实时渲染 · ' + zoom + '%' + stamp, 'live');
+    if (pdf.on) {
+      setStatus('原页 ' + (pdf.page || '—') + '/' + (pdf.total || '?') + ' · 文字 ' + zoom + '%', 'live');
+    } else {
+      var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
+      setStatus('实时渲染 · ' + zoom + '%' + stamp, 'live');
+    }
+  }
+
+  // ---- PDF 原页 ----
+
+  function applyPdfMode(data) {
+    var on = !!data.pdf;
+    document.body.classList.toggle('pdf', on);
+    pdfBtn.hidden = !on;
+    invBtn.hidden = !on;
+    pdfPane.hidden = !on && false; // 由 CSS 控制显示，这里只保留语义
+    if (!on) {
+      pdf.on = false;
+      return;
+    }
+    pdf.on = true;
+    pdf.total = data.total || 0;
+    pdf.width = data.width || pdf.width;
+    if (pdf.page !== data.page) {
+      pdf.page = data.page || 0;
+      announce('第 ' + pdf.page + ' 页，共 ' + (pdf.total || '?') + ' 页');
+      // 翻页后右窗格从这一页开头读起：把文档滚到当前页那一块。
+      if (pdf.shownPage && pdf.shownPage !== pdf.page) {
+        window.setTimeout(focusCurrentSection, 60);
+      }
+    }
+    pdf.status = data.status || '';
+    // 原页的“缩放”就是把图片渲染得更宽：1400 像素宽算 100%，铺满窗格。
+    var percent = Math.round((pdf.width || 1400) / 1400 * 100);
+    pdfImg.style.setProperty('--pdfw', percent + '%');
+    pdfPageEl.textContent = pdf.total
+      ? '第 ' + pdf.page + ' / ' + pdf.total + ' 页 · ' + percent + '%'
+      : '第 ' + (pdf.page || '—') + ' 页';
+    pdfImg.alt = 'PDF 第 ' + pdf.page + ' 页原样';
+    if (data.image && data.image !== pdf.image) {
+      pdf.image = data.image;
+      pdfImg.src = data.image;
+      pdfWait.hidden = true;
+      pdfScroll.scrollTop = 0;
+    } else if (!data.image) {
+      pdfWait.hidden = false;
+      pdfWait.textContent = data.error
+        ? '原页打不开：' + data.error
+        : (data.status || '等待原页…');
+      pdfWait.setAttribute('aria-hidden', 'false');
+    }
+  }
+
+  function focusCurrentSection() {
+    var section = docEl.querySelector('section.pg[data-current="1"]');
+    var target = section || docEl;
+    var top = target.getBoundingClientRect().top + (window.scrollY || 0);
+    (document.scrollingElement || document.documentElement).scrollTop = Math.max(0, top - 8);
+    pdf.shownPage = pdf.page;
+  }
+
+  function pollPdf() {
+    fetch('/api/pdfstate', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (data) {
+      if (!data || !data.ok) return;
+      if (!data.pdf) {
+        if (pdf.on) { pdf.on = false; document.body.classList.remove('pdf'); pdfBtn.hidden = true; invBtn.hidden = true; }
+        return;
+      }
+      applyPdfMode(data);
+      updateHeader({ name: titleEl.textContent, zoom: state.zoom });
+    }).catch(function () { /* 宿主暂时不应答 */ });
+  }
+
+  function goPdf(payload) {
+    return fetch('/api/pdfgo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (data && data.ok) applyPdfMode(data);
+      return data;
+    });
+  }
+
+  function pdfZoom(step) {
+    fetch('/api/pdfzoom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: (pdf.width || 1400) + step * 200 })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (data && data.ok) applyPdfMode(data);
+    }).catch(function () { });
   }
 
   function poll() {
@@ -181,6 +300,7 @@
         } else {
           restoreScroll(anchor);
         }
+        if (pdf.on) focusCurrentSection();
         if (panel.hidden === false) loadHistory();
       } else if (changed) {
         state.first = false;
@@ -296,14 +416,84 @@
 
   histBtn.addEventListener('click', function () { togglePanel(); });
 
+  pdfBtn.addEventListener('click', function () {
+    var off = !document.body.classList.contains('nopdf');
+    document.body.classList.toggle('nopdf', off);
+    pdfBtn.setAttribute('aria-pressed', off ? 'false' : 'true');
+    docEl.focus();
+  });
+
+  invBtn.addEventListener('click', function () {
+    var off = !document.body.classList.contains('noinvert');
+    document.body.classList.toggle('noinvert', off);
+    invBtn.setAttribute('aria-pressed', off ? 'false' : 'true');
+  });
+
+  // 原页窗格里：上下键滚这一页，Home/End 到页首页尾。
+  pdfPane.addEventListener('keydown', function (event) {
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.key === 'ArrowDown') {
+      pdfScroll.scrollTop += 80;
+      event.preventDefault();
+    } else if (event.key === 'ArrowUp') {
+      pdfScroll.scrollTop -= 80;
+      event.preventDefault();
+    } else if (event.key === 'Home') {
+      pdfScroll.scrollTop = 0;
+      event.preventDefault();
+    } else if (event.key === 'End') {
+      pdfScroll.scrollTop = pdfScroll.scrollHeight;
+      event.preventDefault();
+    }
+  });
+
   document.addEventListener('keydown', function (event) {
     var tag = (event.target && event.target.tagName) || '';
     var typing = tag === 'INPUT' || tag === 'TEXTAREA';
+
+    // Ctrl+上/下：翻页。和 Ctrl+= 一样，属于“哪种键盘都有的键”。
+    if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && pdf.on) {
+      if (event.key === 'ArrowDown') {
+        goPdf({ delta: 1 });
+        event.preventDefault();
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        goPdf({ delta: -1 });
+        event.preventDefault();
+        return;
+      }
+    }
+
+    // Ctrl+Shift+上/下：只滚文字窗格（焦点在别处也能用）。
+    if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && pdf.on) {
+      if (event.key === 'ArrowDown') {
+        (document.scrollingElement || document.documentElement).scrollBy(0, window.innerHeight * 0.8);
+        event.preventDefault();
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        (document.scrollingElement || document.documentElement).scrollBy(0, -window.innerHeight * 0.8);
+        event.preventDefault();
+        return;
+      }
+    }
 
     if (event.ctrlKey && !event.altKey && !event.metaKey) {
       var key = event.key;
       if (key === 'w' || key === 'W') {
         closeWindow();
+        event.preventDefault();
+        return;
+      }
+      // Ctrl+Shift+= / Ctrl+Shift+-：缩放左边那一页原图。
+      if (event.shiftKey && (key === '+' || key === '=') && pdf.on) {
+        pdfZoom(1);
+        event.preventDefault();
+        return;
+      }
+      if (event.shiftKey && (key === '_' || key === '-') && pdf.on) {
+        pdfZoom(-1);
         event.preventDefault();
         return;
       }
@@ -428,7 +618,7 @@
     var pages = Math.max(1, Math.ceil(el.scrollHeight / pageHeight));
     var percent = Math.round((y / max) * 1000) / 10;
     var page = Math.min(pages, 1 + Math.round((percent / 100) * (pages - 1)));
-    return {
+    var info = {
       ok: true,
       file: state.file,
       zoom: state.zoom,
@@ -445,6 +635,13 @@
       viewport: window.innerHeight,
       text_length: (state.text || '').length
     };
+    if (pdf.on) {
+      info.pdf = true;
+      info.pdf_page = pdf.page;
+      info.pdf_total = pdf.total;
+      info.pdf_page_ready = !!pdf.image;
+    }
+    return info;
   }
 
   function outline() {
@@ -454,12 +651,14 @@
     var out = [];
     for (var i = 0; i < heads.length; i++) {
       var top = absoluteTop(heads[i]);
+      var section = heads[i].closest ? heads[i].closest('section.pg') : null;
       out.push({
         index: i + 1,
         level: parseInt(heads[i].tagName.charAt(1), 10),
         title: headingTitle(heads[i]),
         percent: Math.round((Math.min(top, max) / max) * 1000) / 10,
-        top: Math.round(top)
+        top: Math.round(top),
+        pdf_page: section ? parseInt(section.getAttribute('data-page'), 10) : 0
       });
     }
     return out;
@@ -558,6 +757,35 @@
     return info;
   }
 
+  // PDF 专用：翻页也走同一个入口，助手不用记两套接口。
+  function pdfRequest(req) {
+    var action = String(req.action || 'state').toLowerCase();
+    if (action === 'state') {
+      return {
+        ok: true,
+        pdf: pdf.on,
+        page: pdf.page,
+        total: pdf.total,
+        width: pdf.width,
+        image: pdf.image,
+        status: pdf.status,
+        position: positionInfo()
+      };
+    }
+    var payload = {};
+    if (req.page != null) payload.page = Number(req.page);
+    if (req.delta != null) payload.delta = Number(req.delta);
+    if (req.heading) payload.heading = String(req.heading);
+    fetch('/api/pdfgo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (data && data.ok) applyPdfMode(data);
+    }).catch(function () { });
+    return { ok: true, queued: true, page: pdf.page + (payload.delta || 0) };
+  }
+
   window.aleDocCall = function (payload) {
     try {
       var req = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
@@ -568,6 +796,7 @@
       else if (action === 'text') result = textRequest(req);
       else if (action === 'scroll') result = scrollRequest(req);
       else if (action === 'headings') result = { ok: true, headings: outline() };
+      else if (action === 'pdf') result = pdfRequest(req);
       else result = { ok: false, error: '不认识的 action：' + action };
       return JSON.stringify(result);
     } catch (e) {
@@ -577,5 +806,7 @@
 
   // 字号只有一个来源：宿主的 viewer-ui.json，页面自己不做第二份记忆。
   poll();
+  pollPdf();
   window.setInterval(poll, 500);
+  window.setInterval(pollPdf, 1200);
 })();

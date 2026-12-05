@@ -1,4 +1,4 @@
-# 编译 AleAI 文档窗口（viewer/dist/AleAIDoc.exe）。
+﻿# 编译 AleAI 文档窗口（viewer/dist/AleAIDoc.exe）。
 #
 # 只用 Windows 自带的 .NET Framework 编译器（csc），不引入任何 SDK 或 NuGet 工具链，
 # 这样离线机器上也能重现同一份产物。

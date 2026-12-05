@@ -12,17 +12,34 @@
 <div id="bar">
   <div id="title">还没有打开文件</div>
   <div id="meta" aria-hidden="true"><span id="status">等待</span></div>
+  <button id="pdfBtn" type="button" aria-pressed="true" title="原页显示/隐藏（Ctrl+Shift+P）" hidden>原页</button>
+  <button id="invBtn" type="button" aria-pressed="true" title="原页反色（Ctrl+Shift+D）" hidden>反色</button>
   <button id="histBtn" type="button" aria-expanded="false" aria-controls="panel">历史记录</button>
 </div>
 
-<main id="doc" role="document" tabindex="0" aria-label="文档内容">
-  <div id="empty">这里会实时显示正在渲染的 Markdown 文件。文件一改，内容就跟着变。</div>
-</main>
+<div id="split">
+  <aside id="pdfpane" tabindex="0" role="group" aria-label="PDF 原页" hidden>
+    <div id="pdfhead" aria-hidden="true">
+      <span id="pdfpage">—</span>
+      <span id="pdfhint">Ctrl+上/下 翻页 · Ctrl+Shift+=/− 缩放</span>
+    </div>
+    <div id="pdfscroll">
+      <img id="pdfimg" alt="PDF 原页" src="data:,">
+      <div id="pdfwait" aria-hidden="true">等待原页…</div>
+    </div>
+  </aside>
+
+  <main id="doc" role="document" tabindex="0" aria-label="文档内容">
+    <div id="empty">这里会实时显示正在渲染的 Markdown 文件。文件一改，内容就跟着变。</div>
+  </main>
+</div>
 
 <section id="panel" hidden aria-label="最近渲染过的文件">
   <h2>最近渲染过的文件</h2>
   <ul id="histList"></ul>
 </section>
+
+<div id="live" role="status" aria-live="polite" class="sr-only"></div>
 
 <script src="vendor/markdown-it.min.js"></script>
 <script src="vendor/purify.min.js"></script>

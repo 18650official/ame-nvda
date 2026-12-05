@@ -9,6 +9,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
@@ -54,6 +55,30 @@ namespace AleAIDoc
         private static int _zoom = 100;
         private static string _uiPath;
 
+        // ---- PDF 双视口 ----
+        // 左窗格是一页原样图片（pdfium 渲的 PNG），右窗格是这一页的 Markdown。
+        // PDF 的解析、OCR 全在 stt/pdfworker.py 这个子进程里做，本进程只负责
+        // 起停它、把事件拼成 Markdown、把图片路径交给页面。
+        private static string _pdfSource = "";
+        private static string _pdfName = "";
+        private static string _pdfWork = "";
+        private static string _pdfPython = "";
+        private static string _pdfWorkerScript = "";
+        private static Process _pdfWorker;
+        private static StreamWriter _pdfIn;
+        private static readonly object WorkerLock = new object();
+        private static readonly object PdfLock = new object();
+        private static readonly Dictionary<int, string> PdfPages = new Dictionary<int, string>();
+        private static readonly Dictionary<int, string> PdfImages = new Dictionary<int, string>();
+        private static readonly HashSet<int> PdfPending = new HashSet<int>();
+        private static readonly List<Dictionary<string, object>> PdfToc = new List<Dictionary<string, object>>();
+        private static int _pdfPage = 1;
+        private static int _pdfTotal = 0;
+        private static int _pdfWidth = 1400;
+        private static long _pdfBatch;
+        private static string _pdfStatus = "";
+        private static string _pdfError = "";
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
@@ -85,6 +110,11 @@ namespace AleAIDoc
                     case "--log": logArg = args[++i]; break;
                     case "--title": titleExtra = args[++i]; break;
                     case "--api-only": _apiOnly = true; break;
+                    case "--pdf": _pdfSource = args[++i]; break;
+                    case "--work": _pdfWork = args[++i]; break;
+                    case "--python": _pdfPython = args[++i]; break;
+                    case "--worker": _pdfWorkerScript = args[++i]; break;
+                    case "--pdf-width": _pdfWidth = int.Parse(args[++i]); break;
                 }
             }
 
@@ -101,7 +131,23 @@ namespace AleAIDoc
             if (!_apiOnly)
             {
                 string running = RunningPort();
-                if (running != null && !string.IsNullOrEmpty(file))
+                if (running != null && !string.IsNullOrEmpty(_pdfSource))
+                {
+                    // PDF 要连“工人怎么起”一起交过去，不能走 /api/open（那是换 Markdown 文件）。
+                    try
+                    {
+                        string body = "{\"source\":" + Js(_pdfSource) + ",\"work\":" + Js(_pdfWork) +
+                                      ",\"python\":" + Js(_pdfPython) + ",\"worker\":" + Js(_pdfWorkerScript) + "}";
+                        string reply = PostJson("http://127.0.0.1:" + running + "/api/pdfopen", body, 8000);
+                        Log("pdf handed off to running instance: " + running + " -> " + reply);
+                        if (reply.Contains("\"ok\":true")) return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("pdf handoff failed, starting new window: " + ex.Message);
+                    }
+                }
+                else if (running != null && !string.IsNullOrEmpty(file))
                 {
                     try
                     {
@@ -115,6 +161,12 @@ namespace AleAIDoc
                         Log("handoff failed, starting new window: " + ex.Message);
                     }
                 }
+            }
+
+            if (!string.IsNullOrEmpty(_pdfSource))
+            {
+                // PDF 模式下打开的 Markdown 文件是渲染窗口自己拼出来的缓冲文件。
+                PreparePdfWork();
             }
 
             if (!string.IsNullOrEmpty(file))
@@ -149,6 +201,11 @@ namespace AleAIDoc
             _port = Server.Port;
             Log("listening on 127.0.0.1:" + _port);
 
+            if (!string.IsNullOrEmpty(_pdfSource))
+            {
+                StartPdfWorker();
+            }
+
             _watch = new System.Threading.Timer(WatchTick, null, 400, 400);
 
             if (_apiOnly)
@@ -165,6 +222,7 @@ namespace AleAIDoc
 
             _closing = true;
             try { if (_watch != null) _watch.Dispose(); } catch { }
+            StopPdfWorker();
             try { Server.Stop(); } catch { }
             try { if (_hwnd != IntPtr.Zero && File.Exists(_statePath)) File.Delete(_statePath); } catch { }
             Log("exit");
@@ -278,10 +336,20 @@ namespace AleAIDoc
 
         private static string WindowTitle(string extra)
         {
+            if (!string.IsNullOrEmpty(_pdfSource) && !string.IsNullOrEmpty(_pdfName))
+                return "AleAI 文档 — " + _pdfName;
             if (string.IsNullOrEmpty(_file))
                 return "AleAI 文档窗口";
             string name = Path.GetFileName(_file);
             return "AleAI 文档 — " + name;
+        }
+
+        // PDF 模式下标题写书的文件名；Markdown 模式写文件本身。
+        private static string DisplayName()
+        {
+            if (!string.IsNullOrEmpty(_pdfSource))
+                return string.IsNullOrEmpty(_pdfName) ? Path.GetFileName(_pdfSource) : _pdfName;
+            return string.IsNullOrEmpty(_file) ? "" : Path.GetFileName(_file);
         }
 
         // 声明了 PerMonitorV2 之后，窗口尺寸按真实像素算：125% 的屏幕上要把逻辑尺寸
@@ -611,6 +679,9 @@ namespace AleAIDoc
                     { "updated", _lastChange },
                     { "zoom", _zoom },
                     { "api_only", _apiOnly },
+                    { "pdf", !string.IsNullOrEmpty(_pdfSource) },
+                    { "pdf_page", _pdfPage },
+                    { "pdf_total", _pdfTotal },
                     { "window_title", string.IsNullOrEmpty(_file) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(_file) },
                 };
                 string tmp = _statePath + ".tmp";
@@ -643,6 +714,505 @@ namespace AleAIDoc
             catch { return null; }
         }
 
+        // ---------------------------------------------------------------- PDF 双视口
+
+        // PDF 的解析在 Python 工人里（pdfium + RapidOCR），本进程不管文字怎么来的。
+        // 分工：
+        //   工人   → 一页的原样图片 + 这一页的 Markdown；
+        //   本进程 → 起一个窗口、把 1~3 页拼成右窗格、告诉页面图片在哪；
+        //   助手   → 只管“翻到第几页/第几章”，不碰解析。
+        // 这样缓存不会错乱：页的键是（文件摘要, 页码），工人自己按文件内容算。
+
+        private static void PreparePdfWork()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(_pdfWork))
+                    _pdfWork = Path.Combine(_dataDir, "pdf-buffer",
+                        (Path.GetFileNameWithoutExtension(_pdfSource) + "-" + ShortHash(_pdfSource)));
+                Directory.CreateDirectory(_pdfWork);
+                foreach (string sub in new[] { "pdfpage", "images" })
+                {
+                    try { Directory.CreateDirectory(Path.Combine(_pdfWork, sub)); } catch { }
+                }
+                _file = Path.Combine(_pdfWork, "current.md");
+                if (!File.Exists(_file))
+                    File.WriteAllText(_file, "*正在打开 PDF…*\n", new UTF8Encoding(false));
+                _pdfName = Path.GetFileName(_pdfSource);
+                _lastTicks = -1;
+                _lastLength = -1;
+                PushHistory(_file);
+                Log("pdf mode: source=" + _pdfSource + " work=" + _pdfWork);
+            }
+            catch (Exception ex)
+            {
+                Log("pdf prepare failed: " + ex.Message);
+            }
+        }
+
+        private static string ShortHash(string text)
+        {
+            using (var sha = System.Security.Cryptography.SHA1.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? ""));
+                var sb = new StringBuilder();
+                for (int i = 0; i < 4 && i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static void StartPdfWorker()
+        {
+            if (string.IsNullOrEmpty(_pdfWorkerScript) || string.IsNullOrEmpty(_pdfPython))
+            {
+                _pdfStatus = "缺少 Python 或 pdfworker.py，PDF 无法解析";
+                Log("pdf worker not started: python=" + _pdfPython + " worker=" + _pdfWorkerScript);
+                Bump("pdf worker missing");
+                return;
+            }
+            try
+            {
+                StopPdfWorker();
+                if (string.IsNullOrEmpty(_pdfWork)) PreparePdfWork();
+                var psi = new ProcessStartInfo
+                {
+                    FileName = _pdfPython,
+                    Arguments = "\"" + _pdfWorkerScript + "\" --source \"" + _pdfSource +
+                                "\" --work \"" + _pdfWork + "\" --width " + _pdfWidth,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                    WorkingDirectory = Path.GetDirectoryName(_pdfWorkerScript) ?? _exeDir,
+                };
+                _pdfWorker = Process.Start(psi);
+                _pdfIn = new StreamWriter(_pdfWorker.StandardInput.BaseStream, new UTF8Encoding(false))
+                {
+                    AutoFlush = true,
+                    NewLine = "\n",
+                };
+                _pdfWorker.ErrorDataReceived += (s, e) =>
+                {
+                    if (!string.IsNullOrEmpty(e.Data)) Log("worker: " + e.Data);
+                };
+                _pdfWorker.BeginErrorReadLine();
+                var thread = new Thread(ReadWorker) { IsBackground = true, Name = "pdf-worker" };
+                thread.Start();
+                Log("pdf worker started pid=" + _pdfWorker.Id);
+            }
+            catch (Exception ex)
+            {
+                _pdfStatus = "启动解析进程失败：" + ex.Message;
+                Log("pdf worker start failed: " + ex);
+                Bump("pdf worker failed");
+            }
+        }
+
+        private static void StopPdfWorker()
+        {
+            try
+            {
+                if (_pdfIn != null)
+                {
+                    try { _pdfIn.WriteLine("{\"cmd\":\"quit\"}"); } catch { }
+                    try { _pdfIn.Dispose(); } catch { }
+                    _pdfIn = null;
+                }
+                if (_pdfWorker != null)
+                {
+                    try { if (!_pdfWorker.HasExited) _pdfWorker.Kill(); } catch { }
+                    try { _pdfWorker.Dispose(); } catch { }
+                    _pdfWorker = null;
+                }
+            }
+            catch { }
+        }
+
+        private static bool SendWorker(string json)
+        {
+            lock (WorkerLock)
+            {
+                if (_pdfIn == null) return false;
+                try
+                {
+                    _pdfIn.WriteLine(json);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Log("worker write failed: " + ex.Message);
+                    return false;
+                }
+            }
+        }
+
+        private static void RequestWindow(int page)
+        {
+            lock (PdfLock)
+            {
+                _pdfPage = Math.Max(1, _pdfTotal > 0 ? Math.Min(_pdfTotal, page) : page);
+                PdfPending.Clear();
+                for (int p = _pdfPage - 1; p <= _pdfPage + 1; p++)
+                {
+                    if (p < 1) continue;
+                    if (_pdfTotal > 0 && p > _pdfTotal) continue;
+                    if (!PdfPages.ContainsKey(p)) PdfPending.Add(p);
+                }
+                // 翻远了就把窗口外的页丢掉：四百页的书一路翻下去，全留在内存里
+                // 等于拿页数换内存，老机器吃不消。
+                var stale = new List<int>();
+                foreach (int p in PdfPages.Keys)
+                {
+                    if (Math.Abs(p - _pdfPage) > 3) stale.Add(p);
+                }
+                foreach (int p in stale) PdfPages.Remove(p);
+                foreach (int p in new List<int>(PdfImages.Keys))
+                {
+                    if (Math.Abs(p - _pdfPage) > 3) PdfImages.Remove(p);
+                }
+            }
+            WriteComposed();
+            Bump("pdf window " + _pdfPage);
+            SendWorker("{\"cmd\":\"window\",\"n\":" + _pdfPage + ",\"width\":" + _pdfWidth + "}");
+        }
+
+        private static void ReadWorker()
+        {
+            try
+            {
+                while (true)
+                {
+                    string line = _pdfWorker.StandardOutput.ReadLine();
+                    if (line == null) break;
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    Dictionary<string, object> data;
+                    try
+                    {
+                        data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(line);
+                    }
+                    catch
+                    {
+                        Log("worker junk: " + line);
+                        continue;
+                    }
+                    string evt = Convert.ToString(data.ContainsKey("event") ? data["event"] : "");
+                    switch (evt)
+                    {
+                        case "ready":
+                            HandleWorkerReady(data);
+                            break;
+                        case "image":
+                            HandleWorkerImage(data);
+                            break;
+                        case "page":
+                            HandleWorkerPage(data);
+                            break;
+                        case "done":
+                            Log("worker batch done " + Convert.ToString(data.ContainsKey("batch") ? data["batch"] : ""));
+                            break;
+                        case "error":
+                            HandleWorkerError(data);
+                            break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("worker reader stopped: " + ex.Message);
+            }
+            Log("worker reader exit");
+        }
+
+        private static void HandleWorkerReady(Dictionary<string, object> data)
+        {
+            lock (PdfLock)
+            {
+                _pdfTotal = ToInt(data, "total", 0);
+                _pdfName = Convert.ToString(data.ContainsKey("name") ? data["name"] : _pdfName);
+                PdfToc.Clear();
+                object tocValue;
+                if (data.TryGetValue("toc", out tocValue))
+                {
+                    var list = tocValue as System.Collections.IEnumerable;
+                    if (list != null && !(tocValue is string))
+                    {
+                        foreach (object item in list)
+                        {
+                            var entry = item as Dictionary<string, object>;
+                            if (entry != null) PdfToc.Add(entry);
+                        }
+                    }
+                }
+                _pdfStatus = "已打开 " + _pdfTotal + " 页";
+                Log("pdf ready: total=" + _pdfTotal + " toc=" + PdfToc.Count);
+            }
+            RequestWindow(1);
+        }
+
+        private static void HandleWorkerImage(Dictionary<string, object> data)
+        {
+            int page = ToInt(data, "page", 0);
+            string src = Convert.ToString(data.ContainsKey("src") ? data["src"] : "");
+            if (page <= 0 || string.IsNullOrEmpty(src)) return;
+            lock (PdfLock)
+            {
+                PdfImages[page] = src;
+                _pdfStatus = "第 " + page + " 页 · 图片就绪";
+            }
+            Bump("pdf image " + page);
+        }
+
+        private static void HandleWorkerPage(Dictionary<string, object> data)
+        {
+            int page = ToInt(data, "page", 0);
+            string markdown = Convert.ToString(data.ContainsKey("markdown") ? data["markdown"] : "");
+            string kind = Convert.ToString(data.ContainsKey("kind") ? data["kind"] : "");
+            if (page <= 0) return;
+            bool inWindow;
+            lock (PdfLock)
+            {
+                PdfPages[page] = markdown;
+                PdfPending.Remove(page);
+                inWindow = Math.Abs(page - _pdfPage) <= 1;
+                _pdfStatus = "第 " + page + " 页已就绪（" + (kind == "scan" ? "扫描件 OCR" : "文字层") + "）";
+            }
+            Log("pdf page " + page + " ready kind=" + kind + " len=" + markdown.Length);
+            if (!inWindow) return;   // 预取到的页先存着，等翻过去再拼
+            WriteComposed();
+            Bump("pdf page " + page);
+        }
+
+        private static void HandleWorkerError(Dictionary<string, object> data)
+        {
+            int page = ToInt(data, "page", 0);
+            string error = Convert.ToString(data.ContainsKey("error") ? data["error"] : "未知错误");
+            Log("worker error page=" + page + ": " + error);
+            lock (PdfLock)
+            {
+                _pdfStatus = "第 " + page + " 页失败：" + error;
+                _pdfError = error;
+                if (page > 0)
+                {
+                    PdfPages[page] = "*第 " + page + " 页没有解析成功：" + error + "*";
+                    PdfPending.Remove(page);
+                }
+            }
+            if (page <= 0)
+            {
+                // 整本书都没打开成功（路径不对、缺依赖、文件坏了）：
+                // 必须写在窗口里，而不是让用户对着“正在识别”干等。
+                try
+                {
+                    string text = "## PDF 打不开\n\n" + error +
+                                  "\n\n先确认文件还在原来的位置；如果是扫描件，还要确认侧车的 Python 依赖装全了。\n";
+                    File.WriteAllText(_file, text, new UTF8Encoding(false));
+                    var info = new FileInfo(_file);
+                    lock (StateLock)
+                    {
+                        _lastTicks = info.LastWriteTimeUtc.Ticks;
+                        _lastLength = info.Length;
+                    }
+                }
+                catch (Exception ex) { Log("pdf error page write failed: " + ex.Message); }
+            }
+            else
+            {
+                WriteComposed();
+            }
+            Bump("pdf error " + page);
+        }
+
+        private static int ToInt(Dictionary<string, object> data, string key, int fallback)
+        {
+            object value;
+            if (!data.TryGetValue(key, out value) || value == null) return fallback;
+            int parsed;
+            return int.TryParse(Convert.ToString(value), out parsed) ? parsed : fallback;
+        }
+
+        // 右窗格永远是“上一页/这一页/下一页”三块，按页码排好、带页码标记。
+        // 没算完的页留占位，算完只替换它自己——不重拼整篇，读屏的位置才不会跳。
+        private static void WriteComposed()
+        {
+            if (string.IsNullOrEmpty(_file)) return;
+            int from, to;
+            var sb = new StringBuilder();
+            Dictionary<int, string> pages;
+            lock (PdfLock)
+            {
+                from = Math.Max(1, _pdfPage - 1);
+                to = _pdfTotal > 0 ? Math.Min(_pdfTotal, _pdfPage + 1) : _pdfPage + 1;
+                pages = new Dictionary<int, string>(PdfPages);
+            }
+            for (int page = from; page <= to; page++)
+            {
+                string body;
+                sb.Append("<section class=\"pg\" data-page=\"").Append(page).Append('"');
+                sb.Append(page == _pdfPage ? " data-current=\"1\"" : "").Append(">\n");
+                sb.Append("<p class=\"pgmark\">第 ").Append(page);
+                if (_pdfTotal > 0) sb.Append(" 页 · 共 ").Append(_pdfTotal).Append(" 页");
+                sb.Append("</p>\n\n");
+                if (pages.TryGetValue(page, out body))
+                    sb.Append(body);
+                else
+                    sb.Append("*第 ").Append(page).Append(" 页正在识别，请稍等…*");
+                sb.Append("\n</section>\n\n");
+            }
+            try
+            {
+                string text = sb.ToString();
+                string tmp = _file + ".tmp";
+                File.WriteAllText(tmp, text, new UTF8Encoding(false));
+                if (File.Exists(_file)) File.Delete(_file);
+                File.Move(tmp, _file);
+                // 自己写的文件不能让 400ms 的文件监视器再当成“外部改动”，
+                // 否则每次翻页都会多一次整页重画，读屏位置就被打乱了。
+                var info = new FileInfo(_file);
+                lock (StateLock)
+                {
+                    _lastTicks = info.LastWriteTimeUtc.Ticks;
+                    _lastLength = info.Length;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("pdf compose failed: " + ex.Message);
+            }
+        }
+
+        private static Response PdfState(Request req = null)
+        {
+            bool withToc = req != null && req.Query.ContainsKey("toc");
+            var payload = new Dictionary<string, object>();
+            lock (PdfLock)
+            {
+                string image;
+                PdfImages.TryGetValue(_pdfPage, out image);
+                payload["ok"] = true;
+                payload["pdf"] = !string.IsNullOrEmpty(_pdfSource);
+                payload["source"] = _pdfSource;
+                payload["name"] = _pdfName;
+                payload["page"] = _pdfPage;
+                payload["total"] = _pdfTotal;
+                payload["width"] = _pdfWidth;
+                payload["image"] = image ?? "";
+                payload["status"] = _pdfStatus;
+                payload["error"] = _pdfError;
+                if (withToc) payload["toc"] = new List<Dictionary<string, object>>(PdfToc);
+                var pending = new List<int>();
+                foreach (int item in PdfPending) pending.Add(item);
+                payload["pending"] = pending;
+                var ready = new List<int>();
+                foreach (int item in PdfPages.Keys) ready.Add(item);
+                ready.Sort();
+                payload["ready"] = ready;
+            }
+            return Json(payload);
+        }
+
+        // 翻页/跳转的唯一入口：助手、页面上的按键都走这里。
+        private static Response PdfGo(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            int page;
+            lock (PdfLock) { page = _pdfPage; }
+            double raw;
+            page = ToInt(ParseBody(req), "page", page);
+            string deltaText = BodyString(req, "delta");
+            if (!string.IsNullOrEmpty(deltaText) && double.TryParse(deltaText, out raw))
+                lock (PdfLock) { page = _pdfPage + (int)raw; }
+            string heading = BodyString(req, "heading");
+            if (!string.IsNullOrEmpty(heading))
+            {
+                string wanted = heading.Trim();
+                lock (PdfLock)
+                {
+                    foreach (var entry in PdfToc)
+                    {
+                        string title = Convert.ToString(entry.ContainsKey("title") ? entry["title"] : "");
+                        if (title.IndexOf(wanted, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            page = ToInt(entry, "page", page);
+                            break;
+                        }
+                    }
+                }
+            }
+            int total;
+            lock (PdfLock) { total = _pdfTotal; }
+            if (total > 0) page = Math.Max(1, Math.Min(total, page));
+            RequestWindow(page);
+            return PdfState();
+        }
+
+        private static Response PdfZoom(Request req)
+        {
+            int width;
+            lock (PdfLock) { width = _pdfWidth; }
+            string value = BodyString(req, "value");
+            string action = BodyString(req, "action");
+            if (!string.IsNullOrEmpty(action))
+            {
+                if (action == "in") width += 200;
+                else if (action == "out") width -= 200;
+                else if (action == "reset") width = 1400;
+            }
+            else
+            {
+                int parsed;
+                if (!string.IsNullOrEmpty(value) && int.TryParse(value, out parsed)) width = parsed;
+            }
+            width = Math.Max(600, Math.Min(2400, width));
+            lock (PdfLock) { _pdfWidth = width; }
+            if (_pdfIn != null)
+            {
+                int page;
+                lock (PdfLock) { page = _pdfPage; }
+                SendWorker("{\"cmd\":\"render\",\"n\":" + page + ",\"width\":" + width + "}");
+            }
+            return PdfState();
+        }
+
+        private static Response PdfOpen(Request req)
+        {
+            string source = BodyString(req, "source");
+            if (string.IsNullOrEmpty(source)) return Error(400, "缺少 source");
+            if (!File.Exists(source)) return Error(404, "文件不存在：" + source);
+            string python = BodyString(req, "python");
+            string worker = BodyString(req, "worker");
+            string work = BodyString(req, "work");
+            if (!string.IsNullOrEmpty(python)) _pdfPython = python;
+            if (!string.IsNullOrEmpty(worker)) _pdfWorkerScript = worker;
+            lock (PdfLock)
+            {
+                PdfPages.Clear();
+                PdfImages.Clear();
+                PdfPending.Clear();
+                PdfToc.Clear();
+                _pdfTotal = 0;
+                _pdfPage = 1;
+                _pdfStatus = "正在打开…";
+            }
+            _pdfSource = source;
+            _pdfWork = work ?? "";
+            PreparePdfWork();
+            StartPdfWorker();
+            if (_form != null && !_form.IsDisposed)
+            {
+                try
+                {
+                    _form.BeginInvoke((Action)(() => { _form.Text = WindowTitle(null); }));
+                }
+                catch { }
+            }
+            Bump("pdf open");
+            return PdfState();
+        }
+
         // ---------------------------------------------------------------- 接口
 
         private static Response HandleRequest(Request req)
@@ -657,6 +1227,17 @@ namespace AleAIDoc
                     { "pid", System.Diagnostics.Process.GetCurrentProcess().Id }, { "port", _port },
                 });
             }
+
+            if (path == "/api/pdfstate")
+                return PdfState(req);
+
+            if (path == "/api/pdfgo")
+                return PdfGo(req);
+
+            if (path == "/api/pdfzoom")
+                return PdfZoom(req);
+
+            if (path == "/api/pdfopen")                return PdfOpen(req);
 
             if (path == "/api/state")
                 return Json(StatePayload());
@@ -992,7 +1573,7 @@ namespace AleAIDoc
             var payload = new Dictionary<string, object>
             {
                 { "ok", true }, { "file", path },
-                { "name", string.IsNullOrEmpty(path) ? "" : Path.GetFileName(path) },
+                { "name", DisplayName() },
                 { "rev", rev }, { "updated", _lastChange },
                 { "zoom", _zoom },
             };
@@ -1064,7 +1645,7 @@ namespace AleAIDoc
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "file", path },
-                { "name", string.IsNullOrEmpty(path) ? "" : Path.GetFileName(path) },
+                { "name", DisplayName() },
                 { "rev", rev }, { "updated", _lastChange },
                 { "hwnd", _hwnd.ToInt64() },
                 { "hwnd_hex", _hwnd == IntPtr.Zero ? "" : _hwnd.ToString("X") },
@@ -1072,7 +1653,11 @@ namespace AleAIDoc
                 { "port", _port }, { "webview_ready", _webReady },
                 { "zoom", _zoom },
                 { "history", history },
-                { "window_title", string.IsNullOrEmpty(path) ? "AleAI 文档窗口" : "AleAI 文档 — " + Path.GetFileName(path) },
+                { "pdf", !string.IsNullOrEmpty(_pdfSource) },
+                { "pdf_source", _pdfSource },
+                { "pdf_page", _pdfPage },
+                { "pdf_total", _pdfTotal },
+                { "window_title", WindowTitle(null) },
             };
         }
 

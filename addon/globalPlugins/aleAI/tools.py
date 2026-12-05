@@ -794,6 +794,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_pdf",
+            "description": (
+                "打开 PDF 并左右对照着读：左边是这一页的原样画面，右边是这一页的可重排文字"
+                "（文字层直接取，扫描页用本地 OCR，书里带书签的标题直接当目录）。"
+                "action=open 打开文件（file 给路径或书名）；status 看当前页/总页数/有没有就绪；"
+                "next/prev 翻一页；go 配合 page 跳到某一页；heading 配合 heading 按目录标题跳；"
+                "toc 列目录；text 取当前页文字；zoom 调原页大小（in/out/reset 或 value=宽像素）。"
+                "不要用 convert_document 处理 PDF；也不要猜页码，先用 status/toc 看清再跳。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "open",
+                            "status",
+                            "next",
+                            "prev",
+                            "go",
+                            "heading",
+                            "toc",
+                            "text",
+                            "zoom",
+                            "close",
+                        ],
+                    },
+                    "file": {"type": "string", "description": "PDF 路径或书名（open 用）"},
+                    "page": {"type": "integer", "minimum": 1, "description": "页码，从 1 起"},
+                    "heading": {"type": "string", "description": "目录里的标题，可只给一部分"},
+                    "value": {"type": "integer", "description": "原页渲染宽度（像素，600-2400）"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "control_volume",
             "description": (
                 "读取或调整系统音量。action=get 读当前音量（默认）；"
@@ -1448,6 +1487,237 @@ class ToolRunner:
         else:
             result["note"] = f"已经写到最后一页（共 {pages} 页）。"
         return result
+
+    # ---------- PDF：左原页、右文字 ----------
+
+    PDF_SUFFIXES = (".pdf",)
+
+    def _pdf_worker_paths(self) -> tuple[str, str]:
+        """侧车的 Python 和 pdfworker.py。两个都得在，缺一个就别装作能用。"""
+        server = self.plugin._stt_server_path()
+        python = self.plugin._stt_python(server)
+        if not server or not python:
+            raise RuntimeError(
+                "找不到侧车的 Python 或 server.py，PDF 解析要它俩。"
+                "先跑一次安装程序，或者在设置里指定本地 Python。"
+            )
+        worker = Path(server).parent / "pdfworker.py"
+        if not worker.is_file():
+            raise RuntimeError("侧车目录里没有 pdfworker.py：" + str(worker))
+        return python, str(worker)
+
+    def _pdf_work_dir(self, source: Path) -> Path:
+        import hashlib
+
+        import document_viewer
+
+        root = document_viewer.data_dir() / "pdf"
+        digest = hashlib.sha1(str(source).encode("utf-8")).hexdigest()[:8]
+        safe = "".join(ch for ch in source.stem if ch.isalnum() or ch in " -_")[:40].strip() or "pdf"
+        return root / f"{safe}-{digest}"
+
+    def _find_pdf(self, reference: str, known: list[str]) -> Path:
+        import os
+
+        reference = (reference or "").strip().strip('"').strip("'")
+        if not reference:
+            raise RuntimeError("没有给出要打开的 PDF")
+        direct = Path(os.path.expandvars(os.path.expanduser(reference)))
+        if direct.is_file():
+            return direct
+        stem = Path(reference).stem.lower()
+        needle = Path(reference).name.lower()
+        candidates: list[Path] = []
+        for item in known:
+            path = Path(str(item))
+            if path.suffix.lower() in self.PDF_SUFFIXES and path.is_file():
+                if path.name.lower() == needle or path.stem.lower() == stem:
+                    return path
+        home = Path.home()
+        for root in ("Desktop", "Documents", "Downloads"):
+            folder = home / root
+            if not folder.is_dir():
+                continue
+            try:
+                for path in folder.rglob("*.pdf"):
+                    name = path.name.lower()
+                    if name == needle or path.stem.lower() == stem:
+                        return path
+                    if stem and stem in path.stem.lower():
+                        candidates.append(path)
+            except OSError:
+                continue
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            raise RuntimeError(
+                "找到好几个可能是它的 PDF：" + "；".join(str(item) for item in candidates[:6])
+            )
+        raise RuntimeError(f"没有找到 PDF：「{reference}」")
+
+    def _pdf_open(self, source: Path) -> dict:
+        import document_viewer
+
+        python, worker = self._pdf_worker_paths()
+        viewer = self._viewer()[1]
+        state = viewer.ensure()
+        port = int(state["port"])
+        work = self._pdf_work_dir(source)
+        work.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "source": str(source),
+            "work": str(work),
+            "python": python,
+            "worker": worker,
+        }
+        raw = document_viewer.request(port, "/api/pdfopen", payload, timeout=30)
+        import json as _json
+
+        return _json.loads(raw.decode("utf-8"))
+
+    def _pdf_state(self, port: int, with_toc: bool = False) -> dict:
+        import document_viewer
+
+        raw = document_viewer.request(
+            port, "/api/pdfstate" + ("?toc=1" if with_toc else ""), None, timeout=10
+        )
+        import json as _json
+
+        return _json.loads(raw.decode("utf-8"))
+
+    def tool_read_pdf(self, args: dict[str, Any]) -> Any:
+        import document_viewer
+
+        module, viewer = self._viewer()
+        action = str(args.get("action") or "status").strip().lower()
+
+        if action == "open":
+            known = self._known_documents(viewer, module)
+            source = self._find_pdf(str(args.get("file") or ""), known)
+            opened = self._pdf_open(source)
+            if not opened.get("total"):
+                raise RuntimeError(
+                    "PDF 没有打开成功：" + str(opened.get("error") or opened.get("status") or "未知原因")
+                )
+            state = viewer.state() or {}
+            port = int(state.get("port") or 0)
+            # 打开发起后可以直接跳页：open 给了 page/heading 就先跳过去。
+            page = int(args.get("page") or 0)
+            heading = str(args.get("heading") or "").strip()
+            if page or heading:
+                body = {"page": page} if page else {"heading": heading}
+                raw = document_viewer.request(port, "/api/pdfgo", body, timeout=30)
+                import json as _json
+
+                opened = _json.loads(raw.decode("utf-8"))
+            return self._pdf_payload(port, opened, note="PDF 已打开，左边是原页、右边是文字。")
+
+        state = viewer.state()
+        if not state:
+            raise RuntimeError("渲染窗口没有在运行，先用 action=open 打开一本 PDF")
+        port = int(state["port"])
+        current = self._pdf_state(port)
+        if not current.get("pdf"):
+            raise RuntimeError("当前窗口里没有 PDF，先用 action=open 打开一本")
+
+        if action == "status":
+            return self._pdf_payload(port, current)
+        if action == "toc":
+            full = self._pdf_state(port, with_toc=True)
+            toc = full.get("toc") or []
+            limit = int(args.get("limit") or 40)
+            page_now = int(full.get("page") or 1)
+            # 目录可能有几百条：优先给当前位置附近的那一段。
+            near = [item for item in toc if int(item.get("page") or 0) <= page_now + 30]
+            picked = (near or toc)[:limit]
+            return {
+                "ok": True,
+                "total": full.get("total"),
+                "page": page_now,
+                "entries": len(toc),
+                "toc": picked,
+                "note": "page 是 PDF 的页序号（从 1 起），跳到它用 action=go。",
+            }
+        if action == "zoom":
+            body: dict[str, Any] = {}
+            if args.get("value") is not None:
+                body["value"] = int(args["value"])
+            raw = document_viewer.request(port, "/api/pdfzoom", body, timeout=15)
+            import json as _json
+
+            return self._pdf_payload(port, _json.loads(raw.decode("utf-8")))
+        if action == "close":
+            return viewer.close()
+
+        body = {}
+        if action == "next":
+            body["delta"] = 1
+        elif action == "prev":
+            body["delta"] = -1
+        elif action == "go":
+            page = int(args.get("page") or 0)
+            if page <= 0:
+                raise RuntimeError("go 要给 page（从 1 起）")
+            body["page"] = page
+        elif action == "heading":
+            heading = str(args.get("heading") or "").strip()
+            if not heading:
+                raise RuntimeError("heading 要给标题文字")
+            body["heading"] = heading
+        elif action == "text":
+            # 只取文字，不动页码。
+            return self._pdf_payload(port, current)
+        else:
+            raise RuntimeError("不认识的 action：" + action)
+
+        raw = document_viewer.request(port, "/api/pdfgo", body, timeout=30)
+        import json as _json
+
+        result = _json.loads(raw.decode("utf-8"))
+        if not result.get("ok"):
+            raise RuntimeError(str(result.get("error") or "跳转失败"))
+        return self._pdf_payload(port, result)
+
+    def _pdf_payload(self, port: int, state: dict, note: str = "") -> dict:
+        """把窗口里的 PDF 状态和这一页的文字一起交给模型。"""
+        import document_viewer
+
+        page = int(state.get("page") or 1)
+        total = int(state.get("total") or 0)
+        ready = list(state.get("ready") or [])
+        pending = list(state.get("pending") or [])
+        payload: dict[str, Any] = {
+            "ok": True,
+            "page": page,
+            "total": total,
+            "page_ready": page in ready,
+            "pending": pending,
+            "status": state.get("status") or "",
+            "source": state.get("source") or "",
+        }
+        if state.get("error"):
+            payload["error"] = state["error"]
+        try:
+            raw = document_viewer.request(
+                port, "/api/view", {"action": "text", "scope": "section"}, timeout=10
+            )
+            import json as _json
+
+            view = _json.loads(raw.decode("utf-8"))
+            if view.get("ok"):
+                payload["heading"] = view.get("heading")
+                payload["text"] = (view.get("text") or "")[:8000]
+                payload["chars"] = view.get("length")
+        except Exception as exc:  # noqa: BLE001
+            payload["text_error"] = str(exc)
+        if pending:
+            payload["note"] = (
+                "第 " + "、".join(str(item) for item in pending) + " 页还在识别，"
+                "过一会儿用 status 再看一次；已经就绪的页可以直接读。"
+            )
+        elif note:
+            payload["note"] = note
+        return payload
 
 
 

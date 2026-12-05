@@ -1,5 +1,6 @@
 /* AleAI 文档窗口的外壳样式。
-   目标：深色、高对比度、大字号，屏幕阅读器读起来结构清楚。 */
+   目标：深色、高对比度、大字号，屏幕阅读器读起来结构清楚。
+   PDF 模式下左边一页原样图片、右边这一页的可重排文字。 */
 
 :root {
   --bg: #0f1115;
@@ -60,7 +61,7 @@ body { padding-bottom: 60vh; }
 #status.live { color: var(--ok); }
 #status.error { color: var(--warn); }
 
-#histBtn {
+#histBtn, #pdfBtn, #invBtn {
   flex: 0 0 auto;
   font: inherit;
   font-size: 15px;
@@ -71,8 +72,82 @@ body { padding-bottom: 60vh; }
   padding: 6px 12px;
   cursor: pointer;
 }
-#histBtn:hover { border-color: var(--accent); }
-#histBtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent-strong); }
+#histBtn:hover, #pdfBtn:hover, #invBtn:hover { border-color: var(--accent); }
+#histBtn[aria-expanded="true"], #pdfBtn[aria-pressed="true"], #invBtn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+/* ---- 双视口 ---- */
+
+#split { display: block; }
+
+body.pdf #split {
+  display: grid;
+  grid-template-columns: minmax(280px, 34%) 1fr;
+  align-items: start;
+}
+
+body.pdf.nopdf #split { display: block; }
+
+#pdfpane {
+  display: none;
+  position: sticky;
+  top: 53px;
+  height: calc(100vh - 53px);
+  overflow: hidden;
+  border-right: 1px solid var(--border);
+  background: #0a0c10;
+  outline: none;
+}
+body.pdf #pdfpane { display: flex; flex-direction: column; }
+body.pdf.nopdf #pdfpane { display: none; }
+#pdfpane:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+
+#pdfhead {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+  background: #0d1016;
+}
+#pdfpage { font-size: 14px; font-weight: 600; color: var(--accent-strong); }
+#pdfhint { font-size: 12px; color: #6f7b8c; }
+
+#pdfscroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 8px;
+  text-align: center;
+}
+
+#pdfimg {
+  display: block;
+  /* 宽度由页面按“渲染宽度 / 1400”算出来：放大就是把图铺得比窗格宽，出现横向滚动。 */
+  width: var(--pdfw, 100%);
+  max-width: none;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 4px;
+  background: #ffffff;
+  /* 白色纸面在暗环境里刺眼：反相 + 色相回正，图片大致还是原来的颜色。 */
+  filter: invert(1) hue-rotate(180deg) contrast(1.02);
+}
+body.noinvert #pdfimg { filter: none; }
+body.noinvert { --bg: #0f1115; }
+
+#pdfwait {
+  margin-top: 12px;
+  font-size: 13px;
+  color: #6f7b8c;
+}
+#pdfwait[hidden] { display: none; }
+
+/* ---- 文字窗格 ---- */
 
 main#doc {
   max-width: 52rem;
@@ -168,7 +243,31 @@ img { max-width: 100%; height: auto; border-radius: 8px; }
 
 mark { background: #ffd54a; color: #1a1a1a; }
 
-/* 历史记录面板 */
+/* ---- PDF 每一页的区块 ---- */
+
+section.pg {
+  position: relative;
+  padding-top: 0.4em;
+  margin-bottom: 1.6em;
+  border-top: 1px dashed var(--border);
+}
+section.pg:first-of-type { border-top: none; }
+
+section.pg .pgmark {
+  font-size: 0.72em;
+  color: #6f7b8c;
+  letter-spacing: 0.04em;
+  margin: 0 0 0.6em;
+  text-transform: none;
+}
+
+section.pg[data-current="1"] .pgmark { color: var(--accent); }
+
+/* 正在识别的那一页：给个静一点的提示，不抢朗读。 */
+section.pg .pending { color: var(--fg-muted); }
+
+/* ---- 历史记录面板 ---- */
+
 #panel {
   max-width: 52rem;
   margin: 0 auto 40px;
@@ -203,6 +302,19 @@ mark { background: #ffd54a; color: #1a1a1a; }
   color: var(--fg-muted);
   padding: 40px 0;
   font-size: 17px;
+}
+
+/* 只给读屏的播报区：翻页时说一句“第 21 页，共 164 页”，不进视觉布局。 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 ::selection { background: #33507a; color: #ffffff; }

@@ -1,0 +1,1092 @@
+# -*- coding: utf-8 -*-
+"""PDF → 每页一段 Markdown，外加一页原样图片。
+
+设计前提（都是硬约束，别改）：
+
+* 不碰显卡。只用 pdfium 的 CPU 光栅化 + RapidOCR 的 ONNX 模型，
+  和老机器上那套依赖完全一致（onnxruntime + opencv + numpy）。
+* 一页一算、一页一存。谁要第几页就算第几页，不做“整本预渲染”：
+  428 页的扫描本整本 OCR 要一个多小时，那是用户按了“下一页”才该付的钱。
+* 缓存键是 (文件内容 sha1, 页码)。文件换了、页换了，键就换了，
+  不会出现“第 4 页显示的是上一本书第 4 页”这种事。
+
+对外只有两件事：`Pdf.open()` 拿元数据，`Pdf.page(n)` 拿这一页。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "vendor"))
+
+CACHE_VERSION = 3
+
+
+def _code_stamp() -> str:
+    """本文件的摘要，作为缓存键的一部分。
+
+    改了取词/分栏/标题规则，旧缓存必须自动作废；人工记得改版本号是不可靠的。
+    """
+    try:
+        return hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return f"v{CACHE_VERSION}"
+
+
+CODE_STAMP = _code_stamp()
+MIN_TEXT_CHARS = 40          # 少于此数就当成扫描页走 OCR
+RENDER_DPI = 150             # 扫描页 OCR 的基准分辨率
+MAX_RENDER_WIDTH = 1700      # 单页栅格最大宽度：4061px 宽的页面光内存就 68MB
+IMAGE_MIN_AREA = 0.012       # 小于页面 1.2% 的图不当插图
+FULL_PAGE_AREA = 0.80        # 超过 80% 面积的图 = 整页扫描，不当插图
+
+CJK = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+# 只认“真的像标题编号”的：1.2 / 1.2.3 必须有小数点，否则“32 的代码……”会被当成标题。
+HEADING_NUM = re.compile(
+    r"^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇部编]"
+    r"|(?:附录|附表|附图)[A-Z\d一二三四五六七八九十]?"
+    r"|(?:Chapter|Section|Part)\s+[\dIVXLC]+"
+    r"|\d{1,2}(?:\.\d{1,2}){1,3}[.、]?\s)",
+    re.IGNORECASE,
+)
+# 页眉页脚：只有数字、“第 12 页”、“Page 12”这种，且在页边。
+FURNITURE = re.compile(r"^(?:第\s*\d+\s*页(?:\s*[/，,]?\s*共\s*\d+\s*页)?|Page\s*\d+(?:\s*of\s*\d+)?|[-–—\s]*\d{1,4}[-–—\s]*)$", re.I)
+# 图表题注：图 1.5 / 表 2-1 / Figure 3 / Table 4。
+CAPTION = re.compile(r"^(?:图|表|圖|Figure|Fig\.|Table)\s*[A-Z]?\d", re.I)
+
+
+def _now() -> float:
+    return time.perf_counter()
+
+
+def _sha1_file(path: Path, limit: int = 0) -> str:
+    digest = hashlib.sha1()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+            if limit and digest.digest():
+                pass
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------- 文本行
+
+
+def _chars_of(textpage) -> list[dict]:
+    """逐字符取框：坐标是 PDF 点（1/72 英寸），字号用框高近似。"""
+    out: list[dict] = []
+    total = textpage.count_chars()
+    for index in range(total):
+        try:
+            left, bottom, right, top = textpage.get_charbox(index)
+        except Exception:  # noqa: BLE001
+            continue
+        ch = textpage.get_text_range(index, 1)
+        if not ch:
+            continue
+        height = top - bottom
+        if height <= 0:
+            continue
+        out.append(
+            {
+                "ch": ch,
+                "x0": left,
+                "x1": right,
+                "y0": bottom,
+                "y1": top,
+                "s": height,
+            }
+        )
+    return out
+
+
+def _lines_of(chars: list[dict]) -> list[dict]:
+    """按纵坐标归并成行；同一行内按 x 排序。"""
+    if not chars:
+        return []
+    sizes = sorted(item["s"] for item in chars)
+    typical = sizes[len(sizes) // 2]
+    tolerance = max(0.6, typical * 0.45)
+
+    ordered = sorted(chars, key=lambda c: (-(c["y0"] + c["y1"]) / 2, c["x0"]))
+    lines: list[dict] = []
+    for item in ordered:
+        center = (item["y0"] + item["y1"]) / 2
+        if lines and abs(center - lines[-1]["center"]) <= tolerance:
+            line = lines[-1]
+            line["chars"].append(item)
+            line["center"] = (line["center"] * (len(line["chars"]) - 1) + center) / len(line["chars"])
+            line["y0"] = min(line["y0"], item["y0"])
+            line["y1"] = max(line["y1"], item["y1"])
+            line["x0"] = min(line["x0"], item["x0"])
+            line["x1"] = max(line["x1"], item["x1"])
+            line["s"] = max(line["s"], item["s"])
+        else:
+            lines.append(
+                {
+                    "chars": [item],
+                    "center": center,
+                    "x0": item["x0"],
+                    "x1": item["x1"],
+                    "y0": item["y0"],
+                    "y1": item["y1"],
+                    "s": item["s"],
+                }
+            )
+    for line in lines:
+        line["chars"].sort(key=lambda c: c["x0"])
+        line["text"] = _join(line["chars"])
+    return [line for line in lines if line["text"].strip()]
+
+
+def _join(chars: list[dict]) -> str:
+    """拼接一行：中文之间不加空格，西文之间补空格，行尾连字符去掉。"""
+    out: list[str] = []
+    previous: dict | None = None
+    for item in chars:
+        ch = item["ch"]
+        if previous is not None:
+            gap = item["x0"] - previous["x1"]
+            if previous["ch"] == "-" and ch.isalpha() and out and out[-1] == "-":
+                out.pop()
+            elif _needs_space(previous["ch"], ch, gap, item["s"]):
+                if not out or out[-1] != " ":
+                    out.append(" ")
+        out.append(ch)
+        previous = item
+    return re.sub(r"[ \t]{2,}", " ", "".join(out)).strip()
+
+
+_NO_SPACE_BEFORE = set(")]}，。、；：！？）》】%‰℃,.;:!?")
+_NO_SPACE_AFTER = set("([{（【《,.")
+
+
+def _needs_space(previous: str, ch: str, gap: float, size: float) -> bool:
+    """PDF 里的字距不等于空格：数字被拆成“1 6”、小数点前后有缝都要收掉。"""
+    if gap <= size * 0.18:
+        return False
+    if previous.isdigit() and ch.isdigit():
+        return False
+    if ch == "." and (previous.isdigit() or previous.isalpha()):
+        return False
+    if previous == "." and ch.isdigit():
+        return False
+    if ch == "-" and previous.isalnum():
+        return False
+    if ch in _NO_SPACE_BEFORE or previous in _NO_SPACE_AFTER:
+        return False
+    if CJK.match(previous) and CJK.match(ch):
+        return False
+    # 中文和数字/西文之间留一个空格，读起来更清楚：“第 3 章”“RV32G 省略”。
+    return True
+
+
+def _body_size(lines: list[dict]) -> float:
+    counter: dict[float, int] = {}
+    for line in lines:
+        key = round(line["s"] * 2) / 2
+        counter[key] = counter.get(key, 0) + len(line["text"])
+    if not counter:
+        return 10.0
+    return max(counter.items(), key=lambda kv: kv[1])[0]
+
+
+def _columns(lines: list[dict], width: float) -> list[list[dict]]:
+    """双栏判断：以中线为界，两侧都有整行落在自己那半，才算两栏。"""
+    mid = width / 2
+    left = [ln for ln in lines if ln["x1"] < mid + width * 0.02]
+    right = [ln for ln in lines if ln["x0"] > mid - width * 0.02]
+    both = len(lines) - len(left) - len(right)
+    if len(left) >= 3 and len(right) >= 3 and both <= max(2, len(lines) * 0.2):
+        return [sorted(left, key=lambda ln: -ln["center"]), sorted(right, key=lambda ln: -ln["center"])]
+    return [sorted(lines, key=lambda ln: -ln["center"])]
+
+
+def _heading_level(line: dict, body: float, scale: list[float]) -> int:
+    text = line["text"].strip()
+    size = line["s"]
+    # 纯数字、纯标点一律不是标题：那是页码和图表里的数字。
+    if not text or len(text) < 2 or not re.search(r"[^\W\d_]", text):
+        return 0
+    if FURNITURE.match(text):
+        return 0
+    numbered = HEADING_NUM.match(text)
+    bigger = size >= body * 1.18
+    if not bigger and not numbered:
+        return 0
+    if len(text) > 60 and not bigger:
+        return 0
+    if not numbered:
+        # 没有编号的“标题”必须像一句话：编码表、寄存器图里那种
+        # “imm[11:0] rs 1010 rd 000011 I flw”符号占大半，不能算标题。
+        letters = len(re.findall(r"[A-Za-z\u4e00-\u9fff]", text))
+        visible = len(re.sub(r"\s", "", text)) or 1
+        if letters / visible < 0.5:
+            return 0
+        if len(text) > 40:
+            return 0
+    if numbered:
+        # “第七章介绍了可选的压缩扩展……”是正文，不是标题：
+        # 带“第 N 章”的标题必须短。
+        token = numbered.group(0)
+        if re.match(r"^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇部编]|(?:附录|附表|附图)|(?:Chapter|Section|Part))", token, re.I):
+            limit = 30 if size >= body * 1.15 else 22
+        else:
+            limit = 40
+        if len(text) > limit:
+            return 0
+        if re.match(r"^\d{1,2}(\.\d{1,2})+", token):
+            return min(6, token.count(".") + 1)
+        return 1 if size >= body * 1.15 else 2
+    # 纯靠字号：在“比正文大”的几档里排位。
+    level = 1
+    for index, bound in enumerate(scale):
+        if size >= bound * body:
+            level = index + 1
+            break
+    return max(1, min(4, level))
+
+
+def _is_furniture(line: dict, height: float) -> bool:
+    """页边那几行：页码、页眉。留着会打断朗读，还会被当成标题。"""
+    text = line["text"].strip()
+    if len(text) > 24:
+        return False
+    if not (line["y1"] > height * 0.93 or line["y0"] < height * 0.07):
+        return False
+    return bool(FURNITURE.match(text))
+
+
+def _is_cjk(text: str) -> bool:
+    return bool(CJK.search(text))
+
+
+def _paragraph_text(parts: list[str]) -> str:
+    out = ""
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if not out:
+            out = part
+            continue
+        if _is_cjk(out[-1:]) or _is_cjk(part[:1]):
+            out += part
+        elif out.endswith("-") and part[:1].islower():
+            out = out[:-1] + part
+        else:
+            out += " " + part
+    return out
+
+
+def _render_pil(page, scale: float):
+    """渲一页成 PIL 图。渲染缓冲要立刻还回去——8G 内存的老机器经不起几张。
+
+    pypdfium2 默认给的是“外来位图”，显式关闭会打一条警告；我们已经把像素
+    拷进 PIL 了，关掉警告再关是安全的，也是必要的。
+    """
+    bitmap = page.render(scale=scale, rotation=0)
+    try:
+        image = bitmap.to_pil()
+    finally:
+        try:
+            bitmap.warn_on_close = False
+            bitmap.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return image
+
+
+def _drop_inside(chars: list[dict], regions: list[tuple[float, float, float, float]]) -> list[dict]:
+    """摘掉落在位图区域里的字符。
+
+    图里的坐标数字、箭头说明在 PDF 里是真实文字，按 y 排序会和正文交错。
+    但如果一张图盖住了大半页（水印、整页扫描），摘掉它就等于什么都没了，
+    这种情况宁可不摘。
+    """
+    if not regions or not chars:
+        return chars
+    kept = []
+    for item in chars:
+        cx = (item["x0"] + item["x1"]) / 2
+        cy = (item["y0"] + item["y1"]) / 2
+        inside = False
+        for left, bottom, right, top in regions:
+            if left - 3 <= cx <= right + 3 and bottom - 3 <= cy <= top + 3:
+                inside = True
+                break
+        if not inside:
+            kept.append(item)
+    if len(kept) < len(chars) * 0.5:
+        return chars
+    return kept
+
+
+def _drop_side_labels(chars: list[dict], width: float) -> tuple[list[dict], int]:
+    """摘掉“正文边界之外的小字”。
+
+    插图里的坐标、代码清单、图例在 PDF 里是真文字，字号比正文小一档，
+    而且经常紧贴正文同一行——按 y 归并时会直接粘进正文句子中间
+    （“……唯一的解决” + 图里的“令 ldmia eq” + “方案是先用 16 位指令”）。
+    判据两条同时满足：字号明显小于正文，位置在正文块的左右边界之外。
+    """
+    if not chars:
+        return chars, 0
+    heights = sorted(item["s"] for item in chars)
+    body = heights[len(heights) // 2]
+    if body <= 0:
+        return chars, 0
+    lines = _lines_of(chars)
+    body_lines = [line for line in lines if line["s"] >= body * 0.9]
+    if len(body_lines) < 3:
+        return chars, 0
+    lefts = sorted(line["x0"] for line in body_lines)
+    rights = sorted(line["x1"] for line in body_lines)
+    left = lefts[len(lefts) // 2]
+    right = rights[len(rights) // 2]
+    pad = max(4.0, width * 0.015)
+    keep: list[dict] = []
+    dropped = 0
+    for item in chars:
+        small = item["s"] < body * 0.92
+        outside = item["x1"] < left - pad or item["x0"] > right + pad
+        if small and outside:
+            dropped += 1
+            continue
+        keep.append(item)
+    if len(keep) < len(chars) * 0.6:
+        return chars, 0
+    return keep, dropped
+
+
+def _normalize(text: str) -> str:
+    """去掉所有空白，全角转半角，统一大小写，用来和书签标题比对。"""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            ch = chr(code - 0xFEE0)
+        elif code == 0x3000:
+            ch = " "
+        if not ch.isspace():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def _match_toc(text: str, heads: list[dict]) -> int:
+    """这一行是不是书签里登记过的标题？是就返回它的层级。
+
+    比对的是“去掉空白后的前缀”：扫描本 OCR 出来的标题常有空格和错字，
+    但开头那七八个字一般是对的。
+    """
+    if not heads:
+        return 0
+    norm = _normalize(text)
+    if len(norm) < 3:
+        return 0
+    for head in heads:
+        title = head["norm"]
+        if len(title) < 3:
+            continue
+        shorter = min(len(norm), len(title))
+        if shorter < 4:
+            continue
+        probe = min(8, shorter)
+        if norm[:probe] == title[:probe] or title.startswith(norm) or norm.startswith(title):
+            return head["level"]
+    return 0
+
+
+def _blocks_to_markdown(blocks: list[dict]) -> str:
+    chunks: list[str] = []
+    for block in blocks:
+        kind = block["kind"]
+        if kind == "heading":
+            chunks.append("#" * block["level"] + " " + block["text"])
+        elif kind == "para":
+            chunks.append(block["text"])
+        elif kind == "table":
+            rows = block["rows"]
+            if len(rows) < 2:
+                chunks.append("\n".join(" ".join(row) for row in rows))
+                continue
+            width = max(len(row) for row in rows)
+            norm = [row + [""] * (width - len(row)) for row in rows]
+            lines = ["| " + " | ".join(cell or " " for cell in norm[0]) + " |"]
+            lines.append("| " + " | ".join(["---"] * width) + " |")
+            for row in norm[1:]:
+                lines.append("| " + " | ".join(cell or " " for cell in row) + " |")
+            chunks.append("\n".join(lines))
+        elif kind == "image":
+            chunks.append(f"![{block.get('alt') or '插图'}]({block['src']})")
+        elif kind == "note":
+            chunks.append("*" + block["text"] + "*")
+    return "\n\n".join(chunk.strip() for chunk in chunks if chunk.strip())
+
+
+# ---------------------------------------------------------------- 表格
+
+
+def _table_rows(lines: list[dict]) -> list[list[str]] | None:
+    """连续几行、每行都有 2 个以上对齐的空白断口，就当表格。
+
+    只做最常见的三线表：宁可不识别，也不要把正文错切成表格——
+    错的那种在 NVDA 里比没表格更难受（T 键跳进去读到一堆碎词）。
+    """
+    if len(lines) < 2:
+        return None
+    rows: list[list[str]] = []
+    for line in lines:
+        cells: list[str] = []
+        current: list[str] = []
+        last_x1 = None
+        for item in line["chars"]:
+            if last_x1 is not None and item["x0"] - last_x1 > line["s"] * 1.6:
+                cells.append("".join(current).strip())
+                current = []
+            current.append(item["ch"])
+            last_x1 = item["x1"]
+        cells.append("".join(current).strip())
+        cells = [cell for cell in cells if cell]
+        if len(cells) < 2:
+            return None
+        # 只有“· . … —”这类标点的格子说明这不是表格，是图里的坐标轴或点线。
+        if not all(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", cell) for cell in cells):
+            return None
+        rows.append(cells)
+    widths = {len(row) for row in rows}
+    if len(widths) > 2:
+        return None
+    return rows
+
+
+# ---------------------------------------------------------------- OCR
+
+
+OCR_BUDGET_S = 40.0          # 一页 OCR 最多花这么久，超了把认到的先交出去
+
+
+class _Ocr:
+    """RapidOCR 的“只识别不检测”用法：行切分我们自己用投影做。
+
+    检测模型是整页 OCR 里最贵的一步（一页 6~10 秒），而书页的行分布
+    是一维投影就能分出来的，没必要每页都让模型重新找一遍。
+    """
+
+    def __init__(self) -> None:
+        self._engine = None
+        self.load_ms = 0
+
+    def ready(self) -> None:
+        if self._engine is not None:
+            return
+        from rapidocr_onnxruntime import RapidOCR
+
+        started = _now()
+        self._engine = RapidOCR()
+        self.load_ms = int((_now() - started) * 1000)
+
+    def lines(self, image) -> list[dict]:
+        """返回 [{text, x0, y0, x1, y1}]，按阅读顺序（先栏后行）。
+
+        三层护栏，都是为了“不许把用户的机器烤干”：
+          * 行数太少（封面、整页截图、整页插图）直接判成“没有文字”，不 OCR；
+          * 单行太高（一大块墨迹）不做“只识别”，改用整页检测兜底；
+          * 全过程有时限，超了就把已经认到的交出去，剩下说“没认完”。
+        """
+        import numpy as np
+        from PIL import ImageOps
+
+        self.ready()
+        gray = ImageOps.grayscale(image)
+        arr = np.asarray(gray)
+        mask = arr < 160  # 纸白为 0，墨为 1
+        height, width = mask.shape
+        rows = mask.sum(axis=1)
+        threshold = max(3, int(width * 0.004))
+        bands: list[tuple[int, int]] = []
+        start = None
+        for y in range(height):
+            if rows[y] > threshold:
+                if start is None:
+                    start = y
+            elif start is not None:
+                if y - start >= 6:
+                    bands.append((start, y))
+                start = None
+        if start is not None and height - start >= 6:
+            bands.append((start, height))
+
+        # 整页只有一两块大墨迹：封面、插图、整页扫描图。这里没有“行”可切，
+        # 硬跑检测模型只会烧 CPU，还往往认出一堆噪声。
+        if len(bands) < 2:
+            return []
+        if len(bands) > 220:
+            return self._full_page(image)
+        typical = sorted(bottom - top for top, bottom in bands)[len(bands) // 2]
+        if typical > height * 0.25:
+            return []
+
+        started = _now()
+        out: list[dict] = []
+        for top, bottom in bands:
+            if (_now() - started) > OCR_BUDGET_S:
+                out.append(
+                    {
+                        "text": f"（本页文字太多，剩下约 {len(bands) - len(out)} 行没有识别）",
+                        "x0": 0,
+                        "y0": top,
+                        "x1": width,
+                        "y1": bottom,
+                    }
+                )
+                break
+            band = mask[top:bottom]
+            columns = band.sum(axis=0)
+            keep = np.where(columns > 0)[0]
+            if keep.size == 0:
+                continue
+            left, right = int(keep[0]), int(keep[-1]) + 1
+            pad = max(2, int((bottom - top) * 0.25))
+            crop = gray.crop(
+                (
+                    max(0, left - pad),
+                    max(0, top - pad),
+                    min(width, right + pad),
+                    min(height, bottom + pad),
+                )
+            )
+            if crop.height < 8 or crop.width < 8:
+                continue
+            # 一行超过它该有的高度：说明若干行粘成一块，单行识别不再可靠。
+            if crop.height > typical * 2.5:
+                continue
+            if crop.height < 40:
+                scale = 40 / crop.height
+                crop = crop.resize((int(crop.width * scale), 40))
+            try:
+                result, _elapse = self._engine(crop, use_det=False, use_cls=False, use_rec=True)
+            except Exception:  # noqa: BLE001
+                continue
+            # 只识别时返回的是 (文字, 置信度)；整页检测时是 (框, 文字, 置信度)。
+            pieces = []
+            for row in result or []:
+                if len(row) >= 3:
+                    pieces.append(str(row[1]).strip())
+                elif len(row) == 2:
+                    pieces.append(str(row[0]).strip())
+            text = " ".join(piece for piece in pieces if piece).strip()
+            if not text:
+                continue
+            out.append({"text": text, "x0": left, "y0": top, "x1": right, "y1": bottom})
+        return out
+
+    def _full_page(self, image) -> list[dict]:
+        result, _elapse = self._engine(image)
+        out = []
+        for row in result or []:
+            if len(row) < 3:
+                continue
+            box, text = row[0], str(row[1]).strip()
+            if not text:
+                continue
+            xs = [point[0] for point in box]
+            ys = [point[1] for point in box]
+            out.append(
+                {"text": text, "x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys)}
+            )
+        return out
+
+
+OCR = _Ocr()
+
+
+def _ocr_blocks(
+    image, width: float, heads: list[dict] | None = None, toc_authoritative: bool = False
+) -> list[dict]:
+    items = OCR.lines(image)
+    if not items:
+        return [
+            {
+                "kind": "note",
+                "text": "这一页没有可提取的文字（整页是插图、封面，或者扫描太淡）。",
+            }
+        ]
+    heads = heads or []
+    heights = sorted(item["y1"] - item["y0"] for item in items)
+    typical = heights[len(heights) // 2]
+    mid = width / 2
+    left = [item for item in items if item["x1"] < mid + width * 0.03]
+    right = [item for item in items if item["x0"] > mid - width * 0.03]
+    both = len(items) - len(left) - len(right)
+    columns = (
+        [left, right]
+        if len(left) >= 3 and len(right) >= 3 and both <= max(2, len(items) * 0.25)
+        else [items]
+    )
+
+    blocks: list[dict] = []
+    for column in columns:
+        column.sort(key=lambda item: (item["y0"], item["x0"]))
+        left_edge = min(item["x0"] for item in column) if column else 0
+        buffer: list[str] = []
+        last_bottom = None
+        for item in column:
+            size = item["y1"] - item["y0"]
+            gap = 0 if last_bottom is None else item["y0"] - last_bottom
+            text = item["text"].strip()
+            # 书签里登记过的标题最可信：层级是作者自己标的，不用猜字号。
+            toc_level = _match_toc(text, heads)
+            # 标题：比正文高一大截、短、且不以逗号句号收尾。
+            # 书里自带目录时只认目录——OCR 出来的行高不可靠，目录是作者标的。
+            heading = (
+                not toc_authoritative
+                and size >= typical * 1.35
+                and len(text) <= 28
+                and not text.endswith(("，", "。", "；", "、", ",", ".", ";", "：", ":"))
+            )
+            # 中文书的段首缩进：比栏内左边界缩进两个字以上，就是新段落。
+            indented = item["x0"] > left_edge + typical * 1.2
+            if toc_level or heading:
+                if buffer:
+                    blocks.append({"kind": "para", "text": _paragraph_text(buffer)})
+                    buffer = []
+                blocks.append({"kind": "heading", "level": toc_level or 2, "text": text})
+            else:
+                if buffer and (gap > typical * 1.1 or indented):
+                    blocks.append({"kind": "para", "text": _paragraph_text(buffer)})
+                    buffer = []
+                buffer.append(text)
+            last_bottom = item["y1"]
+        if buffer:
+            blocks.append({"kind": "para", "text": _paragraph_text(buffer)})
+    return blocks
+
+
+# ---------------------------------------------------------------- 主体
+
+
+class Pdf:
+    def __init__(self, path: str | Path, work: str | Path | None = None) -> None:
+        import pypdfium2 as pdfium
+
+        self.path = Path(path)
+        self.work = Path(work) if work else self.path.parent / (
+            self.path.stem + ".aleai-pdf"
+        )
+        self.work.mkdir(parents=True, exist_ok=True)
+        self._images_dir = self.work / "images"
+        self._cache_dir = self.work / "cache"
+
+        started = _now()
+        self._doc = pdfium.PdfDocument(self.path)
+        self.open_ms = int((_now() - started) * 1000)
+        self.total = len(self._doc)
+        self.digest = _sha1_file(self.path)
+
+        started = _now()
+        self.toc = self._read_toc()
+        self.toc_ms = int((_now() - started) * 1000)
+        self.labels = self._read_labels()
+        self._kind_cache: dict[int, str] = {}
+
+    # -- 元数据 -----------------------------------------------------------
+
+    def _read_toc(self) -> list[dict]:
+        out: list[dict] = []
+        try:
+            for bookmark in self._doc.get_toc(max_depth=4):
+                try:
+                    title = (bookmark.get_title() or "").strip()
+                except Exception:  # noqa: BLE001
+                    title = ""
+                page = None
+                try:
+                    dest = bookmark.get_dest()
+                    if dest is not None:
+                        page = dest.get_index()
+                except Exception:  # noqa: BLE001
+                    page = None
+                if not title or page is None:
+                    continue
+                out.append({"level": int(bookmark.level), "title": title, "page": int(page) + 1})
+        except Exception:  # noqa: BLE001
+            return []
+        return out
+
+    def _toc_heads(self, index: int) -> list[dict]:
+        """这一页上、书签里登记过的标题（页码从 0 起）。"""
+        page = index + 1
+        out: list[dict] = []
+        for entry in self.toc:
+            if entry["page"] != page:
+                continue
+            norm = _normalize(entry["title"])
+            if len(norm) < 3:
+                continue
+            out.append(
+                {
+                    "title": entry["title"],
+                    "norm": norm,
+                    "level": max(1, min(6, int(entry["level"]) + 1)),
+                }
+            )
+        return out
+
+    def _read_labels(self) -> dict[int, str]:
+        out: dict[int, str] = {}
+        try:
+            for index in range(min(self.total, 40)):
+                label = ""
+                try:
+                    label = str(self._doc.get_page_label(index) or "").strip()
+                except Exception:  # noqa: BLE001
+                    label = ""
+                if label:
+                    out[index + 1] = label
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def meta(self) -> dict:
+        return {
+            "ok": True,
+            "file": str(self.path),
+            "name": self.path.name,
+            "total": self.total,
+            "digest": self.digest[:16],
+            "open_ms": self.open_ms,
+            "toc_ms": self.toc_ms,
+            "toc": self.toc,
+            "labels": self.labels,
+        }
+
+    def kind(self, index: int) -> str:
+        """文字页还是扫描页——只看这一页，不猜全本。"""
+        if index in self._kind_cache:
+            return self._kind_cache[index]
+        page = self._doc[index]
+        try:
+            textpage = page.get_textpage()
+            try:
+                chars = textpage.count_chars()
+            finally:
+                textpage.close()
+        finally:
+            page.close()
+        value = "text" if chars >= MIN_TEXT_CHARS else "scan"
+        self._kind_cache[index] = value
+        return value
+
+    # -- 单页 -------------------------------------------------------------
+
+    def render(self, index: int, width: int = 0) -> bytes:
+        """把第 index 页（0 起）渲成 PNG。宽度按像素算，默认按页宽铺满。"""
+        import pypdfium2 as pdfium
+
+        page = self._doc[index]
+        try:
+            page_width = float(page.get_width()) or 1.0
+            target = max(420, min(MAX_RENDER_WIDTH, width or MAX_RENDER_WIDTH))
+            scale = target / page_width
+            image = _render_pil(page, scale)
+        finally:
+            page.close()
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=False, compress_level=6)
+        return buffer.getvalue()
+
+    def page(self, index: int, width: int = 0, force: str = "") -> dict:
+        """第 index 页（0 起）的 Markdown。结果按 (文件, 页, 版本) 缓存。"""
+        index = max(0, min(self.total - 1, int(index)))
+        kind = force or self.kind(index)
+        cached = self._cache_get(index, kind)
+        if cached is not None:
+            return {**cached, "cached": True}
+
+        started = _now()
+        heads = self._toc_heads(index)
+        blocks: list[dict] = []
+        images = 0
+        if kind == "text":
+            blocks, images = self._text_blocks(index, heads)
+            if not blocks:
+                kind = "scan"
+        if kind == "scan":
+            blocks = self._scan_blocks(index, heads, len(self.toc) >= 5)
+        markdown = _blocks_to_markdown(blocks)
+        if not markdown.strip():
+            markdown = "*这一页没有可提取的内容。*"
+        payload = {
+            "ok": True,
+            "page": index + 1,
+            "total": self.total,
+            "kind": kind,
+            "label": self.labels.get(index + 1, ""),
+            "markdown": markdown,
+            "images": images,
+            "ms": int((_now() - started) * 1000),
+        }
+        self._cache_put(index, kind, payload)
+        return {**payload, "cached": False}
+
+    def _text_blocks(self, index: int, heads: list[dict] | None = None) -> tuple[list[dict], int]:
+        heads = heads or []
+        page = self._doc[index]
+        try:
+            width = float(page.get_width())
+            height = float(page.get_height())
+            # 先把位图区域量出来：落在图里的文字是图里的标签（“杂，因为当它分支时它”
+            # 这种），按 y 排进去会把正文切得七零八落，必须先摘掉。
+            images, regions = self._page_images(page, index, width, height)
+            textpage = page.get_textpage()
+            try:
+                chars = _chars_of(textpage)
+            finally:
+                textpage.close()
+            chars = _drop_inside(chars, regions)
+            chars, side_labels = _drop_side_labels(chars, width)
+            lines = [line for line in _lines_of(chars) if not _is_furniture(line, height)]
+            body = _body_size(lines)
+            sizes = sorted({round(line["s"], 1) for line in lines if line["s"] >= body * 1.18}, reverse=True)
+            scale_factors = [round(size / body, 2) for size in sizes[:3]]
+        finally:
+            page.close()
+
+        if not lines:
+            return [], 0
+
+        # 整页都是“大字”的页面（编码表、示意图、引文页）里，字号不能当标题用：
+        # 那种页面按字号判会造出十几个假标题，读屏按 H 跳就全是碎片。
+        candidates = [ln for ln in lines if _heading_level(ln, body, scale_factors)]
+        headings_trusted = len(candidates) <= max(4, int(len(lines) * 0.2))
+
+        blocks: list[dict] = []
+        for column in _columns(lines, width):
+            index_line = 0
+            while index_line < len(column):
+                line = column[index_line]
+                # 书签登记过的标题优先：层级是作者标的，比猜字号可靠。
+                toc_level = _match_toc(line["text"], heads)
+                level = toc_level or (_heading_level(line, body, scale_factors) if headings_trusted else 0)
+                if level:
+                    blocks.append({"kind": "heading", "level": level, "text": line["text"]})
+                    index_line += 1
+                    continue
+                if CAPTION.match(line["text"]):
+                    # 题注常常连占好几行，字号比正文小一档：一起收进这一段，
+                    # 读屏念到“图 1.5”就知道要停了。
+                    caption = [line["text"]]
+                    cursor = index_line + 1
+                    while cursor < len(column):
+                        nxt = column[cursor]
+                        smaller = nxt["s"] <= body * 0.95
+                        close = (line["y0"] - nxt["y1"]) < max(2.0, line["s"] * 0.8)
+                        if not smaller or not close or (
+                            headings_trusted and _heading_level(nxt, body, scale_factors)
+                        ):
+                            break
+                        caption.append(nxt["text"])
+                        line = nxt
+                        cursor += 1
+                    blocks.append({"kind": "note", "text": _paragraph_text(caption)})
+                    index_line = cursor
+                    continue
+                # 表格：往回最多 8 行找连续的“多断口”行
+                table = None
+                run = []
+                probe = index_line
+                while probe < len(column) and probe - index_line < 12:
+                    candidate = column[probe]
+                    if headings_trusted and _heading_level(candidate, body, scale_factors):
+                        break
+                    run.append(candidate)
+                    probe += 1
+                    if len(run) >= 2:
+                        rows = _table_rows(run)
+                        if rows and len(rows) >= 3:
+                            table = rows
+                if table:
+                    blocks.append({"kind": "table", "rows": table})
+                    index_line += len(table)
+                    continue
+                # 段落：同栏、字号相近、行距正常的连续行
+                paragraph = [line["text"]]
+                cursor = index_line + 1
+                while cursor < len(column):
+                    nxt = column[cursor]
+                    gap = line["y0"] - nxt["y1"]
+                    same_size = abs(nxt["s"] - line["s"]) <= max(0.8, line["s"] * 0.16)
+                    if headings_trusted and _heading_level(nxt, body, scale_factors):
+                        break
+                    if not same_size or gap > line["s"] * 0.9 or gap < -line["s"] * 0.5:
+                        break
+                    paragraph.append(nxt["text"])
+                    line = nxt
+                    cursor += 1
+                blocks.append({"kind": "para", "text": _paragraph_text(paragraph)})
+                index_line = cursor
+
+        for image in images:
+            blocks.append(image)
+        if side_labels:
+            blocks.append(
+                {"kind": "note", "text": f"（本页有 {side_labels} 处图内小字没有转写）"}
+            )
+        return blocks, len(images)
+
+    def _page_images(
+        self, page, index: int, width: float, height: float
+    ) -> tuple[list[dict], list[tuple[float, float, float, float]]]:
+        """把页内的位图对象取出来存盘。整页扫描图不当插图。
+
+        返回 (要插入 Markdown 的插图块, 所有位图的矩形)。矩形给调用方用来
+        把“图里的文字”从正文里摘掉。
+        """
+        import pypdfium2 as pdfium
+
+        out: list[dict] = []
+        regions: list[tuple[float, float, float, float]] = []
+        page_area = max(1.0, width * height)
+        count = 0
+        try:
+            objects = list(page.get_objects(filter=(pdfium.raw.FPDF_PAGEOBJ_IMAGE,), max_depth=2))
+        except Exception:  # noqa: BLE001
+            return [], []
+        for obj in objects:
+            try:
+                left, bottom, right, top = obj.get_bounds()
+            except Exception:  # noqa: BLE001
+                continue
+            if right <= left or top <= bottom:
+                continue
+            region = (left, bottom, right, top)
+            regions.append(region)
+            area = max(0.0, (right - left) * (top - bottom))
+            if area / page_area >= FULL_PAGE_AREA:
+                continue
+            if area / page_area < IMAGE_MIN_AREA:
+                continue
+            count += 1
+            try:
+                data, suffix = self._image_bytes(obj)
+            except Exception:  # noqa: BLE001
+                continue
+            if not data:
+                continue
+            name = f"p{index + 1:04d}-{count}" + (suffix or ".png")
+            self._images_dir.mkdir(parents=True, exist_ok=True)
+            (self._images_dir / name).write_bytes(data)
+            out.append({"kind": "image", "src": f"images/{name}", "alt": f"第 {index + 1} 页的插图 {count}"})
+        return out, regions
+
+    @staticmethod
+    def _image_bytes(obj) -> tuple[bytes, str]:
+        try:
+            raw = obj.get_data()
+            if raw[:3] == b"\xff\xd8\xff":
+                return raw, ".jpg"
+            if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                return raw, ".png"
+        except Exception:  # noqa: BLE001
+            pass
+        bitmap = obj.get_bitmap()
+        try:
+            image = bitmap.to_pil()
+        finally:
+            try:
+                bitmap.close()
+            except Exception:  # noqa: BLE001
+                pass
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="PNG")
+        return buffer.getvalue(), ".png"
+
+    def _scan_blocks(
+        self, index: int, heads: list[dict] | None = None, toc_authoritative: bool = False
+    ) -> list[dict]:
+        page = self._doc[index]
+        try:
+            page_width = float(page.get_width())
+            scale = min(RENDER_DPI / 72.0, MAX_RENDER_WIDTH / max(page_width, 1.0))
+            image = _render_pil(page, scale).convert("RGB")
+        finally:
+            page.close()
+        return _ocr_blocks(image, page_width, heads, toc_authoritative)
+
+    # -- 缓存 -------------------------------------------------------------
+
+    def _cache_path(self, index: int, kind: str) -> Path:
+        folder = self._cache_dir / self.digest[:16]
+        folder.mkdir(parents=True, exist_ok=True)
+        # 缓存文件名里带本文件的摘要：改了取词规则，旧结果自动作废。
+        # 靠人工记得加 CACHE_VERSION 迟早会忘，那就会出现“改了代码没生效”。
+        return folder / f"{index + 1:05d}-{kind}-{CODE_STAMP}.json"
+
+    def _cache_get(self, index: int, kind: str) -> dict | None:
+        path = self._cache_path(index, kind)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if data.get("v") != CACHE_VERSION:
+            return None
+        return data
+
+    def _cache_put(self, index: int, kind: str, payload: dict) -> None:
+        path = self._cache_path(index, kind)
+        try:
+            path.write_text(
+                json.dumps({**payload, "v": CACHE_VERSION}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        try:
+            self._doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def main() -> None:
+    """命令行自检：pdfdoc.py <文件> [页码...]"""
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 2:
+        print("用法: pdfdoc.py <pdf> [页码 1 起]")
+        return
+    book = Pdf(sys.argv[1])
+    meta = book.meta()
+    print(
+        f"{meta['name']}: {meta['total']} 页, 打开 {meta['open_ms']}ms, "
+        f"书签 {len(meta['toc'])} 条 ({meta['toc_ms']}ms), digest {meta['digest']}"
+    )
+    for entry in meta["toc"][:8]:
+        print(f"   L{entry['level']} {entry['title']} -> {entry['page']}")
+    pages = [int(value) for value in sys.argv[2:]] or [1]
+    for number in pages:
+        started = _now()
+        result = book.page(number - 1)
+        elapsed = int((_now() - started) * 1000)
+        print(f"\n--- 第 {number} 页 [{result['kind']}] {elapsed}ms 缓存={result['cached']} ---")
+        print(result["markdown"][:1200])
+    book.close()
+
+
+if __name__ == "__main__":
+    main()
+

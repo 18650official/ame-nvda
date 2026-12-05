@@ -17,3 +17,7 @@ Pillow
 # Office 文档转 Markdown（stt/docmd.py）。
 # firecrawl-anydoc 是 Rust 写的预编译 wheel，不依赖系统里的 Office。
 firecrawl-anydoc
+
+# PDF：pdfium 光栅化 + 取文字/书签/图片（stt/pdfdoc.py、stt/pdfworker.py）。
+# pypdfium2 是 Apache-2.0/BSD 的预编译包，自带 pdfium.dll，纯 CPU，不需要显卡。
+pypdfium2

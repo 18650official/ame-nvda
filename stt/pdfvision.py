@@ -109,8 +109,14 @@ def band_ranges() -> list[tuple[float, float]]:
     ]
 
 
-def render_bands(page, width: int = BAND_WIDTH) -> list[tuple[str, bytes]]:
-    """把一页渲成三段 PNG（不压缩到有损格式），返回 [(标签后缀, PNG 字节)]。"""
+def render_bands(page, width: int = BAND_WIDTH):
+    """把一页渲成三段 PNG（不压缩到有损格式）。
+
+    返回 (bands, page_image, offsets)：
+      bands     [(名字, PNG 字节, 该段在“段坐标”里的上边界)]
+      page_image 整页 PIL 图（300dpi）——裁图时从它上面裁，这样扩边不会撞到段边界
+      offsets   {名字: 段上边界（以 1280 宽的段坐标计）}
+    """
     bitmap = page.render(scale=300 / 72.0)  # 先按 300dpi 渲，再从里面裁
     try:
         full = bitmap.to_pil().convert("RGB")
@@ -120,19 +126,20 @@ def render_bands(page, width: int = BAND_WIDTH) -> list[tuple[str, bytes]]:
             bitmap.close()
         except Exception:  # noqa: BLE001
             pass
-    # 统一裁到“去页边”的内容区，左右各留 2%，避免把页码和书眉带进来
-    out: list[tuple[str, bytes]] = []
     width_px, height_px = full.size
+    ratio = width / max(1, width_px)
+    bands: list[tuple[str, bytes]] = []
+    offsets: dict[str, int] = {}
     for name, (top_ratio, bottom_ratio) in zip("abc", band_ranges()):
         top = int(height_px * top_ratio)
         bottom = int(height_px * bottom_ratio)
         crop = full.crop((0, top, width_px, bottom))
-        scale = width / max(1, crop.size[0])
-        resized = crop.resize((width, max(1, int(crop.size[1] * scale))))
+        resized = crop.resize((width, max(1, int(crop.size[1] * ratio))))
         buffer = io.BytesIO()
         resized.save(buffer, format="PNG", optimize=False, compress_level=6)
-        out.append((name, buffer.getvalue()))
-    return out
+        bands.append((name, buffer.getvalue()))
+        offsets[name] = int(top * ratio)
+    return bands, full, offsets
 
 
 class FigureManager:
@@ -157,6 +164,7 @@ class FigureManager:
         min_side: int = 120,
         max_area: float = 0.55,
         max_total: float = 0.75,
+        margin: float = 0.10,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.images_dir = self.work_dir / "images"
@@ -164,13 +172,145 @@ class FigureManager:
         self.min_side = min_side
         self.max_area = max_area
         self.max_total = max_total
+        # 模型给的框通常比图本身小一圈（它只框“看得清的内容”），每一侧至少放 10%。
+        self.margin = margin
+
+    def _crop_from_page(self, page_image, offsets, digest, box, band_width: int):
+        """把“段坐标”换成“整页坐标”再从整页上裁；没有整页图就返回 None。"""
+        if page_image is None or not offsets:
+            return None
+        offset = offsets.get(digest)
+        if offset is None:
+            return None
+        try:
+            scale = page_image.width / max(1, band_width)
+            x0, y0, x1, y1 = box
+            page_box = (
+                int(x0 * scale),
+                int((y0 + offset) * scale),
+                int(x1 * scale),
+                int((y1 + offset) * scale),
+            )
+            width, height = page_image.size
+            page_box = (
+                max(0, min(width, page_box[0])),
+                max(0, min(height, page_box[1])),
+                max(0, min(width, page_box[2])),
+                max(0, min(height, page_box[3])),
+            )
+            if page_box[2] - page_box[0] < 8 or page_box[3] - page_box[1] < 8:
+                return None
+            return page_image.crop(page_box).convert("RGB")
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _snap_to_whitespace(
+        self, page_image, box, *, max_grow: float = 0.30, sides: str = "top"
+    ):
+        """把框往外扩到最近的空白行为止（默认只补上边）。
+
+        模型框“看得清的内容”时经常从图形内部开始，10% 的边不一定够——
+        这一页的圆就被切掉了顶。真正的上边界是排版里的空白行，所以往上吸到
+        第一条空白；下边不吸（下面紧跟着正文，吸下去会把整段话吞进来），
+        左右也不吸（图文并排时左右就是正文）。
+        """
+        import numpy as np
+
+        try:
+            mask = np.asarray(page_image.convert("L")) < 200
+        except Exception:  # noqa: BLE001
+            return box
+        height, width = mask.shape
+        x0, y0, x1, y1 = [int(value) for value in box]
+        grow_y = int((y1 - y0) * max_grow)
+
+        def blank_rows(top: int, bottom: int) -> np.ndarray:
+            top = max(0, top)
+            bottom = min(height, bottom)
+            if bottom <= top:
+                return np.zeros(0)
+            band = mask[top:bottom, max(0, x0) : min(width, x1)]
+            return band.mean(axis=1) if band.size else np.zeros(0)
+
+        ink = 0.008      # 一行里墨迹少于 0.8% 才算空白
+        gap = 5          # 连续几行空白才算“离开这张图”
+        new_left, new_top, new_right, new_bottom = x0, y0, x1, y1
+
+        if "top" in sides:
+            rows = blank_rows(y0 - grow_y, y0)
+            count = 0
+            for index in range(len(rows) - 1, -1, -1):
+                if rows[index] <= ink:
+                    count += 1
+                    if count >= gap:
+                        new_top = y0 - grow_y + index
+                        break
+                else:
+                    count = 0
+                    new_top = y0 - grow_y + index + 1
+
+        if "bottom" in sides:
+            rows = blank_rows(y1, y1 + grow_y)
+            count = 0
+            for index in range(len(rows)):
+                if rows[index] <= ink:
+                    count += 1
+                    if count >= gap:
+                        new_bottom = y1 + index - count + 1
+                        break
+                else:
+                    count = 0
+                    new_bottom = y1 + index + 1
+
+        return (
+            max(0, min(width, new_left)),
+            max(0, min(height, new_top)),
+            max(0, min(width, new_right)),
+            max(0, min(height, new_bottom)),
+        )
+
+    def _bottom_to_first_blank(self, page_image, box, *, reach: float = 0.10):
+        """下边加不加边，取决于下面那块是不是空白。
+
+        图下面通常紧跟图注和正文；如果扩出去的范围里大部分是字，就不扩——
+        否则同一段话会在图里和正文里各念一遍。确实是空白就扩，白得有用。
+        """
+        import numpy as np
+
+        try:
+            mask = np.asarray(page_image.convert("L")) < 200
+        except Exception:  # noqa: BLE001
+            return box
+        height, width = mask.shape
+        x0, y0, x1, y1 = [int(value) for value in box]
+        limit = min(height, y1 + int((y1 - y0) * reach))
+        if limit <= y1 + 4:
+            return box
+        band = mask[y1:limit, max(0, x0) : min(width, x1)]
+        if not band.size:
+            return box
+        rows = band.mean(axis=1)
+        blank_ratio = float((rows <= 0.005).mean())
+        return (x0, y0, x1, limit) if blank_ratio >= 0.7 else (x0, y0, x1, y1)
 
     def _image_path(self, page: int, index: int) -> Path:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         return self.images_dir / f"fig-p{page:04d}-{index}.png"
 
-    def apply(self, markdown: str, uploads: dict[str, bytes], page: int) -> dict[str, Any]:
-        """把 markdown 里的 shot 标记换成真实图片路径。返回统计信息。"""
+    def apply(
+        self,
+        markdown: str,
+        uploads: dict[str, bytes],
+        page: int,
+        page_image=None,
+        offsets: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """把 markdown 里的 shot 标记换成真实图片路径。返回统计信息。
+
+        有整页图（page_image）时，从整页上裁：模型给的坐标是“段坐标”，
+        加上该段的纵向偏移换算到整页，再按 margin 往外扩——这样即使图正好压在
+        两段的接缝上，扩出来的那圈也不会被段边界截断。
+        """
         import io as _io
 
         from PIL import Image
@@ -180,6 +320,7 @@ class FigureManager:
         dropped: list[str] = []
         total_area = 0.0
         counter = 0
+        offsets = offsets or {}
 
         def replace(match: re.Match) -> str:
             nonlocal counter, total_area
@@ -198,11 +339,17 @@ class FigureManager:
                 with Image.open(_io.BytesIO(raw)) as image:
                     image = image.convert("RGB")
                     width, height = image.size
-                    # 模型给的框常常贴得太紧（图边缘的节点被切掉），四周放 2% 余量再夹回图内。
-                    pad_x = max(6, int((x1 - x0) * 0.02))
-                    pad_y = max(6, int((y1 - y0) * 0.02))
+                    # 模型给的框通常只框住“看得清的内容”：左右各放 10% 的边，
+                    # 上面也放 10% 再按空白行吸（补回被切掉的图形顶部）。
+                    # 下面**不放边**——图注和正文紧跟着，放边会把整段话吞进来。
+                    pad_x = max(10, int((x1 - x0) * self.margin))
+                    pad_top = max(10, int((y1 - y0) * self.margin))
+                    if y0 <= max(4, height * 0.02):
+                        # 框贴着段上边界：图被切在这条缝上，多探半个框。
+                        pad_top = max(pad_top, int((y1 - y0) * 0.5))
                     x0, x1 = sorted((max(0, x0 - pad_x), min(width, x1 + pad_x)))
-                    y0, y1 = sorted((max(0, y0 - pad_y), min(height, y1 + pad_y)))
+                    y0 = max(0, y0 - pad_top)
+                    y1 = min(height, y1)
                     if x1 - x0 < self.min_side or y1 - y0 < self.min_side:
                         dropped.append("坐标框太小")
                         return caption and f"*（插图 {caption} 没有截取：框太小）*" or ""
@@ -214,7 +361,32 @@ class FigureManager:
                         dropped.append("整页截图面积超限")
                         return caption and f"*（插图 {caption} 没有截取：这一页图太多）*" or ""
                     counter += 1
-                    crop = image.crop((x0, y0, x1, y1))
+                    # 优先从整页图上裁：段边界之外的内容还在，扩边不会被截断。
+                    crop = self._crop_from_page(
+                        page_image, offsets, digest, (x0, y0, x1, y1), width
+                    )
+                    if crop is None:
+                        crop = image.crop((x0, y0, x1, y1))
+                    elif page_image is not None and offsets:
+                        # 上面按空白行吸一次（补回被模型漏掉的图形顶部），
+                        # 下面只扩到第一条空白（别把图注下面的正文吞进来）。
+                        scale = page_image.width / max(1, width)
+                        offset = offsets.get(digest, 0)
+                        page_box = (
+                            int(x0 * scale),
+                            int((y0 + offset) * scale),
+                            int(x1 * scale),
+                            int((y1 + offset) * scale),
+                        )
+                        snapped = self._snap_to_whitespace(page_image, page_box, sides="top")
+                        snapped = self._bottom_to_first_blank(page_image, snapped)
+                        try:
+                            candidate = page_image.crop(snapped).convert("RGB")
+                            # 吸附不能把半页正文都吞进来
+                            if candidate.width * candidate.height <= (x1 - x0) * (y1 - y0) * scale * scale * 4:
+                                crop = candidate
+                        except Exception:  # noqa: BLE001
+                            pass
                     target = self._image_path(page, counter)
                     crop.save(target, format="PNG", optimize=True)
                     # 白底黑线的图在深色窗口里是一块刺眼的白。这里顺手存一份反色版，

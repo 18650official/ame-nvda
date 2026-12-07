@@ -1420,8 +1420,10 @@ class Pdf:
         import pdfvision
 
         page = self._doc[index]
+        page_image = None
+        offsets: dict[str, int] = {}
         try:
-            bands = pdfvision.render_bands(page, width=self.band_width)
+            bands, page_image, offsets = pdfvision.render_bands(page, width=self.band_width)
         finally:
             page.close()
         # 文字版：把这一页的文字层一起发过去当参考。扫描版没有文字层，传空串。
@@ -1441,7 +1443,18 @@ class Pdf:
         dropped: list[str] = []
         try:
             manager = pdfvision.FigureManager(self.work, max_per_page=3)
-            applied = manager.apply(markdown, result.get("uploads") or {}, index + 1)
+            # 段名 → 哈希，好把模型给的哈希换回它在整页上的纵向偏移
+            name_of = result.get("labels") or {}
+            digest_offsets = {
+                digest: offsets.get(name, 0) for digest, name in name_of.items()
+            }
+            applied = manager.apply(
+                markdown,
+                result.get("uploads") or {},
+                index + 1,
+                page_image=page_image,
+                offsets=digest_offsets,
+            )
             markdown = applied["markdown"]
             figures = int(applied["count"])
             dropped = applied["dropped"]

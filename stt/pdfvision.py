@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
@@ -26,7 +27,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-VISION_PROMPT_VERSION = 1
+VISION_PROMPT_VERSION = 2
 BAND_WIDTH = 1280
 BAND_RATIO = 0.40
 BAND_OVERLAP = 0.10
@@ -42,13 +43,35 @@ SYSTEM = (
 INSTRUCTIONS = (
     "下面是同一页（第 {page} 页）从上到下切成的 {count} 段图，"
     "每段占页面高度的 40%，相邻两段有 10% 重叠。按顺序是：{labels}。\n"
+    "每段图后面都写了它自己的哈希，插图标记里要用这个哈希。\n"
     "请把这一页转写成 Markdown：\n"
     "1. 行内公式用 $...$，独立成行的公式用 $$...$$，上下标用 _{{}}/^{{}}，"
     "希腊字母用 \\phi、\\Phi 这类命令；中文正文不要放进公式里。\n"
     "2. 重叠的行只写一次；段与段接缝处的半行，按上下文补全成完整的一行。\n"
     "3. 图里的箭头编号、节点名不要单独成段；公式里用得到的可以保留。\n"
-    "4. 不要写“这是第 X 页”、不要解释、不要总结，只输出这一页的 Markdown。"
+    "4. 不要写“这是第 X 页”、不要解释、不要总结，只输出这一页的 Markdown。\n"
+    "{figure_rules}"
 )
+
+FIGURE_RULES = (
+    "\n插图规则（不符合就宁可留空）：\n"
+    "如果这一页有**无法用 Markdown 或 TeX 表达**的图——函数曲线、几何图、电路图、"
+    "数据结构示意图、位域/编码表、统计图——并且它在你收到的某一段图里完整可见，"
+    "就在正文里它本来该在的位置插入一行：\n"
+    "    ![图号或一句说明](shot:<那一段图的哈希>:<左>,<上>,<右>,<下>)\n"
+    "坐标是**那一段图内部的像素坐标**（左上角是 0,0），要把整张图连边框框进去，"
+    "不要只截一半，也不要把正文框进去。\n"
+    "只在下面情况截：理工科教材的图、解释性示意图、原书标了图号（如图 7.1.1）"
+    "或图注的图或表。**漫画、照片、装饰性插图、整页扫描图一概不要截**，"
+    "英语课本里那种配图也不要截。同一页最多 {max_figures} 张；拿不准就不截。"
+)
+
+
+def shot_pattern() -> "re.Pattern[str]":
+    return re.compile(
+        r"!\[([^\]\n]{0,120})\]\(\s*shot:([0-9a-fA-F]{6,16})\s*:"
+        r"\s*(\d{1,5})\s*,\s*(\d{1,5})\s*,\s*(\d{1,5})\s*,\s*(\d{1,5})\s*\)"
+    )
 
 
 def _config_path() -> Path:
@@ -109,13 +132,117 @@ def render_bands(page, width: int = BAND_WIDTH) -> list[tuple[str, bytes]]:
     return out
 
 
+class FigureManager:
+    """插图坐标管理器：把模型给的 (哈希, 坐标) 换成一张真的本地图片。
+
+    模型只“指位置”，不产图：它说“这张图里 120,340 到 880,620 是图 7.1.1”，
+    我们从当初上传的那份字节里裁出来存盘，再把 Markdown 里的标记改成
+    `![图 7.1.1](images/fig-p0209-1.png)`。
+
+    约束（防止漫画书被截成几百张图）：
+      * 一页最多 max_per_page 张；
+      * 每张至少 min_side 像素宽高，面积不超过该段图的 max_area 比例；
+      * 所有截图加起来不超过整页 max_total 比例；
+      * 只有带图号/图注的说明文字才给替代文本，其余用“插图”。
+    """
+
+    def __init__(
+        self,
+        work_dir: Path,
+        *,
+        max_per_page: int = 3,
+        min_side: int = 120,
+        max_area: float = 0.55,
+        max_total: float = 0.75,
+    ) -> None:
+        self.work_dir = Path(work_dir)
+        self.images_dir = self.work_dir / "images"
+        self.max_per_page = max_per_page
+        self.min_side = min_side
+        self.max_area = max_area
+        self.max_total = max_total
+
+    def _image_path(self, page: int, index: int) -> Path:
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        return self.images_dir / f"fig-p{page:04d}-{index}.png"
+
+    def apply(self, markdown: str, uploads: dict[str, bytes], page: int) -> dict[str, Any]:
+        """把 markdown 里的 shot 标记换成真实图片路径。返回统计信息。"""
+        import io as _io
+
+        from PIL import Image
+
+        pattern = shot_pattern()
+        kept: list[dict[str, Any]] = []
+        dropped: list[str] = []
+        total_area = 0.0
+        counter = 0
+
+        def replace(match: re.Match) -> str:
+            nonlocal counter, total_area
+            caption = (match.group(1) or "").strip()
+            digest = match.group(2).lower()
+            box = tuple(int(match.group(index)) for index in range(3, 7))
+            raw = uploads.get(digest) or uploads.get(digest[:8])
+            if raw is None:
+                dropped.append(f"哈希 {digest} 不在本次上传的图里")
+                return caption and f"*（插图没有取到：{caption}）*" or "*（插图没有取到）*"
+            if len(kept) >= self.max_per_page:
+                dropped.append("超过每页张数上限")
+                return caption and f"*（插图 {caption} 没有截取：这一页图太多）*" or ""
+            x0, y0, x1, y1 = box
+            try:
+                with Image.open(_io.BytesIO(raw)) as image:
+                    image = image.convert("RGB")
+                    width, height = image.size
+                    # 模型给的框常常贴得太紧（图边缘的节点被切掉），四周放 2% 余量再夹回图内。
+                    pad_x = max(6, int((x1 - x0) * 0.02))
+                    pad_y = max(6, int((y1 - y0) * 0.02))
+                    x0, x1 = sorted((max(0, x0 - pad_x), min(width, x1 + pad_x)))
+                    y0, y1 = sorted((max(0, y0 - pad_y), min(height, y1 + pad_y)))
+                    if x1 - x0 < self.min_side or y1 - y0 < self.min_side:
+                        dropped.append("坐标框太小")
+                        return caption and f"*（插图 {caption} 没有截取：框太小）*" or ""
+                    area_ratio = (x1 - x0) * (y1 - y0) / max(1, width * height)
+                    if area_ratio > self.max_area:
+                        dropped.append("坐标框太大，像整页或正文")
+                        return caption and f"*（插图 {caption} 没有截取：框太大）*" or ""
+                    if total_area + area_ratio > self.max_total:
+                        dropped.append("整页截图面积超限")
+                        return caption and f"*（插图 {caption} 没有截取：这一页图太多）*" or ""
+                    counter += 1
+                    crop = image.crop((x0, y0, x1, y1))
+                    target = self._image_path(page, counter)
+                    crop.save(target, format="PNG", optimize=True)
+                    total_area += area_ratio
+                    kept.append(
+                        {
+                            "path": str(target),
+                            "src": f"images/{target.name}",
+                            "box": [x0, y0, x1, y1],
+                            "band": digest,
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                dropped.append(f"裁图失败：{exc}")
+                return caption and f"*（插图 {caption} 没有截取）*" or ""
+            label = caption or f"第 {page} 页的插图"
+            return f"![{label}](images/{target.name})"
+
+        result = pattern.sub(replace, markdown)
+        return {
+            "markdown": result,
+            "figures": kept,
+            "dropped": dropped,
+            "count": len(kept),
+        }
+
+
 def normalize_math(text: str) -> str:
     """模型常回 \\(...\\) / \\[...\\]，窗口里的定界符是 $ / $$，统一一下。"""
     out = text.replace("\\[", "$$").replace("\\]", "$$")
     out = out.replace("\\(", "$").replace("\\)", "$")
     out = re.sub(r"\${3,}", "$$", out)
-    # 行内公式两边多余的空格收掉，读屏不会念出一串空格
-    out = re.sub(r"\$\s+([^$]*?)\s+\$", r"$\1$", out)
     return out.strip()
 
 
@@ -157,19 +284,29 @@ class VisionSession:
             return json.loads(response.read().decode("utf-8"))
 
     def page_markdown(
-        self, page_number: int, bands: list[tuple[str, bytes]], total: int = 0
+        self,
+        page_number: int,
+        bands: list[tuple[str, bytes]],
+        total: int = 0,
+        max_figures: int = 3,
     ) -> dict[str, Any]:
         if not self.available:
             raise RuntimeError("没有配置视觉模型（config.json 的 api.api_key / api.vision_model）")
+        digests = {name: hashlib.sha1(data).hexdigest()[:8] for name, data in bands}
         labels = "、".join(f"（P{page_number}.{name}）" for name, _ in bands)
         parts: list[dict[str, Any]] = [
             {
                 "type": "text",
-                "text": INSTRUCTIONS.format(page=page_number, count=len(bands), labels=labels),
+                "text": INSTRUCTIONS.format(
+                    page=page_number,
+                    count=len(bands),
+                    labels=labels,
+                    figure_rules=FIGURE_RULES.format(max_figures=max_figures),
+                ),
             }
         ]
         for name, data in bands:
-            parts.append({"type": "text", "text": f"（P{page_number}.{name}）"})
+            parts.append({"type": "text", "text": f"（P{page_number}.{name}，哈希 {digests[name]}）"})
             parts.append(
                 {
                     "type": "image_url",
@@ -195,7 +332,15 @@ class VisionSession:
                 "模型没有返回内容（finish_reason=%s）" % choice.get("finish_reason")
             )
         self.history.append(f"（第 {page_number} 页的转写，供后文术语参考）\n{text[:1200]}")
-        return {"markdown": text, "ms": elapsed, "usage": usage, "page": page_number}
+        return {
+            "markdown": text,
+            "ms": elapsed,
+            "usage": usage,
+            "page": page_number,
+            # 这一段图的“上传记录”：哈希 → 原图字节。插图标记就按这个找图。
+            "uploads": {digests[name]: data for name, data in bands},
+            "labels": {digests[name]: name for name, data in bands},
+        }
 
 
 def probe(image_path: str) -> None:
@@ -217,3 +362,4 @@ if __name__ == "__main__":
     import sys
 
     probe(sys.argv[1] if len(sys.argv) > 1 else r"D:\Dev\Rust\ALE\_probe\math-bands\p0209-b-1280.png")
+

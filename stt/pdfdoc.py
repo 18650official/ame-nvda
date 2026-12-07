@@ -1360,7 +1360,9 @@ class Pdf:
             "kind": "vision",
             "label": self.labels.get(index + 1, ""),
             "markdown": data["markdown"],
-            "images": 0,
+            "images": int(data.get("figures") or 0),
+            "figures": int(data.get("figures") or 0),
+            "figures_dropped": data.get("figures_dropped") or [],
             "math": {"formulas": data["markdown"].count("$$") // 2, "spans": data["markdown"].count("$") // 2},
             "vision": {"cached": True, "ms": data.get("ms"), "usage": data.get("usage")},
             "ms": 0,
@@ -1368,7 +1370,7 @@ class Pdf:
         }
 
     def _vision_page(self, index: int) -> dict:
-        """渲三段 → 交给会话 → 存下来。这一页以后都用这份。"""
+        """渲三段 → 交给会话 → 把插图标记换成真图片 → 存下来。"""
         import pdfvision
 
         page = self._doc[index]
@@ -1379,6 +1381,17 @@ class Pdf:
         session = self._vision()
         result = session.page_markdown(index + 1, bands, total=self.total)
         markdown = result["markdown"]
+        # 插图坐标管理器：模型只给“哪张图、哪块坐标”，图由我们从上传的那份里裁。
+        figures = 0
+        dropped: list[str] = []
+        try:
+            manager = pdfvision.FigureManager(self.work, max_per_page=3)
+            applied = manager.apply(markdown, result.get("uploads") or {}, index + 1)
+            markdown = applied["markdown"]
+            figures = int(applied["count"])
+            dropped = applied["dropped"]
+        except Exception as exc:  # noqa: BLE001
+            _log("插图处理失败：%s" % exc)
         payload = {
             "v": pdfvision.VISION_PROMPT_VERSION,
             "page": index + 1,
@@ -1386,6 +1399,8 @@ class Pdf:
             "ms": result["ms"],
             "usage": result.get("usage") or {},
             "bands": self.band_width,
+            "figures": figures,
+            "figures_dropped": dropped,
         }
         path = self._vision_dir() / f"{index + 1:05d}.json"
         tmp = path.with_suffix(".tmp")
@@ -1399,7 +1414,9 @@ class Pdf:
             "kind": "vision",
             "label": self.labels.get(index + 1, ""),
             "markdown": markdown,
-            "images": 0,
+            "images": figures,
+            "figures": figures,
+            "figures_dropped": dropped,
             "math": {"formulas": markdown.count("$$") // 2, "spans": markdown.count("$") // 2},
             "vision": {"cached": False, "ms": result["ms"], "usage": result.get("usage")},
             "ms": result["ms"],

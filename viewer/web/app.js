@@ -86,7 +86,7 @@
   var parser = window.markdownit({
     html: true,
     linkify: true,
-    breaks: false,
+    breaks: true,
     typographer: false
   });
 
@@ -183,15 +183,74 @@
     }).catch(function () { /* 宿主暂时不应答也不影响继续看 */ });
   }
 
+  // 公式必须先抽出来再渲染 Markdown。
+  // 原因：markdown-it 会把数学里的 * 和 _ 当成斜体/强调，一个公式被切碎成
+  // <em> 之后，剩下的 $ 就会跨段配对，整段文字变成“公式样式”的乱码。
+  // 做法：把 $$...$$ / $...$ 换成占位符，Markdown 渲染完再用 KaTeX 换回来。
+  function extractMath(text) {
+    var items = [];
+    var token = function (index) { return 'ALEOMATH' + index + 'Z'; };
+    var work = String(text || '');
+    work = work.replace(/\$\$([\s\S]+?)\$\$/g, function (match, tex) {
+      items.push({ tex: tex, display: true });
+      return '\n\n' + token(items.length - 1) + '\n\n';
+    });
+    work = work.replace(/\$([^$\n]+?)\$/g, function (match, tex) {
+      items.push({ tex: tex, display: false });
+      return token(items.length - 1);
+    });
+    return { text: work, items: items };
+  }
+
+  function renderMathItems(root, items) {
+    if (!items.length || !window.katex) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var nodes = [];
+    var node;
+    while ((node = walker.nextNode())) {
+      if (/ALEOMATH\d+Z/.test(node.nodeValue)) nodes.push(node);
+    }
+    for (var i = 0; i < nodes.length; i++) {
+      var current = nodes[i];
+      var parts = current.nodeValue.split(/(ALEOMATH\d+Z)/);
+      var fragment = document.createDocumentFragment();
+      for (var p = 0; p < parts.length; p++) {
+        var piece = parts[p];
+        var hit = /^ALEOMATH(\d+)Z$/.exec(piece);
+        if (!hit) {
+          if (piece) fragment.appendChild(document.createTextNode(piece));
+          continue;
+        }
+        var item = items[parseInt(hit[1], 10)];
+        if (!item) continue;
+        var span = document.createElement('span');
+        span.className = item.display ? 'math-display' : 'math-inline';
+        try {
+          span.innerHTML = window.katex.renderToString(item.tex, {
+            displayMode: !!item.display,
+            throwOnError: false,
+            errorColor: '#ff8a8a',
+            strict: false
+          });
+        } catch (e) {
+          span.textContent = item.tex;
+        }
+        fragment.appendChild(span);
+      }
+      if (current.parentNode) current.parentNode.replaceChild(fragment, current);
+    }
+  }
+
   function renderDocument(text) {
     var anchor = scrollAnchor();
-    var html = sanitize(parser.render(text || ''));
+    var split = extractMath(text);
+    var html = sanitize(parser.render(split.text || ''));
     docEl.innerHTML = html;
     var heads = docEl.querySelectorAll('h1,h2,h3,h4,h5,h6');
     for (var i = 0; i < heads.length; i++) {
       if (!heads[i].id) heads[i].id = 'h' + i;
     }
-    renderMath(docEl);
+    renderMathItems(docEl, split.items);
     highlightAll(docEl);
     restoreScroll(anchor);
     state.rendered = true;

@@ -251,7 +251,9 @@
     }
     var zoom = data.zoom || 100;
     if (pdf.on) {
-      setStatus('原页 ' + (pdf.page || '—') + '/' + (pdf.total || '?') + ' · 文字 ' + zoom + '%', 'live');
+      // 页码只在两处出现：左边原页的标题条（看原页时用）和底部的翻页栏。
+      // 顶栏这里再说一遍就是第三次了，删掉。
+      setStatus('文字 ' + zoom + '%', 'live');
     } else {      var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
       setStatus('实时渲染 · ' + zoom + '%' + stamp, 'live');
     }

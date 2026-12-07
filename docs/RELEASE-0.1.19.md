@@ -13,7 +13,8 @@
 | 渲染器自己的看图会话（三段图 → Markdown） | `stt/pdfvision.py` | 新能力 |
 | 公式转 TeX（符号表 + `$...$` / `$$...$$`） | `stt/pdfdoc.py` | 新能力 |
 | 逐页校对（raw/apply/revert，`edited/` 优先） | `viewer/*`、`tools.py` | 新能力 |
-| 文字查找（`document_view(find)`） | `viewer/web/app.js`、`tools.py` | 新能力 |
+| 文字查找（`document_view(find)` 与窗口内 Ctrl+F） | `viewer/web/app.js`、`tools.py` | 新能力 |
+| 一页一屏 + 底部实体翻页栏 | `viewer/*` | 交互定稿 |
 | `read_pdf` 工具 + 规则 86–89 | `addon/…/tools.py`、`prompts.py` | 新能力 |
 | 文档渲染窗口（Markdown/Office） | `viewer/*`、`stt/docmd.py` | 新能力 |
 | 分栏宽度（拖拽 / `‹ ›` / 快捷键 / `pane`） | `viewer/web/*`、`viewer/src` | 新能力 |
@@ -23,6 +24,15 @@
 
 ## 2. 现在的部署状态（本机）
 
+### 阅读区：一页一屏
+
+- 文字区只渲染**当前这一页**，页码就是 PDF 页码，前端不再推断“读到哪一页”；
+- 缓存半径仍是 3（上一页 / 这一页 / 下一页），翻页秒切并自动补下一页；
+- 底部固定栏：`上一页 | 第 N 页 / 共 M 页 | 下一页`，首页/末页分别禁用；
+- 页码只在两处出现：左侧原页的标题条、底部翻页栏（顶栏不再重复）；
+- 跳到远处（孤岛）仍然清空重建三页，消抖 500 毫秒；
+- `Ctrl+F`：本页高亮查找，`Enter`/`Shift+Enter` 上下跳，`Esc` 关闭；
+  本页没有则查已转写过的页并跳过去。
 ### 看图转写（渲染器自己的会话）
 
 - 扫描页不再走本地 OCR，而是把这一页按 300dpi 渲出来，切成三段

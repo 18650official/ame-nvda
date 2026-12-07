@@ -53,12 +53,23 @@
     on: false,
     page: 0,
     total: 0,
+    start: 0,
+    end: 0,
+    hasPrev: false,
+    hasNext: false,
     image: '',
     width: 1400,
     pane: 42,
     status: '',
     shownPage: 0
   };
+
+  // 切页防抖：连按 Ctrl+上下 时只在停手 0.5 秒后真正跳一次，
+  // 否则每一跳都要起一次解析，画布会被切得七零八落。
+  var goTimer = 0;
+  var pendingPage = 0;
+  // 重新排版后要把焦点放回“同一页的同一块”，不能让读屏跳到开头。
+  var focusMemory = null;
 
   var parser = window.markdownit({
     html: true,
@@ -218,6 +229,10 @@
       }
     }
     pdf.status = data.status || '';
+    pdf.start = data.start || pdf.start;
+    pdf.end = data.end || pdf.end;
+    pdf.hasPrev = !!data.has_prev;
+    pdf.hasNext = !!data.has_next;
     // 反色由宿主决定，页面只照着画——插图也是宿主按同一个开关挑的。
     if (typeof data.invert === 'boolean') {
       document.body.classList.toggle('noinvert', !data.invert);
@@ -277,10 +292,22 @@
     announce('左边占 ' + pdf.pane + '%');
   }
 
-  function focusCurrentSection() {    var section = docEl.querySelector('section.pg[data-current="1"]');
+  // 把视口和焦点都移到当前页：翻页/接页之后，读屏的光标要落在这一页上。
+  function focusCurrentSection() {
+    var section = docEl.querySelector('section.pg[data-current="1"]');
     var target = section || docEl;
     var top = target.getBoundingClientRect().top + (docScroll().scrollTop);
     docScroll().scrollTop = Math.max(0, top - 8);
+    if (section) {
+      var first = section.querySelector('p:not(.pgmark), h1, h2, h3, h4, h5, h6, li');
+      if (first && first !== document.activeElement) {
+        if (!first.hasAttribute('tabindex')) {
+          first.setAttribute('tabindex', '-1');
+          first.addEventListener('blur', function () { first.removeAttribute('tabindex'); }, { once: true });
+        }
+        try { first.focus({ preventScroll: true }); } catch (e) { /* 老引擎不支持参数 */ }
+      }
+    }
     pdf.shownPage = pdf.page;
   }
 
@@ -296,7 +323,68 @@
     }).catch(function () { /* 宿主暂时不应答 */ });
   }
 
+  // 锚点跟着“读到哪”走，而不是第一次跳转的位置：
+  // 视口靠上 25% 那条线落在哪一页，哪一页就是当前页。
+  function pageAtReadingPosition() {
+    if (!pdf.on) return 0;
+    var sections = docEl.querySelectorAll('section.pg');
+    if (!sections.length) return 0;
+    var probe = docScroll().scrollTop + docScroll().clientHeight * 0.25;
+    var current = 0;
+    for (var i = 0; i < sections.length; i++) {
+      var top = sections[i].getBoundingClientRect().top + docScroll().scrollTop;
+      var height = sections[i].getBoundingClientRect().height;
+      if (top <= probe && top + height > probe) {
+        current = parseInt(sections[i].getAttribute('data-page'), 10);
+        break;
+      }
+      if (top <= probe) current = parseInt(sections[i].getAttribute('data-page'), 10);
+    }
+    return current || 0;
+  }
+
+  var scrollTimer = 0;
+  var prefetchedEnd = 0;
+  var suppressAnchorUntil = 0;
+  var userScrollingUntil = 0;
+
+  function onScrolled() {
+    if (!pdf.on) return;
+    // 只有“用户自己在滚”才更新锚点：程序性滚动（跳页后把视口挪到当前页、
+    // 内容增长引起的回流）不算，否则刚跳过去就被自己的滚动事件拽回去。
+    if (Date.now() > userScrollingUntil) return;
+    if (Date.now() < suppressAnchorUntil) return;
+    if (scrollTimer) window.clearTimeout(scrollTimer);
+    scrollTimer = window.setTimeout(function () {
+      scrollTimer = 0;
+      var here = pageAtReadingPosition();
+      // 只承认落在当前画布里的页：重排的一瞬间 DOM 还是旧的，
+      // 旧页（比如 1、2 页）会把锚点又拽回去，来回拉锯。
+      if (here && (here < pdf.start || here > pdf.end)) return;
+      if (here && here !== pdf.page) {
+        // 锚点更新：落在画布内就只移动锚点，落在边界外才补页。
+        goPdf({ page: here });
+        announce('第 ' + here + ' 页');
+        return;
+      }
+      // 读到画布末尾、又快到底了：把下一页接上（anchor 不动，纯预取）。
+      if (here && here === pdf.end && pdf.hasNext) {
+        var scroller = docScroll();
+        var remaining = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (remaining < scroller.clientHeight * 1.2 && prefetchedEnd !== pdf.end) {
+          prefetchedEnd = pdf.end;
+          goPdf({ page: pdf.end + 1, follow: false });
+        }
+      }
+    }, 220);
+  }
+
   function goPdf(payload) {
+    // 程序性跳转之后的 0.8 秒内，不按“读到哪”去改锚点：
+    // 否则刚跳到第 22 页，滚动事件又把锚点拽回上一页，来回拉锯。
+    if (payload && payload.follow !== false) {
+      suppressAnchorUntil = Date.now() + 1500;
+    }
     return fetch('/api/pdfgo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -305,6 +393,87 @@
       if (data && data.ok) applyPdfMode(data);
       return data;
     });
+  }
+
+  // 连按翻页键时先攒着，停手 500 毫秒再发一次请求。
+  function queuePage(target) {
+    pendingPage = target;
+    if (goTimer) window.clearTimeout(goTimer);
+    goTimer = window.setTimeout(function () {
+      goTimer = 0;
+      if (pendingPage) {
+        var wanted = pendingPage;
+        pendingPage = 0;
+        rememberFocus();
+        goPdf({ page: wanted });
+      }
+    }, 500);
+  }
+
+  // 记下当前焦点在哪一页、哪一块，重排之后再找回来。
+  function rememberFocus() {
+    var el = document.activeElement;
+    var section = el && el.closest ? el.closest('section.pg') : null;
+    focusMemory = {
+      page: section ? parseInt(section.getAttribute('data-page'), 10) : pdf.page,
+      text: el ? (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60) : '',
+      tag: el ? el.tagName.toLowerCase() : ''
+    };
+  }
+
+  function restoreFocus() {
+    if (!focusMemory) return false;
+    var target = null;
+    var section = docEl.querySelector('section.pg[data-page="' + focusMemory.page + '"]');
+    if (section) {
+      var blocks = section.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, img, td');
+      for (var i = 0; i < blocks.length; i++) {
+        var text = (blocks[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (focusMemory.text && text.indexOf(focusMemory.text.slice(0, 24)) === 0) {
+          target = blocks[i];
+          break;
+        }
+      }
+      if (!target && blocks.length) target = blocks[0];
+    }
+    if (!target) return false;
+    // 段落本身不可聚焦，给它一个临时的 tabindex，读完就撤掉。
+    if (!target.hasAttribute('tabindex')) {
+      target.setAttribute('tabindex', '-1');
+      target.addEventListener('blur', function () { target.removeAttribute('tabindex'); }, { once: true });
+    }
+    target.focus({ preventScroll: true });
+    return true;
+  }
+
+  // 画布首尾的两个按钮：只在还有上一页/下一页时出现，屏幕阅读器能定位到。
+  function renderBoundaryButtons() {
+    var old = docEl.querySelectorAll('.pagejump');
+    for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
+    if (!pdf.on) return;
+
+    function make(direction) {
+      var wrap = document.createElement('p');
+      wrap.className = 'pagejump';
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pagejump-btn';
+      var isNext = direction > 0;
+      var target = pdf.page + direction;
+      button.textContent = isNext
+        ? '查看下一页（第 ' + target + ' 页）'
+        : '查看上一页（第 ' + target + ' 页）';
+      button.setAttribute('aria-label', button.textContent);
+      button.addEventListener('click', function () {
+        rememberFocus();
+        queuePage(target);
+      });
+      wrap.appendChild(button);
+      return wrap;
+    }
+
+    if (pdf.hasPrev) docEl.insertBefore(make(-1), docEl.firstChild);
+    if (pdf.hasNext) docEl.appendChild(make(1));
   }
 
   function pdfZoom(step) {
@@ -341,13 +510,17 @@
       if (textChanged || !state.rendered) {
         var anchor = scrollAnchor();
         renderDocument(state.text);
+        renderBoundaryButtons();
         if (state.first) {
           state.first = false;
           docScroll().scrollTop = 0;
         } else {
           restoreScroll(anchor);
         }
-        if (pdf.on) focusCurrentSection();
+        // 焦点顺序：先找回原来的那块（同一页同一段），找不回来才落到当前页开头。
+        var restored = focusMemory ? restoreFocus() : false;
+        if (focusMemory) focusMemory = null;
+        if (!restored && pdf.on) focusCurrentSection();
         if (panel.hidden === false) loadHistory();
       } else if (changed) {
         state.first = false;
@@ -548,14 +721,17 @@
     var typing = tag === 'INPUT' || tag === 'TEXTAREA';
 
     // Ctrl+上/下：翻页。和 Ctrl+= 一样，属于“哪种键盘都有的键”。
+    // 连按不逐次请求：先攒着，停手 500 毫秒后按锚点位置一次跳到位。
     if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && pdf.on) {
       if (event.key === 'ArrowDown') {
-        goPdf({ delta: 1 });
+        rememberFocus();
+        queuePage(Math.min(pdf.total || pdf.end + 1, (pendingPage || pdf.page) + 1));
         event.preventDefault();
         return;
       }
       if (event.key === 'ArrowUp') {
-        goPdf({ delta: -1 });
+        rememberFocus();
+        queuePage(Math.max(1, (pendingPage || pdf.page) - 1));
         event.preventDefault();
         return;
       }
@@ -949,10 +1125,22 @@
   };
 
   // 字号只有一个来源：宿主的 viewer-ui.json，页面自己不做第二份记忆。
+  docScroll().addEventListener('scroll', onScrolled, { passive: true });
+  // 用户真的在滚：滚轮、触摸、方向键/空格/翻页键。程序性滚动不会经过这里。
+  function markUserScroll() { userScrollingUntil = Date.now() + 1500; }
+  docScroll().addEventListener('wheel', markUserScroll, { passive: true });
+  docScroll().addEventListener('touchmove', markUserScroll, { passive: true });
+  docScroll().addEventListener('pointerdown', markUserScroll, { passive: true });
+  document.addEventListener('keydown', function (event) {
+    if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].indexOf(event.key) >= 0) {
+      markUserScroll();
+    }
+  }, true);
   poll();
   pollPdf();
   window.setInterval(poll, 500);
   window.setInterval(pollPdf, 1200);
 })();
+
 
 

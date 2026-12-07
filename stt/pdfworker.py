@@ -196,6 +196,21 @@ def main() -> None:
             elif cmd == "pit":
                 number = int(request.get("n") or 1)
                 send({"event": "pit", "page": number, "kind": book.kind(number - 1)})
+            elif cmd == "page":
+                # 单独取一页的文字：画布往后接页时，一页一页补。
+                number = int(request.get("n") or 1)
+                result = book.page(number - 1)
+                send(
+                    {
+                        "event": "page",
+                        "page": number,
+                        "kind": result["kind"],
+                        "label": result.get("label") or "",
+                        "markdown": result["markdown"],
+                        "cached": bool(result.get("cached")),
+                        "ms": result.get("ms"),
+                    }
+                )
             elif cmd == "outline":
                 result = book.outline(int(request.get("toc_pages") or 2))
                 send({"event": "outline", **result})

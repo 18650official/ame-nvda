@@ -74,6 +74,9 @@ namespace AleAIDoc
         private static readonly List<Dictionary<string, object>> PdfToc = new List<Dictionary<string, object>>();
         private static int _pdfPage = 1;
         private static int _pdfTotal = 0;
+        // 画布覆盖的连续页范围（1 起，0 表示还没开始）
+        private static int _pdfStart = 0;
+        private static int _pdfEnd = 0;
         private static int _pdfWidth = 1400;
         private static int _panePercent = 42;
         // 原页是否反色显示（Zotero 主题那套）。插图要跟着走：白底图在深色里刺眼。
@@ -908,34 +911,63 @@ namespace AleAIDoc
             }
         }
 
-        private static void RequestWindow(int page)
+        // 画布是一段连续页 [start..end]，锚点是 _pdfPage。
+        // 跳转分两种：
+        //   * 落点贴着画布（start-1 .. end+1 之内，或就在画布内）→ 只补缺的那几页，
+        //     已加载的内容原样保留，像读小说一样一页页往后接；
+        //   * 落点离画布很远（跳目录、直接跳到 26 页）→ 已加载的成了孤岛：
+        //     丢掉在跑的解析任务、清空画布，在新页周围重建三页。
+        private static void RequestWindow(int page, bool follow = true)
         {
+            int total;
+            lock (PdfLock) { total = _pdfTotal; }
+            if (total > 0) page = Math.Max(1, Math.Min(total, page));
+
+            List<int> toLoad = new List<int>();
+            bool reset = false;
+            int from, to;
             lock (PdfLock)
             {
-                _pdfPage = Math.Max(1, _pdfTotal > 0 ? Math.Min(_pdfTotal, page) : page);
-                PdfPending.Clear();
-                for (int p = _pdfPage - 1; p <= _pdfPage + 1; p++)
+                from = Math.Max(1, page - 1);
+                to = total > 0 ? Math.Min(total, page + 1) : page + 1;
+                if (_pdfStart == 0 || _pdfEnd == 0) reset = true;
+                else if (page < _pdfStart - 1 || page > _pdfEnd + 1) reset = true;
+
+                if (reset)
                 {
-                    if (p < 1) continue;
-                    if (_pdfTotal > 0 && p > _pdfTotal) continue;
-                    if (!PdfPages.ContainsKey(p)) PdfPending.Add(p);
+                    PdfPages.Clear();
+                    PdfImages.Clear();
+                    PdfPending.Clear();
+                    _pdfStart = from;
+                    _pdfEnd = to;
                 }
-                // 翻远了就把窗口外的页丢掉：四百页的书一路翻下去，全留在内存里
-                // 等于拿页数换内存，老机器吃不消。
-                var stale = new List<int>();
-                foreach (int p in PdfPages.Keys)
+                else
                 {
-                    if (Math.Abs(p - _pdfPage) > 3) stale.Add(p);
+                    _pdfStart = Math.Min(_pdfStart, from);
+                    _pdfEnd = Math.Max(_pdfEnd, to);
                 }
-                foreach (int p in stale) PdfPages.Remove(p);
-                foreach (int p in new List<int>(PdfImages.Keys))
+                // follow=false 用于“预取”：把画布往后接一页，但锚点还停在用户正在读的那页。
+                if (follow) _pdfPage = page;
+                for (int p = Math.Max(_pdfStart, from); p <= Math.Min(_pdfEnd, to); p++)
                 {
-                    if (Math.Abs(p - _pdfPage) > 3) PdfImages.Remove(p);
+                    if (!PdfPages.ContainsKey(p) && !toLoad.Contains(p))
+                    {
+                        toLoad.Add(p);
+                        PdfPending.Add(p);
+                    }
                 }
             }
+            Log("pdf go page=" + page + " canvas=" + _pdfStart + ".." + _pdfEnd +
+                 (reset ? " (reset)" : " (extend)") + (follow ? "" : " (prefetch)") +
+                 " load=" + toLoad.Count);
             WriteComposed();
-            Bump("pdf window " + _pdfPage);
-            SendWorker("{\"cmd\":\"window\",\"n\":" + _pdfPage + ",\"width\":" + _pdfWidth + "}");
+            Bump(reset ? "pdf canvas reset " + page : "pdf go " + page);
+
+            // 先出原页图（几十毫秒），再逐页补文字。预取时不动左窗格的图。
+            if (follow)
+                SendWorker("{\"cmd\":\"render\",\"n\":" + page + ",\"width\":" + _pdfWidth + "}");
+            foreach (int p in toLoad)
+                SendWorker("{\"cmd\":\"page\",\"n\":" + p + "}");
         }
 
         private static void ReadWorker()
@@ -1043,17 +1075,26 @@ namespace AleAIDoc
             string markdown = Convert.ToString(data.ContainsKey("markdown") ? data["markdown"] : "");
             string kind = Convert.ToString(data.ContainsKey("kind") ? data["kind"] : "");
             if (page <= 0) return;
-            bool inWindow;
+            bool inCanvas;
+            int start, end;
             lock (PdfLock)
             {
-                PdfPages[page] = markdown;
-                PdfPending.Remove(page);
-                inWindow = Math.Abs(page - _pdfPage) <= 1;
+                start = _pdfStart;
+                end = _pdfEnd;
+                // 落在画布外的结果直接丢掉：跳转可能已经把这块画布清了，
+                // 再把旧页塞回来就成了“孤岛”，顺序全乱。
+                inCanvas = page >= start && page <= end;
+                if (inCanvas)
+                {
+                    PdfPages[page] = markdown;
+                    PdfPending.Remove(page);
+                }
                 string how = kind == "vision" ? "看图转写" : (kind == "scan" ? "扫描件 OCR" : "文字层");
-                _pdfStatus = "第 " + page + " 页已就绪（" + how + "）";
+                if (inCanvas) _pdfStatus = "第 " + page + " 页已就绪（" + how + "）";
             }
-            Log("pdf page " + page + " ready kind=" + kind + " len=" + markdown.Length);
-            if (!inWindow) return;   // 预取到的页先存着，等翻过去再拼
+            Log("pdf page " + page + " ready kind=" + kind + " len=" + markdown.Length +
+                (inCanvas ? "" : " (dropped: outside canvas)"));
+            if (!inCanvas) return;
             WriteComposed();
             Bump("pdf page " + page);
         }
@@ -1120,27 +1161,38 @@ namespace AleAIDoc
             return int.TryParse(Convert.ToString(value), out parsed) ? parsed : fallback;
         }
 
-        // 右窗格永远是“上一页/这一页/下一页”三块，按页码排好、带页码标记。
-        // 没算完的页留占位，算完只替换它自己——不重拼整篇，读屏的位置才不会跳。
+        // 右窗格是整块画布：[start..end] 的每一页按页码排好、带页码标记。
+        // 没算完的页留占位。画布只增不减（跳到远处才整体重建），所以往下读时
+        // 前面的内容一直在，用户可以像看小说一样一页页接下去。
         private static void WriteComposed()
         {
             if (string.IsNullOrEmpty(_file)) return;
-            int from, to;
+            int from, to, total, current;
             var sb = new StringBuilder();
             Dictionary<int, string> pages;
             lock (PdfLock)
             {
-                from = Math.Max(1, _pdfPage - 1);
-                to = _pdfTotal > 0 ? Math.Min(_pdfTotal, _pdfPage + 1) : _pdfPage + 1;
+                total = _pdfTotal;
+                current = _pdfPage;
+                if (_pdfStart == 0 && _pdfEnd == 0)
+                {
+                    from = Math.Max(1, _pdfPage - 1);
+                    to = total > 0 ? Math.Min(total, _pdfPage + 1) : _pdfPage + 1;
+                }
+                else
+                {
+                    from = _pdfStart;
+                    to = _pdfEnd;
+                }
                 pages = new Dictionary<int, string>(PdfPages);
             }
             for (int page = from; page <= to; page++)
             {
                 string body;
                 sb.Append("<section class=\"pg\" data-page=\"").Append(page).Append('"');
-                sb.Append(page == _pdfPage ? " data-current=\"1\"" : "").Append(">\n");
+                sb.Append(page == current ? " data-current=\"1\"" : "").Append(">\n");
                 sb.Append("<p class=\"pgmark\">第 ").Append(page);
-                if (_pdfTotal > 0) sb.Append(" 页 · 共 ").Append(_pdfTotal).Append(" 页");
+                if (total > 0) sb.Append(" 页 · 共 ").Append(total).Append(" 页");
                 sb.Append("</p>\n\n");
                 if (pages.TryGetValue(page, out body))
                     sb.Append(ApplyFigureTheme(body));
@@ -1364,6 +1416,10 @@ namespace AleAIDoc
                 payload["name"] = _pdfName;
                 payload["page"] = _pdfPage;
                 payload["total"] = _pdfTotal;
+                payload["start"] = _pdfStart;
+                payload["end"] = _pdfEnd;
+                payload["has_prev"] = _pdfStart > 1;
+                payload["has_next"] = _pdfTotal > 0 && _pdfEnd < _pdfTotal;
                 payload["width"] = _pdfWidth;
                 payload["pane"] = _panePercent;
                 payload["invert"] = _pdfInvert;
@@ -1414,7 +1470,10 @@ namespace AleAIDoc
             int total;
             lock (PdfLock) { total = _pdfTotal; }
             if (total > 0) page = Math.Max(1, Math.Min(total, page));
-            RequestWindow(page);
+            // follow=false：只把画布接上，锚点不动（滚动到底部时预取下一页用）。
+            string followText = BodyString(req, "follow");
+            bool follow = string.IsNullOrEmpty(followText) || followText == "1" || followText.Equals("true", StringComparison.OrdinalIgnoreCase);
+            RequestWindow(page, follow);
             return PdfState();
         }
 
@@ -1464,6 +1523,8 @@ namespace AleAIDoc
                 PdfToc.Clear();
                 _pdfTotal = 0;
                 _pdfPage = 1;
+                _pdfStart = 0;
+                _pdfEnd = 0;
                 _pdfStatus = "正在打开…";
             }
             _pdfSource = source;

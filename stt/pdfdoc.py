@@ -67,6 +67,16 @@ def _now() -> float:
     return time.perf_counter()
 
 
+def _log(message: str) -> None:
+    """工人把 stdout 当协议通道，日志只能走 stderr。"""
+    import sys
+
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _sha1_file(path: Path, limit: int = 0) -> str:
     digest = hashlib.sha1()
     with path.open("rb") as handle:
@@ -931,6 +941,17 @@ class Pdf:
         self.toc_ms = int((_now() - started) * 1000)
         self.labels = self._read_labels()
         self._kind_cache: dict[int, str] = {}
+        self._vision_session = None
+        self._vision_note: dict[int, str] = {}
+        # 每段图的宽度：1280 是实测“看图能读清下标、又不会被传输层缩小”的值。
+        self.band_width = 1280
+        try:
+            import pdfvision
+
+            settings = pdfvision.load_api_settings()
+            self.band_width = max(960, min(1600, int(settings.get("band_width") or 1280)))
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- 元数据 -----------------------------------------------------------
 
@@ -1073,6 +1094,20 @@ class Pdf:
 
         started = _now()
         heads = self._toc_heads(index)
+
+        # 扫描页优先交给“看图会话”：它能把上下标、∅、φ 这些 OCR 一定会丢的东西
+        # 读对。本地 OCR 退居兜底——网络不通、没配 key、模型抽风时仍然能读。
+        if kind == "scan" and not force:
+            cached_vision = self._vision_cached(index)
+            if cached_vision:
+                return cached_vision
+            try:
+                return self._vision_page(index)
+            except Exception as exc:  # noqa: BLE001
+                vision_error = str(exc)
+                self._vision_note[index] = vision_error
+                _log("vision 失败，退回本地 OCR：%s" % vision_error)
+
         blocks: list[dict] = []
         images = 0
         if kind == "text":
@@ -1290,6 +1325,86 @@ class Pdf:
         # 注意：这里要传“像素宽度”，不是 PDF 点宽度——识别出来的框是像素坐标，
         # 拿点宽度当中线会把两栏判断错，读出来的目录就是两栏交错。
         return _ocr_blocks(image, float(image.width), heads, toc_authoritative)
+
+    # -- 看图会话 ---------------------------------------------------------
+
+    def _vision_dir(self) -> Path:
+        folder = self.work / "vision" / self.digest[:16]
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _vision(self):
+        """渲染器自己的看图会话，惰性创建；不可用就抛错，让调用方退回 OCR。"""
+        import pdfvision
+
+        if self._vision_session is None:
+            self._vision_session = pdfvision.VisionSession()
+        if not self._vision_session.available:
+            raise RuntimeError("没有配置视觉模型")
+        return self._vision_session
+
+    def _vision_cached(self, index: int) -> dict | None:
+        import pdfvision
+
+        path = self._vision_dir() / f"{index + 1:05d}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if data.get("v") != pdfvision.VISION_PROMPT_VERSION or not data.get("markdown"):
+            return None
+        return {
+            "ok": True,
+            "page": index + 1,
+            "total": self.total,
+            "kind": "vision",
+            "label": self.labels.get(index + 1, ""),
+            "markdown": data["markdown"],
+            "images": 0,
+            "math": {"formulas": data["markdown"].count("$$") // 2, "spans": data["markdown"].count("$") // 2},
+            "vision": {"cached": True, "ms": data.get("ms"), "usage": data.get("usage")},
+            "ms": 0,
+            "cached": True,
+        }
+
+    def _vision_page(self, index: int) -> dict:
+        """渲三段 → 交给会话 → 存下来。这一页以后都用这份。"""
+        import pdfvision
+
+        page = self._doc[index]
+        try:
+            bands = pdfvision.render_bands(page, width=self.band_width)
+        finally:
+            page.close()
+        session = self._vision()
+        result = session.page_markdown(index + 1, bands, total=self.total)
+        markdown = result["markdown"]
+        payload = {
+            "v": pdfvision.VISION_PROMPT_VERSION,
+            "page": index + 1,
+            "markdown": markdown,
+            "ms": result["ms"],
+            "usage": result.get("usage") or {},
+            "bands": self.band_width,
+        }
+        path = self._vision_dir() / f"{index + 1:05d}.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+        _log("vision ok page=%d %dms" % (index + 1, result["ms"]))
+        return {
+            "ok": True,
+            "page": index + 1,
+            "total": self.total,
+            "kind": "vision",
+            "label": self.labels.get(index + 1, ""),
+            "markdown": markdown,
+            "images": 0,
+            "math": {"formulas": markdown.count("$$") // 2, "spans": markdown.count("$") // 2},
+            "vision": {"cached": False, "ms": result["ms"], "usage": result.get("usage")},
+            "ms": result["ms"],
+            "cached": False,
+        }
 
     # -- 校对过的页 -------------------------------------------------------
 

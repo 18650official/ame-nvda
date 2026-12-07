@@ -10,6 +10,10 @@
 | 改动 | 文件 | 影响面 |
 | --- | --- | --- |
 | PDF 双视口（左原页、右文字） | `stt/pdfdoc.py`、`stt/pdfworker.py`、`viewer/*` | 新能力 |
+| 渲染器自己的看图会话（三段图 → Markdown） | `stt/pdfvision.py` | 新能力 |
+| 公式转 TeX（符号表 + `$...$` / `$$...$$`） | `stt/pdfdoc.py` | 新能力 |
+| 逐页校对（raw/apply/revert，`edited/` 优先） | `viewer/*`、`tools.py` | 新能力 |
+| 文字查找（`document_view(find)`） | `viewer/web/app.js`、`tools.py` | 新能力 |
 | `read_pdf` 工具 + 规则 86–89 | `addon/…/tools.py`、`prompts.py` | 新能力 |
 | 文档渲染窗口（Markdown/Office） | `viewer/*`、`stt/docmd.py` | 新能力 |
 | 分栏宽度（拖拽 / `‹ ›` / 快捷键 / `pane`） | `viewer/web/*`、`viewer/src` | 新能力 |
@@ -19,6 +23,18 @@
 
 ## 2. 现在的部署状态（本机）
 
+### 看图转写（渲染器自己的会话）
+
+- 扫描页不再走本地 OCR，而是把这一页按 300dpi 渲出来，切成三段
+  （上 40%、中 40%、下 40%，相邻重叠 10%），每段 **1280 宽、PNG 无损**，
+  带上 `（P209.a）` 这样的编号一起发给视觉模型；模型回 Markdown（公式 `$...$` /
+  `$$...$$`），渲染器存进 `<work>\vision\<文件摘要>\0209.json`，这一页以后都用它。
+- 会话由 `stt/pdfvision.py` 维持：只保留最近两页的文字当上下文，不重发旧图。
+- 失败（没 key、断网、模型抽风）自动退回本地 OCR，窗口上会写原因。
+- 实测：一页三段 **4.5–5.5 秒、约 2.9k token**；三页九张 **16.5 秒**。
+  1280×730 刚好躲开传输层的长图降采样（1280×1825 的整页会被缩到 1090×1554）。
+- 配置：`config.json` 的 `api.api_key` / `api.vision_model`（默认 `deepseek-chat`，
+  `deepseek-flash` 是推理模型，会把 token 烧在思考上，别用）。
 | 位置 | 内容 | 部署方式 |
 | --- | --- | --- |
 | `%APPDATA%\nvda\addons\aleAI` | 0.1.19，含 `read_pdf` | `install-dev.ps1` |

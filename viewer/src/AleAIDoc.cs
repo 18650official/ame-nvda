@@ -1041,7 +1041,8 @@ namespace AleAIDoc
                 PdfPages[page] = markdown;
                 PdfPending.Remove(page);
                 inWindow = Math.Abs(page - _pdfPage) <= 1;
-                _pdfStatus = "第 " + page + " 页已就绪（" + (kind == "scan" ? "扫描件 OCR" : "文字层") + "）";
+                string how = kind == "vision" ? "看图转写" : (kind == "scan" ? "扫描件 OCR" : "文字层");
+                _pdfStatus = "第 " + page + " 页已就绪（" + how + "）";
             }
             Log("pdf page " + page + " ready kind=" + kind + " len=" + markdown.Length);
             if (!inWindow) return;   // 预取到的页先存着，等翻过去再拼

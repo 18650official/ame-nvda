@@ -883,6 +883,42 @@
     return { ok: true, queued: true, page: pdf.page + (payload.delta || 0) };
   }
 
+  // 在已经渲染出来的文字里找关键词：返回命中的块、页码和一小段上下文。
+  // 这是给助手的“文章内容定位”，和渲染器那边的 AI 无关，纯本地。
+  function findRequest(req) {
+    var needle = String(req.query || req.text || '').trim();
+    if (!needle) return { ok: false, error: '要找什么？给 query' };
+    var lowered = needle.toLowerCase();
+    var limit = Math.max(1, Math.min(60, Number(req.limit || 20)));
+    var hits = [];
+    var blocks = docEl.querySelectorAll('section.pg, p, li, h1, h2, h3, h4, h5, h6, td');
+    for (var i = 0; i < blocks.length && hits.length < limit; i++) {
+      var el = blocks[i];
+      var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      var at = text.toLowerCase().indexOf(lowered);
+      if (at < 0) continue;
+      var section = el.closest ? el.closest('section.pg') : null;
+      var pageNo = section ? parseInt(section.getAttribute('data-page'), 10) : 0;
+      var start = Math.max(0, at - 24);
+      hits.push({
+        page: pageNo || 0,
+        top: Math.round(absoluteTop(el)),
+        tag: el.tagName.toLowerCase(),
+        snippet: (start > 0 ? '…' : '') + text.slice(start, at + needle.length + 36) + '…'
+      });
+    }
+    return {
+      ok: true,
+      query: needle,
+      count: hits.length,
+      pages: hits.map(function (hit) { return hit.page; }).filter(function (value, index, all) {
+        return value && all.indexOf(value) === index;
+      }),
+      hits: hits
+    };
+  }
+
   window.aleDocCall = function (payload) {
     try {
       var req = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
@@ -893,6 +929,7 @@
       else if (action === 'text') result = textRequest(req);
       else if (action === 'scroll') result = scrollRequest(req);
       else if (action === 'headings') result = { ok: true, headings: outline() };
+      else if (action === 'find') result = findRequest(req);
       else if (action === 'pdf') result = pdfRequest(req);
       else result = { ok: false, error: '不认识的 action：' + action };
       return JSON.stringify(result);

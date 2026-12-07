@@ -768,6 +768,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action=position：读到哪了——百分比、第几页/共几页、当前标题和级别、缩放、总标题数；"
                 "action=outline：目录树（层级、标题、所在百分比）；"
                 "action=text：正文，scope=page 这一屏、section 当前标题这一节、all 整篇（公式给 TeX）；"
+                "action=find：在已经渲染出来的文字里找关键词，query 是要找的字，"
+                "返回命中块、所在页（PDF 页序号）和前后文；"
                 "action=scroll：滚动，to=top/bottom/percent/page/heading/delta，value 是百分比、页码或标题文字。"
                 "读论文、翻页、跳到某一节都用它，不要往窗口里注入按键或滚轮。"
             ),
@@ -776,8 +778,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["position", "outline", "text", "scroll"],
+                        "enum": ["position", "outline", "text", "scroll", "find"],
                     },
+                    "query": {"type": "string", "description": "find 要找的关键词"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 60},
                     "scope": {"type": "string", "enum": ["page", "section", "all"]},
                     "to": {
                         "type": "string",
@@ -1928,6 +1932,12 @@ class ToolRunner:
         payload: dict[str, Any] = {"action": action}
         if action == "text":
             payload["scope"] = str(args.get("scope") or "page")
+        if action == "find":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                raise RuntimeError("find 要给 query（要找的文字）")
+            payload["query"] = query
+            payload["limit"] = int(args.get("limit") or 20)
         if action == "scroll":
             payload["to"] = str(args.get("to") or "percent")
             payload["value"] = args.get("value")

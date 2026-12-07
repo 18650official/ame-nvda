@@ -214,6 +214,21 @@ def main() -> None:
             elif cmd == "outline":
                 result = book.outline(int(request.get("toc_pages") or 2))
                 send({"event": "outline", **result})
+            elif cmd == "toc":
+                # 已经确认过的目录页（看图时标出来的），连同内容一起给出去
+                pages = book.toc_pages()
+                briefs = [book._page_brief(number) for number in pages] if pages else []
+                send(
+                    {
+                        "event": "toc",
+                        "ok": True,
+                        "toc_pages": pages,
+                        "pages": briefs,
+                        "total": book.total,
+                    }
+                )
+            elif cmd == "findtoc":
+                send({"event": "toc", **book.find_toc(int(request.get("limit") or 2))})
             elif cmd in ("raw", "apply", "revert"):
                 number = int(request.get("n") or 1)
                 if cmd == "raw":

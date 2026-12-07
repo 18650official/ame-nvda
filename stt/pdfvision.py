@@ -27,7 +27,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-VISION_PROMPT_VERSION = 2
+VISION_PROMPT_VERSION = 3
+# 模型在“这一页是书的目录”时输出的第一行标记；解析器看到就记住这一页。
+TOC_MARK = "<<TOC>>"
 BAND_WIDTH = 1280
 BAND_RATIO = 0.40
 BAND_OVERLAP = 0.10
@@ -63,7 +65,12 @@ FIGURE_RULES = (
     "不要只截一半，也不要把正文框进去。\n"
     "只在下面情况截：理工科教材的图、解释性示意图、原书标了图号（如图 7.1.1）"
     "或图注的图或表。**漫画、照片、装饰性插图、整页扫描图一概不要截**，"
-    "英语课本里那种配图也不要截。同一页最多 {max_figures} 张；拿不准就不截。"
+    "英语课本里那种配图也不要截。同一页最多 {max_figures} 张；拿不准就不截。\n"
+    "\n目录页规则：\n"
+    "如果这一页**本身就是书的目录**（标题写着“目录/Contents”，下面是一串"
+    "“章节名 + 页码”的条目），就在整篇 Markdown 的**第一行**单独写一行标记：\n"
+    "    {toc_mark}\n"
+    "后面照常写目录内容。不是目录页就绝对不要写这个标记。"
 )
 
 
@@ -510,7 +517,7 @@ class VisionSession:
                     page=page_number,
                     count=len(bands),
                     labels=labels,
-                    figure_rules=FIGURE_RULES.format(max_figures=max_figures),
+                    figure_rules=FIGURE_RULES.format(max_figures=max_figures, toc_mark=TOC_MARK),
                 ),
             }
         ]

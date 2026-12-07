@@ -943,6 +943,7 @@ class Pdf:
         self._kind_cache: dict[int, str] = {}
         self._vision_session = None
         self._vision_note: dict[int, str] = {}
+        self._toc_pages: set[int] = set()
         # 每段图的宽度：1280 是实测“看图能读清下标、又不会被传输层缩小”的值。
         self.band_width = 1280
         self.vision_mode = "all"
@@ -1438,6 +1439,14 @@ class Pdf:
             index + 1, bands, total=self.total, text_hint=hint
         )
         markdown = result["markdown"]
+        # 模型说“这一页就是书的目录”：记在内存里（并落盘），以后找章节不用再猜。
+        try:
+            if pdfvision.TOC_MARK in markdown:
+                markdown = markdown.replace(pdfvision.TOC_MARK, "").lstrip()
+                self.remember_toc(index + 1)
+                result["is_toc"] = True
+        except Exception:  # noqa: BLE001
+            pass
         # 插图坐标管理器：模型只给“哪张图、哪块坐标”，图由我们从上传的那份里裁。
         figures = 0
         dropped: list[str] = []
@@ -1572,11 +1581,10 @@ class Pdf:
     def outline(self, toc_pages: int = 2) -> dict:
         """这本书大概的目录、章节。
 
-        顺序是“先信作者、再认字”：
-          1. 书签里有像样标题的（不是“1、2、3”这种页码书签）→ 直接用；
-          2. 没有像样书签，但书里标了“目录/Contents”页 → OCR 那几页，
-             把文字原样交出去，让助手整理（扫描本的目录页往往双栏、带点线，
-             机器不必硬猜结构，模型归纳比正则可靠）。
+        顺序是“先信作者、再信读过的、最后才去猜”：
+          1. 书签里有像样标题的 → 直接用；
+          2. 这次会话里已经**读到过**目录页（看图时标出来的）→ 用那几页；
+          3. 都没有 → 找目录页（书签标题像“目录”，否则扫前若干页），OCR 出来。
         """
         import re as _re
 
@@ -1590,8 +1598,24 @@ class Pdf:
                 "ok": True,
                 "source": "bookmarks",
                 "entries": real,
+                "toc_pages": [],
                 "total": self.total,
                 "note": "page 是 PDF 页序号（从 1 起），不是书上印的页码。",
+            }
+
+        known = self.toc_pages()
+        if known:
+            pages = [self._page_brief(number) for number in known]
+            return {
+                "ok": True,
+                "source": "remembered_toc",
+                "toc_pages": sorted(known),
+                "pages": pages,
+                "total": self.total,
+                "note": (
+                    "这几页是这次会话里已经确认过的目录页（书本目录）。"
+                    "直接用它们定位章节，不要再去猜页码。"
+                ),
             }
 
         # 没书签，但有文字层：全书扫一遍字号就能把标题捞出来（一页几毫秒）。
@@ -1603,6 +1627,7 @@ class Pdf:
                     "ok": True,
                     "source": "font_sizes",
                     "entries": entries,
+                    "toc_pages": [],
                     "total": self.total,
                     "note": (
                         "这本书没有书签，标题是按字号和编号规则从文字层推出来的，"
@@ -1610,45 +1635,115 @@ class Pdf:
                     ),
                 }
 
+        found = self.find_toc(limit=2)
+        if found.get("ok") and found.get("pages"):
+            return {
+                "ok": True,
+                "source": "toc_pages",
+                "bookmarks": len(self.toc),
+                "toc_pages": found["toc_pages"],
+                "pages": found["pages"],
+                "total": self.total,
+                "note": (
+                    "这是目录页的原始识别结果，双栏和点线容易带噪声。"
+                    "请把它整理成“篇章标题 + 书上页码”，并说明哪些是识别不清的。"
+                ),
+            }
+        return {"ok": False, "error": "找不到目录页，也没有可用的书签"}
+
+    def _page_brief(self, number: int) -> dict:
+        result = self.page(number - 1)
+        return {"page": number, "kind": result["kind"], "text": result["markdown"][:6000]}
+
+    # -- 目录页记忆 -------------------------------------------------------
+
+    def _toc_memory_path(self) -> Path:
+        return self.work / "toc.json"
+
+    def toc_pages(self) -> list[int]:
+        """这次会话里确认过的目录页（内存 + 落盘，重启后同一本书还记得）。"""
+        if self._toc_pages:
+            return sorted(self._toc_pages)
+        try:
+            data = json.loads(self._toc_memory_path().read_text(encoding="utf-8"))
+            pages = [int(item) for item in (data.get("pages") or [])]
+        except (OSError, ValueError):
+            pages = []
+        self._toc_pages = set(pages)
+        return sorted(self._toc_pages)
+
+    def remember_toc(self, page: int) -> None:
+        self._toc_pages.add(int(page))
+        try:
+            path = self._toc_memory_path()
+            path.write_text(
+                json.dumps({"pages": sorted(self._toc_pages)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        _log("目录页已记住：%d" % int(page))
+
+    def find_toc(self, limit: int = 2) -> dict:
+        """主动找目录页：先看书签标题，再扫前若干页的页眉。
+
+        扫描本没有能直接拿的目录，只能“读进去才记得”。所以这里扫一次、
+        记住结果，之后 outline 就不用再猜了。
+        """
+        import re as _re
+
         candidates: list[int] = []
         for entry in self.toc:
-            if _re.search(r"目录|contents", entry["title"], _re.I):
+            if _re.search(r"目录|contents|目\s*录", entry["title"], _re.I):
                 if entry["page"] not in candidates:
                     candidates.append(entry["page"])
-        if not candidates:
-            candidates = list(range(2, min(self.total, 14) + 1))
-        else:
-            # 目录常常跨两三页：从第一页往后顺延，别只 OCR 一页。
-            first = candidates[0]
-            for step in range(1, max(1, toc_pages)):
-                if first + step <= self.total:
-                    candidates.append(first + step)
 
-        pages = []
-        for number in candidates[: max(1, toc_pages)]:
-            if not 1 <= number <= self.total:
-                continue
-            result = self.page(number - 1)
-            pages.append(
-                {
-                    "page": number,
-                    "kind": result["kind"],
-                    "text": result["markdown"][:6000],
-                }
-            )
-        if not pages:
-            return {"ok": False, "error": "找不到目录页，也没有可用的书签"}
+        if not candidates:
+            scan_to = min(self.total, 24)
+            for number in range(2, scan_to + 1):
+                if self._looks_like_toc_page(number):
+                    candidates.append(number)
+                    break
+
+        if not candidates:
+            return {"ok": False, "error": "前 24 页没有找到“目录”字样"}
+
+        first = candidates[0]
+        for step in range(1, max(1, limit)):
+            if first + step <= self.total:
+                candidates.append(first + step)
+        for number in candidates:
+            self.remember_toc(number)
+        pages = [self._page_brief(number) for number in candidates[: max(1, limit)]]
         return {
             "ok": True,
-            "source": "toc_pages",
-            "bookmarks": len(self.toc),
+            "toc_pages": sorted(set(candidates)),
             "pages": pages,
             "total": self.total,
-            "note": (
-                "这是目录页的原始识别结果，双栏和点线容易带噪声。"
-                "请把它整理成“篇章标题 + 书上页码”，并说明哪些是识别不清的。"
-            ),
         }
+
+    def _looks_like_toc_page(self, number: int) -> bool:
+        """这一页顶上是不是写着“目录”。"""
+        index = number - 1
+        try:
+            if self.kind(index) == "text":
+                text = self._text_layer(index, max_chars=400)
+                head = text[:120]
+                return bool(re.search(r"目\s*录|contents", head, re.I))
+            # 扫描页：低分辨率识别一遍，只看开头几行，别整页跑
+            page = self._doc[index]
+            try:
+                scale = min(80 / 72.0, 900 / max(1.0, float(page.get_width())))
+                image = _render_pil(page, scale).convert("L")
+            finally:
+                page.close()
+            height = image.height
+            image = image.crop((0, 0, image.width, max(40, int(height * 0.18))))
+            items = OCR.lines(image)
+            head = " ".join(item["text"] for item in items[:4])
+            return bool(re.search(r"目\s*录|contents", head, re.I))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _text_outline(self) -> list[dict]:
         """没有书签的文字版：把全书每页的标题候选串起来。

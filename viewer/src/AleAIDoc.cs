@@ -1011,6 +1011,9 @@ namespace AleAIDoc
                         case "outline":
                             HandleWorkerReply("outline", line);
                             break;
+                        case "toc":
+                            HandleWorkerReply("toc", line);
+                            break;
                         case "raw":
                             HandleWorkerReply("raw", line);
                             break;
@@ -1415,6 +1418,25 @@ namespace AleAIDoc
             };
         }
 
+        // 目录页：已经确认过的（看图时标出来的）直接给；scan=true 时先去扫前若干页。
+        private static Response PdfTocPages(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            string scan = BodyString(req, "scan");
+            bool doScan = !string.IsNullOrEmpty(scan) && (scan == "1" || scan.Equals("true", StringComparison.OrdinalIgnoreCase));
+            string command = doScan ? "{\"cmd\":\"findtoc\"}" : "{\"cmd\":\"toc\"}";
+            bool timedOut;
+            string reply = WaitWorker(command, "toc", doScan ? 120000 : 30000, out timedOut);
+            if (reply == null) return Error(timedOut ? 504 : 409, timedOut ? "找目录超时" : "解析进程没有在运行");
+            return new Response
+            {
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(reply),
+                CacheControl = "no-store",
+            };
+        }
+
         private static Response PdfState(Request req = null)
         {
             bool withToc = req != null && req.Query.ContainsKey("toc");
@@ -1601,6 +1623,9 @@ namespace AleAIDoc
 
             if (path == "/api/pdfsearch")
                 return PdfSearch(req);
+
+            if (path == "/api/pdftoc")
+                return PdfTocPages(req);
 
             if (path == "/api/pdfopen")                return PdfOpen(req);
 

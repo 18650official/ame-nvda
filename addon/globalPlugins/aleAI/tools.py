@@ -805,7 +805,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action=open 打开文件（file 给路径或书名）；status 看当前页/总页数/有没有就绪；"
                 "next/prev 翻一页；go 配合 page 跳到某一页；heading 配合 heading 按目录标题跳；"
                 "outline 给这本书大概的目录章节（有书签用书签，扫描本自动去 OCR 目录页）；"
-                "toc 列书签明细；text 取当前页文字；"
+                "toc 给这次会话已经确认过的目录页（书本目录）及其内容；找不到目录时用 find_toc 去扫前 24 页；text 取当前页文字；"
                 "zoom 调原页大小（in/out/reset 或 value=宽像素）；"
                 "pane 调左边的宽度（in/out/reset 或 value=百分比，20-75）；"
                 "raw 取某一页现在的文字（校对前先看原文，可给 page）；"
@@ -828,6 +828,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "heading",
                             "outline",
                             "toc",
+                            "find_toc",
                             "text",
                             "zoom",
                             "pane",
@@ -1694,6 +1695,30 @@ class ToolRunner:
             import json as _json
 
             return self._pdf_payload(port, _json.loads(raw.decode("utf-8")))
+        if action == "toc":
+            import json as _json
+
+            raw = document_viewer.request(port, "/api/pdftoc", {}, timeout=120)
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "还没有确认过目录页"))
+            data["note"] = (
+                "这是这次会话里已经确认过的目录页（书本目录），页码是 PDF 页序号。"
+                "按它定位章节，不要自己猜页码。"
+            )
+            return data
+        if action == "find_toc":
+            import json as _json
+
+            raw = document_viewer.request(port, "/api/pdftoc", {"scan": "1"}, timeout=180)
+            data = _json.loads(raw.decode("utf-8"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "没找到目录页"))
+            data["note"] = (
+                "扫到了目录页并记住了（toc_pages）。双栏和点线会有噪声，"
+                "整理成“篇章标题 + 书上页码”再回答，并说明哪些看不清。"
+            )
+            return data
         if action == "outline":
             import json as _json
 

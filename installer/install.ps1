@@ -806,10 +806,16 @@ function Select-AleWheel {
 }
 
 function Resolve-AleWheelPlan {
-    param([string[]]$Names, [string]$PythonTag = 'cp312', [string]$Platform = 'win_amd64')
+    param($Names, [string]$PythonTag = 'cp312', [string]$Platform = 'win_amd64')
     $queue = New-Object System.Collections.Queue
     foreach ($name in $Names) {
-        $queue.Enqueue([pscustomobject]@{ Name = $name; Version = '' })
+        # 字符串 = 取最新；对象 {Name; Version} = 钉死版本（pypdfium2 的接口在 4.x/5.x
+        # 之间改过，必须钉在我们测过的那一版）。
+        if ($name -is [string]) {
+            $queue.Enqueue([pscustomobject]@{ Name = $name; Version = '' })
+        } else {
+            $queue.Enqueue([pscustomobject]@{ Name = [string]$name.Name; Version = [string]$name.Version })
+        }
     }
     $seen = @{}
     $result = New-Object System.Collections.ArrayList
@@ -1187,7 +1193,8 @@ function Test-AleWheelsInstalled {    param([string]$VendorDir)
     foreach ($marker in @(
             (Join-Path $VendorDir 'sherpa_onnx\__init__.py'),
             (Join-Path $VendorDir 'pyaudio\__init__.py'),
-            (Join-Path $VendorDir 'numpy\__init__.py'))) {
+            (Join-Path $VendorDir 'numpy\__init__.py'),
+            (Join-Path $VendorDir 'pypdfium2\__init__.py'))) {
         if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $false }
     }
     $core = @(Get-ChildItem -LiteralPath $VendorDir -Filter 'sherpa_onnx_core-*.dist-info' -Directory -ErrorAction SilentlyContinue)
@@ -1295,7 +1302,7 @@ function Install-AleWheels {
         Add-AleProgress $Sync ($Start + $Weight) '语音依赖已是最新，已跳过'
         return
     }
-    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
+    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six', 'pypdfium2'))
     if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
     $fingerprint = Get-AleWheelFingerprint -Wheels $wheels
     if (Test-AleWheelsMatch -Plan $Plan -Fingerprint $fingerprint) {
@@ -1976,7 +1983,7 @@ function Invoke-AleDryRun {
 
     $wheelPlan = @()
     try {
-        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six'))
+        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six', 'pypdfium2'))
         foreach ($wheel in $wheelPlan) {
             if (-not $wheel.Ok) {
                 $script:DryBlocking++

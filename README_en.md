@@ -134,7 +134,10 @@ Architecture: [`docs/PDF-DUAL.md`](docs/PDF-DUAL.md). Handover notes: [`docs/HAN
 
 ## License
 
-MIT for the add-on. Third-party components and models keep their own licenses; see `THIRD_PARTY_NOTICES.md`.
+- **The add-on itself (`addon/`)**: GPL-2.0-or-later, because it runs inside NVDA (GPLv2) and imports its modules — see [`LICENSE`](LICENSE).
+- **The sidecar and the reader window (`stt/`, `viewer/`)**: MIT — see [`LICENSE-MIT`](LICENSE-MIT).
+- Third-party components: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- Why the split, and what extracting the core would cost: [`docs/EXTRACTION-ANALYSIS.md`](docs/EXTRACTION-ANALYSIS.md).
 
 ---
 

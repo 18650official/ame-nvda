@@ -151,7 +151,10 @@ B 站的实时点击验证码，助手能读懂提示文字并定位要点的位
 
 ## 许可证
 
-MIT（插件本体）。第三方组件与模型各有自己的许可证，见 `THIRD_PARTY_NOTICES.md`。
+- **插件本体（`addon/`）**：GPL-2.0-or-later（与 NVDA 同进程运行，必须与 GPLv2 兼容）——见 [`LICENSE`](LICENSE)；
+- **侧车与阅读窗口（`stt/`、`viewer/`）**：MIT——见 [`LICENSE-MIT`](LICENSE-MIT)；
+- 第三方组件与模型见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；
+- 为什么这么分、以及把内核拆出去会失去什么，见 [`docs/EXTRACTION-ANALYSIS.md`](docs/EXTRACTION-ANALYSIS.md)。
 
 ---
 

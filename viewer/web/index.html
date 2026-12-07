@@ -39,12 +39,25 @@
     <div class="dochint" aria-hidden="true">
       <span>文字字号 Ctrl+= / Ctrl+−</span>
       <span>翻页 Ctrl+↑ / Ctrl+↓</span>
-      <span>原页宽度 Ctrl+Shift+← / →</span>
+      <span>查找 Ctrl+F</span>
       <span>Tab 换窗格，Ctrl+W 关闭</span>
+    </div>
+    <div id="searchbar" hidden role="search" aria-label="查找">
+      <label for="searchinput">查找</label>
+      <input id="searchinput" type="search" autocomplete="off" spellcheck="false">
+      <span id="searchinfo" role="status" aria-live="polite"></span>
+      <button id="searchprev" type="button" title="上一个（Shift+Enter）">上一个</button>
+      <button id="searchnext" type="button" title="下一个（Enter）">下一个</button>
+      <button id="searchclose" type="button" title="关闭（Esc）">关闭</button>
     </div>
     <main id="doc" role="document" tabindex="0" aria-label="文档内容">
       <div id="empty">这里会实时显示正在渲染的 Markdown 文件。文件一改，内容就跟着变。</div>
     </main>
+    <div id="pager" hidden role="group" aria-label="翻页">
+      <button id="prevpage" type="button">上一页</button>
+      <span id="pagelabel">—</span>
+      <button id="nextpage" type="button">下一页</button>
+    </div>
   </div>
 </div>
 

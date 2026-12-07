@@ -225,6 +225,17 @@ def main() -> None:
                 else:
                     result = book.revert_page(number - 1)
                     send({"event": "reverted", **result})
+            elif cmd == "search":
+                query = str(request.get("q") or "")
+                limit = int(request.get("limit") or 20)
+                send(
+                    {
+                        "event": "search",
+                        "ok": True,
+                        "query": query,
+                        "hits": book.search_cached(query, limit),
+                    }
+                )
             elif cmd in ("quit", "close"):
                 send({"event": "bye"})
                 break

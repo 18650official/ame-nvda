@@ -1020,6 +1020,9 @@ namespace AleAIDoc
                         case "reverted":
                             HandleWorkerReply("reverted", line);
                             break;
+                        case "search":
+                            HandleWorkerReply("search", line);
+                            break;
                     }
                 }
             }
@@ -1161,45 +1164,30 @@ namespace AleAIDoc
             return int.TryParse(Convert.ToString(value), out parsed) ? parsed : fallback;
         }
 
-        // 右窗格是整块画布：[start..end] 的每一页按页码排好、带页码标记。
-        // 没算完的页留占位。画布只增不减（跳到远处才整体重建），所以往下读时
-        // 前面的内容一直在，用户可以像看小说一样一页页接下去。
+        // 文字区只放**当前这一页**：一页对应一个 PDF 页，页码绝对固定，
+        // 前端不需要去猜“读到哪一页”，浏览模式也不会因为内容长短变化而错位。
+        // 缓存里仍然保留上一页/这一页/下一页（加载半径 3），翻页时能秒切。
         private static void WriteComposed()
         {
             if (string.IsNullOrEmpty(_file)) return;
-            int from, to, total, current;
+            int page, total;
             var sb = new StringBuilder();
-            Dictionary<int, string> pages;
+            string body;
             lock (PdfLock)
             {
                 total = _pdfTotal;
-                current = _pdfPage;
-                if (_pdfStart == 0 && _pdfEnd == 0)
-                {
-                    from = Math.Max(1, _pdfPage - 1);
-                    to = total > 0 ? Math.Min(total, _pdfPage + 1) : _pdfPage + 1;
-                }
-                else
-                {
-                    from = _pdfStart;
-                    to = _pdfEnd;
-                }
-                pages = new Dictionary<int, string>(PdfPages);
+                page = _pdfPage;
+                PdfPages.TryGetValue(page, out body);
             }
-            for (int page = from; page <= to; page++)
-            {
-                string body;
-                sb.Append("<section class=\"pg\" data-page=\"").Append(page).Append('"');
-                sb.Append(page == current ? " data-current=\"1\"" : "").Append(">\n");
-                sb.Append("<p class=\"pgmark\">第 ").Append(page);
-                if (total > 0) sb.Append(" 页 · 共 ").Append(total).Append(" 页");
-                sb.Append("</p>\n\n");
-                if (pages.TryGetValue(page, out body))
-                    sb.Append(ApplyFigureTheme(body));
-                else
-                    sb.Append("*第 ").Append(page).Append(" 页正在识别，请稍等…*");
-                sb.Append("\n</section>\n\n");
-            }
+            sb.Append("<section class=\"pg\" data-page=\"").Append(page).Append("\" data-current=\"1\">\n");
+            sb.Append("<p class=\"pgmark\">第 ").Append(page);
+            if (total > 0) sb.Append(" 页 · 共 ").Append(total).Append(" 页");
+            sb.Append("</p>\n\n");
+            if (!string.IsNullOrEmpty(body))
+                sb.Append(ApplyFigureTheme(body));
+            else
+                sb.Append("*第 ").Append(page).Append(" 页正在识别，请稍等…*");
+            sb.Append("\n</section>\n\n");
             try
             {
                 string text = sb.ToString();
@@ -1402,6 +1390,31 @@ namespace AleAIDoc
                 });
         }
 
+        // 跨页搜索：只在“已经算过的页”里找，不重新识别、不调模型。
+        // 页面上先搜当前这一页（高亮跳转），没找到再来这里问一下别的页。
+        private static Response PdfSearch(Request req)
+        {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
+            string query = BodyString(req, "q");
+            if (string.IsNullOrEmpty(query)) return Error(400, "缺少 q");
+            int limit = 20;
+            string rawLimit = BodyString(req, "limit");
+            int parsedLimit;
+            if (!string.IsNullOrEmpty(rawLimit) && int.TryParse(rawLimit, out parsedLimit))
+                limit = Math.Max(1, Math.Min(50, parsedLimit));
+            string command = "{\"cmd\":\"search\",\"q\":" + Js(query) + ",\"limit\":" + limit + "}";
+            bool timedOut;
+            string reply = WaitWorker(command, "search", 30000, out timedOut);
+            if (reply == null) return Error(timedOut ? 504 : 409, timedOut ? "搜索超时" : "解析进程没有在运行");
+            return new Response
+            {
+                Status = 200,
+                ContentType = "application/json; charset=utf-8",
+                Body = Encoding.UTF8.GetBytes(reply),
+                CacheControl = "no-store",
+            };
+        }
+
         private static Response PdfState(Request req = null)
         {
             bool withToc = req != null && req.Query.ContainsKey("toc");
@@ -1418,8 +1431,9 @@ namespace AleAIDoc
                 payload["total"] = _pdfTotal;
                 payload["start"] = _pdfStart;
                 payload["end"] = _pdfEnd;
-                payload["has_prev"] = _pdfStart > 1;
-                payload["has_next"] = _pdfTotal > 0 && _pdfEnd < _pdfTotal;
+                // 一页一屏：边界只看页码本身，不看缓存范围。
+                payload["has_prev"] = _pdfPage > 1;
+                payload["has_next"] = _pdfTotal > 0 && _pdfPage < _pdfTotal;
                 payload["width"] = _pdfWidth;
                 payload["pane"] = _panePercent;
                 payload["invert"] = _pdfInvert;
@@ -1584,6 +1598,9 @@ namespace AleAIDoc
 
             if (path == "/api/pdfrevert")
                 return PdfRevert(req);
+
+            if (path == "/api/pdfsearch")
+                return PdfSearch(req);
 
             if (path == "/api/pdfopen")                return PdfOpen(req);
 

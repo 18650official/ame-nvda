@@ -30,6 +30,16 @@
   var pdfWait = document.getElementById('pdfwait');
   var liveEl = document.getElementById('live');
   var docWrap = document.getElementById('docwrap');
+  var pager = document.getElementById('pager');
+  var pagelabel = document.getElementById('pagelabel');
+  var prevPageBtn = document.getElementById('prevpage');
+  var nextPageBtn = document.getElementById('nextpage');
+  var searchBar = document.getElementById('searchbar');
+  var searchInput = document.getElementById('searchinput');
+  var searchInfo = document.getElementById('searchinfo');
+  var searchPrevBtn = document.getElementById('searchprev');
+  var searchNextBtn = document.getElementById('searchnext');
+  var searchCloseBtn = document.getElementById('searchclose');
   var divider = document.getElementById('divider');
   var narrowBtn = document.getElementById('narrow');
   var wideBtn = document.getElementById('wide');
@@ -265,10 +275,12 @@
     if (pdf.page !== data.page) {
       pdf.page = data.page || 0;
       announce('第 ' + pdf.page + ' 页，共 ' + (pdf.total || '?') + ' 页');
-      // 锚点变了（助手跳页也算）：按钮上的页码要跟着改，但**不抢焦点**——
-      // 浏览模式下把焦点拽到页首，用户正在读的那一段就丢了。
-      renderBoundaryButtons();
-      scrollToCurrentPage();
+      updatePager();
+      if (pendingFocusPage === pdf.page) {
+        // 用户按的翻页：等正文渲染完再落焦点（poll 那边会处理）。
+      } else {
+        // 助手跳页：只换页，不抢焦点。
+      }
     }
     pdf.status = data.status || '';
     pdf.start = data.start || pdf.start;
@@ -334,25 +346,16 @@
     announce('左边占 ' + pdf.pane + '%');
   }
 
-  // 只滚动、不抢焦点：内容自己长出来时用这个，避免“读到 23 页末尾被弹回页首”。
+  // 一页一屏：换页就把视口退回这一页开头（就一页，不存在“读到中间被打断”）。
   function scrollToCurrentPage() {
-    var section = docEl.querySelector('section.pg[data-current="1"]');
-    if (!section) return;
-    var scroller = docScroll();
-    var top = section.getBoundingClientRect().top + scroller.scrollTop;
-    var bottom = top + section.getBoundingClientRect().height;
-    // 当前页已经有一部分在视野里就不动，别打断正在读的位置
-    if (top < scroller.scrollTop - 4 || bottom < scroller.scrollTop + 40) {
-      scroller.scrollTop = Math.max(0, top - 8);
-    }
+    docScroll().scrollTop = 0;
   }
 
-  // 把视口和焦点都移到当前页：翻页/接页之后，读屏的光标要落在这一页上。
+  // 把视口和焦点都移到当前页：只有用户明确翻页时才调用。
   function focusCurrentSection() {
     var section = docEl.querySelector('section.pg[data-current="1"]');
     var target = section || docEl;
-    var top = target.getBoundingClientRect().top + (docScroll().scrollTop);
-    docScroll().scrollTop = Math.max(0, top - 8);
+    docScroll().scrollTop = Math.max(0, target.getBoundingClientRect().top + docScroll().scrollTop - 8);
     if (section) {
       var first = section.querySelector('p:not(.pgmark), h1, h2, h3, h4, h5, h6, li');
       if (first && first !== document.activeElement) {
@@ -371,6 +374,7 @@
       if (!data || !data.ok) return;
       if (!data.pdf) {
         if (pdf.on) { pdf.on = false; document.body.classList.remove('pdf'); pdfBtn.hidden = true; invBtn.hidden = true; }
+        updatePager();
         return;
       }
       applyPdfMode(data);
@@ -378,68 +382,7 @@
     }).catch(function () { /* 宿主暂时不应答 */ });
   }
 
-  // 锚点跟着“读到哪”走，而不是第一次跳转的位置：
-  // 视口靠上 25% 那条线落在哪一页，哪一页就是当前页。
-  function pageAtReadingPosition() {
-    if (!pdf.on) return 0;
-    var sections = docEl.querySelectorAll('section.pg');
-    if (!sections.length) return 0;
-    var probe = docScroll().scrollTop + docScroll().clientHeight * 0.25;
-    var current = 0;
-    for (var i = 0; i < sections.length; i++) {
-      var top = sections[i].getBoundingClientRect().top + docScroll().scrollTop;
-      var height = sections[i].getBoundingClientRect().height;
-      if (top <= probe && top + height > probe) {
-        current = parseInt(sections[i].getAttribute('data-page'), 10);
-        break;
-      }
-      if (top <= probe) current = parseInt(sections[i].getAttribute('data-page'), 10);
-    }
-    return current || 0;
-  }
-
-  var scrollTimer = 0;
-  var prefetchedEnd = 0;
-  var suppressAnchorUntil = 0;
-  var userScrollingUntil = 0;
-
-  function onScrolled() {
-    if (!pdf.on) return;
-    // 只有“用户自己在滚”才更新锚点：程序性滚动（跳页后把视口挪到当前页、
-    // 内容增长引起的回流）不算，否则刚跳过去就被自己的滚动事件拽回去。
-    if (Date.now() > userScrollingUntil) return;
-    if (Date.now() < suppressAnchorUntil) return;
-    if (scrollTimer) window.clearTimeout(scrollTimer);
-    scrollTimer = window.setTimeout(function () {
-      scrollTimer = 0;
-      var here = pageAtReadingPosition();
-      // 只承认落在当前画布里的页：重排的一瞬间 DOM 还是旧的，
-      // 旧页（比如 1、2 页）会把锚点又拽回去，来回拉锯。
-      if (here && (here < pdf.start || here > pdf.end)) return;
-      if (here && here !== pdf.page) {
-        // 锚点更新：落在画布内就只移动锚点，落在边界外才补页。
-        goPdf({ page: here });
-        announce('第 ' + here + ' 页');
-        return;
-      }
-      // 读到画布末尾、又快到底了：把下一页接上（anchor 不动，纯预取）。
-      if (here && here === pdf.end && pdf.hasNext) {
-        var scroller = docScroll();
-        var remaining = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-        if (remaining < scroller.clientHeight * 1.2 && prefetchedEnd !== pdf.end) {
-          prefetchedEnd = pdf.end;
-          goPdf({ page: pdf.end + 1, follow: false });
-        }
-      }
-    }, 220);
-  }
-
   function goPdf(payload) {
-    // 程序性跳转之后的 0.8 秒内，不按“读到哪”去改锚点：
-    // 否则刚跳到第 22 页，滚动事件又把锚点拽回上一页，来回拉锯。
-    if (payload && payload.follow !== false) {
-      suppressAnchorUntil = Date.now() + 1500;
-    }
     return fetch('/api/pdfgo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -501,50 +444,33 @@
     return true;
   }
 
-  // 画布首尾的两个按钮：只在还有上一页/下一页时出现，屏幕阅读器能定位到。
-  // 页码一律从“文档里真正写着的那一页”取（data-current），不看轮询里的 pdf.page——
-  // 助手跳页时轮询会晚一拍，按钮就会还挂着旧页码，点下去把人带回旧位置。
+  // 画布首尾的按钮已经取消：翻页改由底部实体栏和 Ctrl+上下负责，
+  // 页码就是 PDF 页码，前端不再猜“读到哪一页”。
   function currentPageInDom() {
     var here = docEl.querySelector('section.pg[data-current="1"]');
     if (!here) return 0;
     return parseInt(here.getAttribute('data-page'), 10) || 0;
   }
 
-  function renderBoundaryButtons() {
-    var old = docEl.querySelectorAll('.pagejump');
-    for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
-    if (!pdf.on) return;
-
-    var current = currentPageInDom() || pdf.page || 1;
-    var start = pdf.start || current;
-    var end = pdf.end || current;
+  function updatePager() {
+    var on = !!pdf.on;
+    pager.hidden = !on;
+    if (!on) return;
+    var page = currentPageInDom() || pdf.page || 1;
     var total = pdf.total || 0;
-    var prevTarget = Math.max(1, start - 1);
-    var nextTarget = total > 0 ? Math.min(total, end + 1) : end + 1;
-    var showPrev = start > 1;
-    var showNext = total > 0 ? end < total : true;
+    pagelabel.textContent = total ? '第 ' + page + ' 页 / 共 ' + total + ' 页' : '第 ' + page + ' 页';
+    prevPageBtn.disabled = page <= 1;
+    nextPageBtn.disabled = total > 0 && page >= total;
+  }
 
-    function make(isNext, target) {
-      var wrap = document.createElement('p');
-      wrap.className = 'pagejump';
-      var button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'pagejump-btn';
-      button.textContent = isNext
-        ? '查看下一页（第 ' + target + ' 页）'
-        : '查看上一页（第 ' + target + ' 页）';
-      button.setAttribute('aria-label', button.textContent);
-      button.addEventListener('click', function () {
-        rememberFocus();
-        pendingFocusPage = target;
-        queuePage(target);
-      });
-      wrap.appendChild(button);
-      return wrap;
-    }
-
-    if (showPrev) docEl.insertBefore(make(false, prevTarget), docEl.firstChild);
-    if (showNext) docEl.appendChild(make(true, nextTarget));
+  function stepPage(delta) {
+    var page = currentPageInDom() || pdf.page || 1;
+    var total = pdf.total || 0;
+    var target = page + delta;
+    if (target < 1) return;
+    if (total > 0 && target > total) return;
+    pendingFocusPage = target;
+    queuePage(target);
   }
 
   function pdfZoom(step) {
@@ -579,43 +505,27 @@
         return;
       }
       if (textChanged || !state.rendered) {
-        var anchor = scrollAnchor();
-        var oldPages = state.pages || [];
-        var newPages = sectionPagesOf(state.text);
-        var prefixSame = oldPages.length > 0 && newPages.length >= oldPages.length;
-        if (prefixSame) {
-          for (var q = 0; q < oldPages.length; q++) {
-            if (oldPages[q] !== newPages[q]) { prefixSame = false; break; }
-          }
+        // 一页一屏：每次换页都整块重画，不做“追加/保留位置”的花样——
+        // 页面短，重画没有代价，页码也永远对得上。
+        renderDocument(state.text);
+        state.pages = sectionPagesOf(state.text);
+        updatePager();
+        if (state.first) {
+          state.first = false;
+          docScroll().scrollTop = 0;
         }
-        var appended = false;
-        if (prefixSame && newPages.length > oldPages.length) {
-          appended = appendSections(state.text);
-        }
-        if (!appended) {
-          renderDocument(state.text);
-        }
-        state.pages = newPages;
-        renderBoundaryButtons();
-        if (!appended) {
-          if (state.first) {
-            state.first = false;
-            docScroll().scrollTop = 0;
-          } else {
-            restoreScroll(anchor);
-          }
-        }
-        // 焦点：只有用户明确跳页，或原来的焦点块已经不存在了，才动焦点。
+        // 焦点：只有用户明确翻页（按钮/Ctrl+上下）才落到页首，其余不动，
+        // 免得读到一半被弹回顶上。
         var explicit = pendingFocusPage && pendingFocusPage === currentPageInDom();
         if (explicit) {
           pendingFocusPage = 0;
           focusMemory = null;
           focusCurrentSection();
-        } else {
-          var restored = focusMemory ? restoreFocus() : false;
-          if (focusMemory) focusMemory = null;
-          if (!restored && !appended) scrollToCurrentPage();
+        } else if (focusMemory) {
+          restoreFocus();
+          focusMemory = null;
         }
+        if (searchBar.hidden === false) runSearch(true);
         if (panel.hidden === false) loadHistory();
       } else if (changed) {
         state.first = false;
@@ -815,18 +725,27 @@
     var tag = (event.target && event.target.tagName) || '';
     var typing = tag === 'INPUT' || tag === 'TEXTAREA';
 
+    // Ctrl+F：查找。焦点在查找框里时不重复开。
+    if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && (event.key === 'f' || event.key === 'F')) {
+      if (!typing) {
+        openSearch();
+        event.preventDefault();
+        return;
+      }
+    }
+
     // Ctrl+上/下：翻页。和 Ctrl+= 一样，属于“哪种键盘都有的键”。
-    // 连按不逐次请求：先攒着，停手 500 毫秒后按锚点位置一次跳到位。
+    // 连按不逐次请求：先攒着，停手 500 毫秒后一次跳到位。
     if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && pdf.on) {
       if (event.key === 'ArrowDown') {
         rememberFocus();
-        queuePage(Math.min(pdf.total || pdf.end + 1, (pendingPage || pdf.page) + 1));
+        stepPage(1);
         event.preventDefault();
         return;
       }
       if (event.key === 'ArrowUp') {
         rememberFocus();
-        queuePage(Math.max(1, (pendingPage || pdf.page) - 1));
+        stepPage(-1);
         event.preventDefault();
         return;
       }
@@ -1219,18 +1138,155 @@
     }
   };
 
-  // 字号只有一个来源：宿主的 viewer-ui.json，页面自己不做第二份记忆。
-  docScroll().addEventListener('scroll', onScrolled, { passive: true });
-  // 用户真的在滚：滚轮、触摸、方向键/空格/翻页键。程序性滚动不会经过这里。
-  function markUserScroll() { userScrollingUntil = Date.now() + 1500; }
-  docScroll().addEventListener('wheel', markUserScroll, { passive: true });
-  docScroll().addEventListener('touchmove', markUserScroll, { passive: true });
-  docScroll().addEventListener('pointerdown', markUserScroll, { passive: true });
-  document.addEventListener('keydown', function (event) {
-    if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].indexOf(event.key) >= 0) {
-      markUserScroll();
+  // ---------------------------------------------------------------- 查找
+  //
+  // Ctrl+F 在本页文字里找，命中处用 <mark> 标出来，Enter/Shift+Enter 上下跳；
+  // 本页没有就去问宿主“已缓存的页里有没有”（宿主查解析进程，不重新识别）。
+
+  var hits = [];
+  var hitIndex = -1;
+
+  function clearHighlights() {
+    var marks = docEl.querySelectorAll('mark.hit');
+    for (var i = 0; i < marks.length; i++) {
+      var mark = marks[i];
+      var parent = mark.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(mark.textContent), mark);
+      parent.normalize();
     }
-  }, true);
+    hits = [];
+    hitIndex = -1;
+  }
+
+  function highlightQuery(query) {
+    clearHighlights();
+    if (!query) return;
+    var lowered = query.toLowerCase();
+    var walker = document.createTreeWalker(docEl, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        if (!node.nodeValue || !node.nodeValue.toLowerCase().indexOf) return NodeFilter.FILTER_REJECT;
+        if (node.parentNode && /^(SCRIPT|STYLE|MARK)$/.test(node.parentNode.tagName)) return NodeFilter.FILTER_REJECT;
+        if (docEl.ownerDocument.defaultView.getComputedStyle) {
+          var style = window.getComputedStyle(node.parentNode);
+          if (style && style.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        }
+        return node.nodeValue.toLowerCase().indexOf(lowered) >= 0
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_REJECT;
+      }
+    });
+    var targets = [];
+    var node;
+    while ((node = walker.nextNode())) targets.push(node);
+    for (var t = 0; t < targets.length; t++) {
+      var text = targets[t].nodeValue;
+      var lower = text.toLowerCase();
+      var at = lower.indexOf(lowered);
+      if (at < 0) continue;
+      var span = document.createElement('span');
+      var last = 0;
+      while (at >= 0) {
+        if (at > last) span.appendChild(document.createTextNode(text.slice(last, at)));
+        var mark = document.createElement('mark');
+        mark.className = 'hit';
+        mark.textContent = text.slice(at, at + query.length);
+        span.appendChild(mark);
+        hits.push(mark);
+        last = at + query.length;
+        at = lower.indexOf(lowered, last);
+      }
+      if (last < text.length) span.appendChild(document.createTextNode(text.slice(last)));
+      targets[t].parentNode.replaceChild(span, targets[t]);
+      span.normalize ? span.normalize() : null;
+    }
+  }
+
+  function showHit(delta) {
+    if (!hits.length) return;
+    if (hitIndex >= 0 && hits[hitIndex]) hits[hitIndex].classList.remove('current');
+    hitIndex = (hitIndex + delta + hits.length) % hits.length;
+    var mark = hits[hitIndex];
+    mark.classList.add('current');
+    var scroller = docScroll();
+    var top = mark.getBoundingClientRect().top + scroller.scrollTop;
+    scroller.scrollTop = Math.max(0, top - scroller.clientHeight * 0.3);
+    searchInfo.textContent = '第 ' + (hitIndex + 1) + ' / ' + hits.length + ' 处';
+  }
+
+  function searchElsewhere(query) {
+    searchInfo.textContent = '本页没有，正在找已读过的页…';
+    fetch('/api/pdfsearch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ q: query, limit: 20 })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      var list = (data && data.hits) || [];
+      if (!list.length) {
+        searchInfo.textContent = '没有找到「' + query + '」（只搜已经读过的页）';
+        return;
+      }
+      var pages = list.map(function (item) { return item.page; });
+      searchInfo.textContent = '本页没有；已读过的第 ' + pages.join('、') + ' 页有 ' + list.length + ' 处，按下一个跳过去';
+      pendingSearchJump = pages[0];
+    }).catch(function () {
+      searchInfo.textContent = '搜索服务没有响应';
+    });
+  }
+
+  var pendingSearchJump = 0;
+
+  function runSearch(keepIndex) {
+    var query = String(searchInput.value || '').trim();
+    if (!query) {
+      clearHighlights();
+      searchInfo.textContent = '';
+      return;
+    }
+    if (!keepIndex) hitIndex = -1;
+    highlightQuery(query);
+    if (hits.length) {
+      showHit(keepIndex ? 0 : 1);
+    } else if (pendingSearchJump) {
+      goPdf({ page: pendingSearchJump });
+      pendingSearchJump = 0;
+    } else {
+      searchElsewhere(query);
+    }
+  }
+
+  function openSearch() {
+    searchBar.hidden = false;
+    searchInput.focus();
+    searchInput.select();
+  }
+
+  function closeSearch() {
+    searchBar.hidden = true;
+    clearHighlights();
+    searchInfo.textContent = '';
+    if (docEl.focus) docEl.focus();
+  }
+
+  searchInput.addEventListener('input', function () { runSearch(false); });
+  searchInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (event.shiftKey) { if (hits.length) showHit(-1); else runSearch(false); }
+      else { if (hits.length) showHit(1); else runSearch(false); }
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeSearch();
+    }
+  });
+  searchNextBtn.addEventListener('click', function () { if (hits.length) showHit(1); else runSearch(false); });
+  searchPrevBtn.addEventListener('click', function () { if (hits.length) showHit(-1); else runSearch(false); });
+  searchCloseBtn.addEventListener('click', closeSearch);
+
+  prevPageBtn.addEventListener('click', function () { stepPage(-1); });
+  nextPageBtn.addEventListener('click', function () { stepPage(1); });
+
+  // 字号只有一个来源：宿主的 viewer-ui.json，页面自己不做第二份记忆。
   poll();
   pollPdf();
   window.setInterval(poll, 500);

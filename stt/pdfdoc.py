@@ -1518,6 +1518,55 @@ class Pdf:
             target.unlink()
         return {"ok": True, "page": index + 1, "reverted": True}
 
+    def search_cached(self, query: str, limit: int = 20) -> list[dict]:
+        """在已经算过的页里找关键词（不重新 OCR、不调模型）。
+
+        Ctrl+F 要能“全书找”，但扫描本重新识别一页要几秒，所以只搜缓存：
+        已经翻过的页立刻有结果，没翻过的等翻到再搜。
+        """
+        needle = (query or "").strip()
+        if len(needle) < 1:
+            return []
+        lowered = needle.lower()
+        hits: list[dict] = []
+        sources = [
+            (self._vision_dir(), "*.json", "markdown"),
+            (self._cache_dir / self.digest[:16], "*.json", "markdown"),
+            (self.work / "edited", "*.md", None),
+        ]
+        seen: set[int] = set()
+        for folder, pattern, key in sources:
+            if not folder.is_dir():
+                continue
+            for path in folder.glob(pattern):
+                try:
+                    page = int(path.stem.split("-")[0])
+                except ValueError:
+                    continue
+                if page in seen or not 1 <= page <= self.total:
+                    continue
+                try:
+                    raw = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if key:
+                    try:
+                        text = json.loads(raw).get(key) or ""
+                    except ValueError:
+                        continue
+                else:
+                    text = raw
+                index = text.lower().find(lowered)
+                if index < 0:
+                    continue
+                seen.add(page)
+                start = max(0, index - 30)
+                snippet = text[start : index + len(needle) + 40].replace("\n", " ")
+                hits.append({"page": page, "snippet": ("…" if start else "") + snippet + "…"})
+                if len(hits) >= limit:
+                    return sorted(hits, key=lambda item: item["page"])
+        return sorted(hits, key=lambda item: item["page"])
+
     # -- 目录 -------------------------------------------------------------
 
     def outline(self, toc_pages: int = 2) -> dict:

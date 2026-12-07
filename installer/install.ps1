@@ -474,7 +474,7 @@ function Find-AleWheelInMirror {
 function Get-AleWheelUrls {
     param([string]$Name, [string]$File, [string]$OfficialUrl)
     $urls = New-Object System.Collections.ArrayList
-    foreach ($mirror in @('https://pypi.tuna.tsinghua.edu.cn', 'https://mirrors.aliyun.com/pypi')) {
+    foreach ($mirror in @('https://pypi.tuna.tsinghua.edu.cn', 'https://mirrors.ustc.edu.cn/pypi', 'https://mirrors.aliyun.com/pypi')) {
         try {
             $found = Find-AleWheelInMirror -MirrorBase $mirror -Name $Name -File $File
         } catch {
@@ -695,6 +695,47 @@ function Invoke-AleDownload {
     }
 }
 
+function Sort-AleUrlsBySpeed {
+    # 每个地址先拉 1 MB 测速，按实测速度从快到慢排；一个都连不上就保持原顺序。
+    param([string[]]$Urls, $Sync)
+    $measured = @()
+    foreach ($url in $Urls) {
+        $kbps = 0
+        try {
+            $request = New-AleWebRequest -Url $url -Method 'GET'
+            $request.Timeout = 20000
+            $request.ReadWriteTimeout = 20000
+            $request.AddRange(0, 1048575)
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $response = $request.GetResponse()
+            try {
+                $stream = $response.GetResponseStream()
+                $buffer = New-Object byte[] 65536
+                $got = 0
+                while ($got -lt 1048576) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    $got += $read
+                }
+            } finally {
+                $response.Close()
+            }
+            $watch.Stop()
+            if ($watch.Elapsed.TotalSeconds -gt 0.05 -and $got -gt 65536) {
+                $kbps = [int]($got / 1024 / $watch.Elapsed.TotalSeconds)
+            }
+        } catch {
+            $kbps = 0
+        }
+        $measured += [pscustomobject]@{ Url = $url; Kbps = $kbps }
+        Add-AleLog $Sync ('  测速 {0,6} KB/s  {1}' -f $kbps, $url)
+    }
+    $ok = @($measured | Where-Object { $_.Kbps -gt 0 } | Sort-Object Kbps -Descending)
+    if ($ok.Count -eq 0) { return $Urls }
+    $rest = @($measured | Where-Object { $_.Kbps -le 0 } | ForEach-Object { $_.Url })
+    return @($ok | ForEach-Object { $_.Url }) + $rest
+}
+
 function Invoke-AleDownloadFromUrls {
     param(
         [string[]]$Urls,
@@ -706,6 +747,13 @@ function Invoke-AleDownloadFromUrls {
         [long]$MinBytes = 0
     )
     $lastError = $null
+    # 先量一下每个候选地址的实际速度，把最快的排到前面。
+    # 目的：在纯国内家用网、无代理的环境里，不要因为“先试了慢的那个”卡在 100 KB/s。
+    if ($Urls.Count -gt 1) {
+        try {
+            $Urls = @(Sort-AleUrlsBySpeed -Urls $Urls -Sync $Sync)
+        } catch { }
+    }
     for ($index = 0; $index -lt $Urls.Count; $index++) {
         $url = $Urls[$index]
         $isLast = ($index -eq ($Urls.Count - 1))

@@ -70,6 +70,8 @@
   var pendingPage = 0;
   // 重新排版后要把焦点放回“同一页的同一块”，不能让读屏跳到开头。
   var focusMemory = null;
+  // 只有用户明确跳页（按钮/快捷键）才把焦点挪过去；内容自己长出来时不抢焦点。
+  var pendingFocusPage = 0;
 
   var parser = window.markdownit({
     html: true,
@@ -185,6 +187,47 @@
     state.rendered = true;
   }
 
+  // 画布往后接页时只把新的那几块追加进去，不重建整篇。
+  // 这一条是给浏览模式用的：整篇 innerHTML 重写会让 NVDA 的虚拟缓冲区
+  // 一直停在旧内容上，用户以为“页面没变”；追加则是一次文本插入事件。
+  function sectionPagesOf(text) {
+    var out = [];
+    var re = /data-page="(\d+)"/g;
+    var match;
+    while ((match = re.exec(text || '')) !== null) out.push(parseInt(match[1], 10));
+    return out;
+  }
+
+  function appendSections(text) {
+    var existing = docEl.querySelectorAll('section.pg');
+    var known = {};
+    for (var i = 0; i < existing.length; i++) {
+      known[existing[i].getAttribute('data-page')] = true;
+    }
+    var pages = sectionPagesOf(text);
+    var startIndex = -1;
+    for (var p = 0; p < pages.length; p++) {
+      if (!known[String(pages[p])]) { startIndex = p; break; }
+    }
+    if (startIndex < 0) return false;
+    // 找到第 startIndex 个 section 在原文里的起点，剩下的整体渲染后追加
+    var marker = 'data-page="' + pages[startIndex] + '"';
+    var at = text.indexOf(marker);
+    if (at < 0) return false;
+    var sectionStart = text.lastIndexOf('<section', at);
+    if (sectionStart < 0) return false;
+    var tail = text.slice(sectionStart);
+    var holder = document.createElement('div');
+    holder.innerHTML = sanitize(parser.render(tail));
+    var nodes = Array.prototype.slice.call(holder.childNodes);
+    for (var n = 0; n < nodes.length; n++) {
+      docEl.appendChild(nodes[n]);
+    }
+    renderMath(docEl);
+    highlightAll(docEl);
+    return true;
+  }
+
   function updateHeader(data) {
     if (data.name) {
       var name = data.name;
@@ -199,8 +242,7 @@
     var zoom = data.zoom || 100;
     if (pdf.on) {
       setStatus('原页 ' + (pdf.page || '—') + '/' + (pdf.total || '?') + ' · 文字 ' + zoom + '%', 'live');
-    } else {
-      var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
+    } else {      var stamp = data.updated ? ' · 更新于 ' + data.updated : '';
       setStatus('实时渲染 · ' + zoom + '%' + stamp, 'live');
     }
   }
@@ -223,10 +265,10 @@
     if (pdf.page !== data.page) {
       pdf.page = data.page || 0;
       announce('第 ' + pdf.page + ' 页，共 ' + (pdf.total || '?') + ' 页');
-      // 翻页后右窗格从这一页开头读起：把文档滚到当前页那一块。
-      if (pdf.shownPage && pdf.shownPage !== pdf.page) {
-        window.setTimeout(focusCurrentSection, 60);
-      }
+      // 锚点变了（助手跳页也算）：按钮上的页码要跟着改，但**不抢焦点**——
+      // 浏览模式下把焦点拽到页首，用户正在读的那一段就丢了。
+      renderBoundaryButtons();
+      scrollToCurrentPage();
     }
     pdf.status = data.status || '';
     pdf.start = data.start || pdf.start;
@@ -290,6 +332,19 @@
     applyPane(pdf.pane + delta);
     setPane({ delta: delta });
     announce('左边占 ' + pdf.pane + '%');
+  }
+
+  // 只滚动、不抢焦点：内容自己长出来时用这个，避免“读到 23 页末尾被弹回页首”。
+  function scrollToCurrentPage() {
+    var section = docEl.querySelector('section.pg[data-current="1"]');
+    if (!section) return;
+    var scroller = docScroll();
+    var top = section.getBoundingClientRect().top + scroller.scrollTop;
+    var bottom = top + section.getBoundingClientRect().height;
+    // 当前页已经有一部分在视野里就不动，别打断正在读的位置
+    if (top < scroller.scrollTop - 4 || bottom < scroller.scrollTop + 40) {
+      scroller.scrollTop = Math.max(0, top - 8);
+    }
   }
 
   // 把视口和焦点都移到当前页：翻页/接页之后，读屏的光标要落在这一页上。
@@ -447,33 +502,49 @@
   }
 
   // 画布首尾的两个按钮：只在还有上一页/下一页时出现，屏幕阅读器能定位到。
+  // 页码一律从“文档里真正写着的那一页”取（data-current），不看轮询里的 pdf.page——
+  // 助手跳页时轮询会晚一拍，按钮就会还挂着旧页码，点下去把人带回旧位置。
+  function currentPageInDom() {
+    var here = docEl.querySelector('section.pg[data-current="1"]');
+    if (!here) return 0;
+    return parseInt(here.getAttribute('data-page'), 10) || 0;
+  }
+
   function renderBoundaryButtons() {
     var old = docEl.querySelectorAll('.pagejump');
     for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
     if (!pdf.on) return;
 
-    function make(direction) {
+    var current = currentPageInDom() || pdf.page || 1;
+    var start = pdf.start || current;
+    var end = pdf.end || current;
+    var total = pdf.total || 0;
+    var prevTarget = Math.max(1, start - 1);
+    var nextTarget = total > 0 ? Math.min(total, end + 1) : end + 1;
+    var showPrev = start > 1;
+    var showNext = total > 0 ? end < total : true;
+
+    function make(isNext, target) {
       var wrap = document.createElement('p');
       wrap.className = 'pagejump';
       var button = document.createElement('button');
       button.type = 'button';
       button.className = 'pagejump-btn';
-      var isNext = direction > 0;
-      var target = pdf.page + direction;
       button.textContent = isNext
         ? '查看下一页（第 ' + target + ' 页）'
         : '查看上一页（第 ' + target + ' 页）';
       button.setAttribute('aria-label', button.textContent);
       button.addEventListener('click', function () {
         rememberFocus();
+        pendingFocusPage = target;
         queuePage(target);
       });
       wrap.appendChild(button);
       return wrap;
     }
 
-    if (pdf.hasPrev) docEl.insertBefore(make(-1), docEl.firstChild);
-    if (pdf.hasNext) docEl.appendChild(make(1));
+    if (showPrev) docEl.insertBefore(make(false, prevTarget), docEl.firstChild);
+    if (showNext) docEl.appendChild(make(true, nextTarget));
   }
 
   function pdfZoom(step) {
@@ -509,18 +580,42 @@
       }
       if (textChanged || !state.rendered) {
         var anchor = scrollAnchor();
-        renderDocument(state.text);
-        renderBoundaryButtons();
-        if (state.first) {
-          state.first = false;
-          docScroll().scrollTop = 0;
-        } else {
-          restoreScroll(anchor);
+        var oldPages = state.pages || [];
+        var newPages = sectionPagesOf(state.text);
+        var prefixSame = oldPages.length > 0 && newPages.length >= oldPages.length;
+        if (prefixSame) {
+          for (var q = 0; q < oldPages.length; q++) {
+            if (oldPages[q] !== newPages[q]) { prefixSame = false; break; }
+          }
         }
-        // 焦点顺序：先找回原来的那块（同一页同一段），找不回来才落到当前页开头。
-        var restored = focusMemory ? restoreFocus() : false;
-        if (focusMemory) focusMemory = null;
-        if (!restored && pdf.on) focusCurrentSection();
+        var appended = false;
+        if (prefixSame && newPages.length > oldPages.length) {
+          appended = appendSections(state.text);
+        }
+        if (!appended) {
+          renderDocument(state.text);
+        }
+        state.pages = newPages;
+        renderBoundaryButtons();
+        if (!appended) {
+          if (state.first) {
+            state.first = false;
+            docScroll().scrollTop = 0;
+          } else {
+            restoreScroll(anchor);
+          }
+        }
+        // 焦点：只有用户明确跳页，或原来的焦点块已经不存在了，才动焦点。
+        var explicit = pendingFocusPage && pendingFocusPage === currentPageInDom();
+        if (explicit) {
+          pendingFocusPage = 0;
+          focusMemory = null;
+          focusCurrentSection();
+        } else {
+          var restored = focusMemory ? restoreFocus() : false;
+          if (focusMemory) focusMemory = null;
+          if (!restored && !appended) scrollToCurrentPage();
+        }
         if (panel.hidden === false) loadHistory();
       } else if (changed) {
         state.first = false;

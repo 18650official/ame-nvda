@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any, Callable
 
@@ -102,6 +103,24 @@ class SettingsDialog(wx.Dialog):
 
     def _build(self) -> None:
         outer = wx.BoxSizer(wx.VERTICAL)
+
+        # 最上面一行：导出诊断包。测试者反馈 bug 时先按这个，不用自己去找日志。
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        self.report_button = wx.Button(self, label="导出诊断包")
+        self.report_button.SetName("导出诊断包")
+        self.report_button.SetToolTip(
+            "把带时间戳的日志、最近的截图、转写源文件和它们的哈希打成一个 zip，"
+            "放到下载文件夹，文件名是 AME_REPORT_时间_用户名.zip"
+        )
+        self.report_hint = wx.StaticText(
+            self, label="导出日志、最近截图和转写记录（发给我们定位问题）"
+        )
+        self.report_hint.SetName("导出诊断包说明")
+        top.Add(self.report_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        top.Add(self.report_hint, 1, wx.ALIGN_CENTER_VERTICAL)
+        outer.Add(top, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        self.report_button.Bind(wx.EVT_BUTTON, self._on_export_report)
+
         scroll = wx.ScrolledWindow(self, style=wx.VSCROLL)
         scroll.SetScrollRate(0, 16)
         scroll.SetName("设置内容")
@@ -279,6 +298,46 @@ class SettingsDialog(wx.Dialog):
         finally:
             dialog.Destroy()
         self.status.SetLabel("隐私设置已更新；撤回同意后重启 NVDA 生效")
+
+    def _on_export_report(self, _event: wx.CommandEvent) -> None:
+        """一键导出诊断包：后台打包，完成后把路径念出来。"""
+        import report as report_mod
+
+        self.report_button.Disable()
+        self.status.SetLabel("正在打包诊断包……")
+        config_dir = getattr(self.settings, "config_dir", None)
+        if config_dir is None:
+            self.status.SetLabel("导出失败：找不到配置目录")
+            self.report_button.Enable()
+            return
+
+        def worker() -> None:
+            try:
+                path = report_mod.build_report(config_dir)
+                wx.CallAfter(self._report_done, str(path), "")
+            except Exception as exc:  # noqa: BLE001
+                wx.CallAfter(self._report_done, "", str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _report_done(self, path: str, error: str) -> None:
+        self.report_button.Enable()
+        if error:
+            self.status.SetLabel("导出失败：" + error)
+            try:
+                import ui
+
+                ui.message("导出诊断包失败：" + error)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self.status.SetLabel("已导出：" + path)
+        try:
+            import ui
+
+            ui.message("诊断包已导出到下载文件夹：" + os.path.basename(path))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_test(self, _event: wx.CommandEvent) -> None:
         if not self.on_test:

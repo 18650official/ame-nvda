@@ -107,6 +107,19 @@ The Bilibili click captcha is understood from its prompt text and located on scr
 
 ![Assistant and reader](docs/images/chat-and-pdf.png)
 
+## Reporting a bug: one-click diagnostics
+
+Press **NVDA+Ctrl+Space**, then use **Export diagnostics** at the very top of the settings dialog. It writes
+
+```
+AME_REPORT_20261208_013000_youruser.zip
+```
+
+to your Downloads folder, containing the timestamped event log (`logs/`), recent screenshots (`shots/`),
+sessions, the PDF transcription sources and corrections, the configuration with the API key redacted,
+and `manifest.json` with a SHA256 for every file so a specific transcription can be traced back.
+
+Send that single file; you do not have to hunt for logs.
 ## Configuration and privacy
 
 - Settings live in `%APPDATA%\nvda\ale-ai\config.json` and survive upgrades.

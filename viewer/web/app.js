@@ -218,6 +218,11 @@
       }
     }
     pdf.status = data.status || '';
+    // 反色由宿主决定，页面只照着画——插图也是宿主按同一个开关挑的。
+    if (typeof data.invert === 'boolean') {
+      document.body.classList.toggle('noinvert', !data.invert);
+      invBtn.setAttribute('aria-pressed', data.invert ? 'true' : 'false');
+    }
     // 原页的“缩放”就是把图片渲染得更宽：1400 像素宽算 100%，铺满窗格。
     var percent = Math.round((pdf.width || 1400) / 1400 * 100);
     pdfImg.style.setProperty('--pdfw', percent + '%');
@@ -466,9 +471,14 @@
   });
 
   invBtn.addEventListener('click', function () {
-    var off = !document.body.classList.contains('noinvert');
-    document.body.classList.toggle('noinvert', off);
-    invBtn.setAttribute('aria-pressed', off ? 'false' : 'true');
+    // 反色状态存在宿主里：页面和插图必须用同一套，否则深窗口里会跳出一张白底图。
+    fetch('/api/pdfcolor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toggle: '1' })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (data && data.ok) applyPdfMode(data);
+    }).catch(function () { });
   });
 
   // 分隔条：鼠标拖动（拖动时只改样式，松手才告诉宿主）、‹ › 按钮、左右箭头。

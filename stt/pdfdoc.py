@@ -945,11 +945,13 @@ class Pdf:
         self._vision_note: dict[int, str] = {}
         # 每段图的宽度：1280 是实测“看图能读清下标、又不会被传输层缩小”的值。
         self.band_width = 1280
+        self.vision_mode = "all"
         try:
             import pdfvision
 
             settings = pdfvision.load_api_settings()
             self.band_width = max(960, min(1600, int(settings.get("band_width") or 1280)))
+            self.vision_mode = str(settings.get("mode") or "all")
         except Exception:  # noqa: BLE001
             pass
 
@@ -1095,18 +1097,19 @@ class Pdf:
         started = _now()
         heads = self._toc_heads(index)
 
-        # 扫描页优先交给“看图会话”：它能把上下标、∅、φ 这些 OCR 一定会丢的东西
-        # 读对。本地 OCR 退居兜底——网络不通、没配 key、模型抽风时仍然能读。
-        if kind == "scan" and not force:
+        # 看图转写：扫描页用它把上下标、∅、φ 读对；文字版也走它，但额外把这一页的
+        # 文字层当“符号字典”一起发过去——统一两条路，避免生成软件差异带来的格式漂移。
+        # 本地 OCR / 文字层提取退居兜底：没 key、断网、模型抽风时仍然能读。
+        if not force and self._vision_allowed(kind):
             cached_vision = self._vision_cached(index)
             if cached_vision:
                 return cached_vision
             try:
-                return self._vision_page(index)
+                return self._vision_page(index, kind)
             except Exception as exc:  # noqa: BLE001
                 vision_error = str(exc)
                 self._vision_note[index] = vision_error
-                _log("vision 失败，退回本地 OCR：%s" % vision_error)
+                _log("vision 失败，退回本地解析：%s" % vision_error)
 
         blocks: list[dict] = []
         images = 0
@@ -1333,8 +1336,29 @@ class Pdf:
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
+    def _vision_allowed(self, kind: str) -> bool:
+        """哪些页交给看图会话。
+
+        `vision_mode`：
+          * "all"（默认）——文字版和扫描版都走模型，统一标准；
+          * "auto"——只有扫描页走模型，文字版用本地文字层（快、省钱）；
+          * "off"——全本地。
+        文字版这一路会把文字层当参考一起发送，所以比纯扫描版多几百个 token。
+        """
+        if kind not in ("text", "scan"):
+            return False
+        mode = (self.vision_mode or "all").strip().lower()
+        if mode == "off":
+            return False
+        if mode == "auto" and kind != "scan":
+            return False
+        try:
+            return self._vision().available
+        except Exception:  # noqa: BLE001
+            return False
+
     def _vision(self):
-        """渲染器自己的看图会话，惰性创建；不可用就抛错，让调用方退回 OCR。"""
+        """渲染器自己的看图会话，惰性创建；不可用就抛错，让调用方退回本地解析。"""
         import pdfvision
 
         if self._vision_session is None:
@@ -1369,7 +1393,29 @@ class Pdf:
             "cached": True,
         }
 
-    def _vision_page(self, index: int) -> dict:
+    def _text_layer(self, index: int, max_chars: int = 4000) -> str:
+        """这一页自带的文字层，原样交给模型当符号字典。
+
+        文字层的好处是字符准确、上下标常在（只是顺序和标题层级不可信）；
+        正好补看图时“符号长得像但读不准”的短板。
+        """
+        page = self._doc[index]
+        try:
+            textpage = page.get_textpage()
+            try:
+                chars = textpage.count_chars()
+                if chars <= 0:
+                    return ""
+                text = textpage.get_text_range(0, min(chars, max_chars)) or ""
+            finally:
+                textpage.close()
+        finally:
+            page.close()
+        text = text.replace("\r", "\n")
+        lines = [line.strip() for line in text.splitlines()]
+        return "\n".join(line for line in lines if line).strip()
+
+    def _vision_page(self, index: int, kind: str = "") -> dict:
         """渲三段 → 交给会话 → 把插图标记换成真图片 → 存下来。"""
         import pdfvision
 
@@ -1378,8 +1424,17 @@ class Pdf:
             bands = pdfvision.render_bands(page, width=self.band_width)
         finally:
             page.close()
+        # 文字版：把这一页的文字层一起发过去当参考。扫描版没有文字层，传空串。
+        hint = ""
+        if kind == "text":
+            try:
+                hint = self._text_layer(index)
+            except Exception as exc:  # noqa: BLE001
+                _log("取文字层失败：%s" % exc)
         session = self._vision()
-        result = session.page_markdown(index + 1, bands, total=self.total)
+        result = session.page_markdown(
+            index + 1, bands, total=self.total, text_hint=hint
+        )
         markdown = result["markdown"]
         # 插图坐标管理器：模型只给“哪张图、哪块坐标”，图由我们从上传的那份里裁。
         figures = 0

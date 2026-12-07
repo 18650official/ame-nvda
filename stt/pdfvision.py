@@ -93,6 +93,9 @@ def load_api_settings() -> dict[str, Any]:
         "model": str(api.get("vision_model") or api.get("model") or "deepseek-chat"),
         "timeout": int(vision.get("vision_timeout") or 180),
         "enabled": bool(vision.get("vision", True)),
+        # all=文字版和扫描版都走模型（默认）；auto=只有扫描页走；off=全本地
+        "mode": str(vision.get("vision_mode") or "all").strip().lower(),
+        "band_width": int(vision.get("band_width") or 1280),
     }
 
 
@@ -214,11 +217,26 @@ class FigureManager:
                     crop = image.crop((x0, y0, x1, y1))
                     target = self._image_path(page, counter)
                     crop.save(target, format="PNG", optimize=True)
+                    # 白底黑线的图在深色窗口里是一块刺眼的白。这里顺手存一份反色版，
+                    # 由窗口按“当前是不是反色显示”决定用哪张；彩色照片不反色。
+                    dark_src = ""
+                    if mostly_white(crop):
+                        try:
+                            from PIL import ImageOps
+
+                            dark_target = target.with_name(target.stem + "-dark.png")
+                            ImageOps.invert(crop.convert("RGB")).save(
+                                dark_target, format="PNG", optimize=True
+                            )
+                            dark_src = f"images/{dark_target.name}"
+                        except Exception:  # noqa: BLE001
+                            dark_src = ""
                     total_area += area_ratio
                     kept.append(
                         {
                             "path": str(target),
                             "src": f"images/{target.name}",
+                            "dark": dark_src,
                             "box": [x0, y0, x1, y1],
                             "band": digest,
                         }
@@ -236,6 +254,24 @@ class FigureManager:
             "dropped": dropped,
             "count": len(kept),
         }
+
+
+def mostly_white(image, ratio: float = 0.62, bright: int = 232) -> bool:
+    """这张图是不是“白底黑字/白底黑线”。
+
+    是的话，深色窗口里要反色显示，否则一块白底在暗环境里晃眼；
+    照片、彩色插图不是白底，保持原色。
+    """
+    try:
+        gray = image.convert("L")
+        # 抽稀：每 4 个像素取一个就够判断了，别为一张图跑几十万次比较
+        small = gray.resize((max(1, gray.width // 4), max(1, gray.height // 4)))
+        histogram = small.histogram()
+        total = sum(histogram) or 1
+        white = sum(histogram[bright:])
+        return (white / total) >= ratio
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def normalize_math(text: str) -> str:
@@ -289,6 +325,7 @@ class VisionSession:
         bands: list[tuple[str, bytes]],
         total: int = 0,
         max_figures: int = 3,
+        text_hint: str = "",
     ) -> dict[str, Any]:
         if not self.available:
             raise RuntimeError("没有配置视觉模型（config.json 的 api.api_key / api.vision_model）")
@@ -305,6 +342,19 @@ class VisionSession:
                 ),
             }
         ]
+        if text_hint.strip():
+            # 文字层只当“符号字典”：认字认得准，但顺序和层级经常是乱的。
+            # 让它进提示词、但不进图片，模型可以用它校正符号，不能拿它替代看图。
+            parts.append(
+                {
+                    "type": "text",
+                    "text": (
+                        "这一页 PDF 自带的文字层（由生成软件输出，**顺序和标题层级可能乱**，"
+                        "只用来核对符号、数字和上下标；和图片冲突时以图片为准）：\n"
+                        "```\n" + text_hint.strip()[:4000] + "\n```"
+                    ),
+                }
+            )
         for name, data in bands:
             parts.append({"type": "text", "text": f"（P{page_number}.{name}，哈希 {digests[name]}）"})
             parts.append(

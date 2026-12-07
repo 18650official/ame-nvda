@@ -21,10 +21,12 @@ import pdfvision
 
 
 def band(width: int = 1280, height: int = 730) -> tuple[str, bytes]:
+    """白底黑线的“一页”：像教材里的一张线图，不是照片。"""
     image = Image.new("RGB", (width, height), "white")
-    for x in range(100, 900):
-        for y in range(100, 400):
-            image.putpixel((x, y), (30, 30, 30))
+    for y in range(120, 400, 40):
+        for x in range(120, 880):
+            image.putpixel((x, y), (20, 20, 20))
+            image.putpixel((x, y + 1), (20, 20, 20))
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     data = buffer.getvalue()
@@ -89,3 +91,49 @@ def test_math_and_text_untouched(tmp_path: Path):
 
 def test_normalize_math_converts_latex_delimiters():
     assert pdfvision.normalize_math(r"\(v_1\) 和 \[E(G)\]") == "$v_1$ 和 $$E(G)$$"
+
+
+def test_mostly_white_detects_line_art():
+    white = Image.new("RGB", (400, 300), "white")
+    for x in range(50, 350):
+        white.putpixel((x, 150), (0, 0, 0))
+    assert pdfvision.mostly_white(white)
+
+    dark = Image.new("RGB", (400, 300), (30, 40, 50))
+    assert not pdfvision.mostly_white(dark)
+
+
+def test_white_figure_gets_a_dark_twin(tmp_path: Path):
+    digest, data = band()
+    markdown = f"![图 7.1.1](shot:{digest}:100,100,900,400)"
+    result = pdfvision.FigureManager(tmp_path).apply(markdown, {digest: data}, 209)
+    assert result["count"] == 1
+    light = tmp_path / "images" / "fig-p0209-1.png"
+    dark = tmp_path / "images" / "fig-p0209-1-dark.png"
+    assert light.is_file()
+    # 白底黑线的图必须有一份反色版，深色窗口才不会跳出一块白
+    assert dark.is_file()
+    with Image.open(dark) as image:
+        corner = image.convert("L").getpixel((2, 2))
+    assert corner < 40, "反色版应该是深底"
+
+
+def test_colored_photo_has_no_dark_twin(tmp_path: Path):
+    digest, data = band()
+    result = pdfvision.FigureManager(tmp_path).apply(
+        f"![照片](shot:{digest}:100,100,900,400)", {digest: data}, 209
+    )
+    # band() 是白底，这里把“照片”造出来：整段换成彩色渐变
+    image = Image.new("RGB", (1280, 730))
+    for x in range(0, 1280, 8):
+        for y in range(0, 730, 8):
+            image.paste((x % 255, y % 255, 120), (x, y, x + 8, y + 8))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    photo = buffer.getvalue()
+    photo_digest = hashlib.sha1(photo).hexdigest()[:8]
+    result = pdfvision.FigureManager(tmp_path).apply(
+        f"![照片](shot:{photo_digest}:100,100,900,400)", {photo_digest: photo}, 210
+    )
+    assert result["count"] == 1
+    assert not (tmp_path / "images" / "fig-p0210-1-dark.png").is_file()

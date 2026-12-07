@@ -76,6 +76,8 @@ namespace AleAIDoc
         private static int _pdfTotal = 0;
         private static int _pdfWidth = 1400;
         private static int _panePercent = 42;
+        // 原页是否反色显示（Zotero 主题那套）。插图要跟着走：白底图在深色里刺眼。
+        private static bool _pdfInvert = true;
         private static long _pdfBatch;
         private static string _pdfStatus = "";
         private static string _pdfError = "";
@@ -534,6 +536,11 @@ namespace AleAIDoc
                     if (int.TryParse(Convert.ToString(value), out pane))
                         _panePercent = ClampPane(pane);
                 }
+                if (data != null && data.TryGetValue("invert", out value))
+                {
+                    bool invert;
+                    if (bool.TryParse(Convert.ToString(value), out invert)) _pdfInvert = invert;
+                }
             }
             catch (Exception ex) { Log("zoom load failed: " + ex.Message); }
         }
@@ -547,6 +554,7 @@ namespace AleAIDoc
                 {
                     { "zoom", _zoom },
                     { "pane", _panePercent },
+                    { "invert", _pdfInvert },
                 };
                 File.WriteAllText(_uiPath, new JavaScriptSerializer().Serialize(data), new UTF8Encoding(false));
             }
@@ -1135,7 +1143,7 @@ namespace AleAIDoc
                 if (_pdfTotal > 0) sb.Append(" 页 · 共 ").Append(_pdfTotal).Append(" 页");
                 sb.Append("</p>\n\n");
                 if (pages.TryGetValue(page, out body))
-                    sb.Append(body);
+                    sb.Append(ApplyFigureTheme(body));
                 else
                     sb.Append("*第 ").Append(page).Append(" 页正在识别，请稍等…*");
                 sb.Append("\n</section>\n\n");
@@ -1296,6 +1304,52 @@ namespace AleAIDoc
             return req.Query.TryGetValue(key, out value) ? value : null;
         }
 
+        // 反色开关：页面和插图要一致。存进 viewer-ui.json，下次开窗还是这个选择。
+        private static Response SetColor(Request req)
+        {
+            string raw = BodyString(req, "invert");
+            if (!string.IsNullOrEmpty(raw))
+            {
+                bool invert;
+                if (bool.TryParse(raw, out invert)) _pdfInvert = invert;
+            }
+            else if (!string.IsNullOrEmpty(BodyString(req, "toggle")))
+            {
+                _pdfInvert = !_pdfInvert;
+            }
+            SaveZoom();
+            WriteComposed();
+            Bump("pdf color " + _pdfInvert);
+            return PdfState();
+        }
+
+        // 插图跟着反色走：白底图在深色窗口里换 -dark.png（裁图时顺手存的），
+        // 照片和彩色图没有 -dark 版本，保持原样。
+        private static string ApplyFigureTheme(string markdown)
+        {
+            if (string.IsNullOrEmpty(markdown) || !_pdfInvert) return markdown;
+            string folder;
+            lock (StateLock)
+            {
+                folder = string.IsNullOrEmpty(_file) ? null : Path.GetDirectoryName(_file);
+            }
+            if (string.IsNullOrEmpty(folder)) return markdown;
+            return System.Text.RegularExpressions.Regex.Replace(
+                markdown,
+                @"\]\((images/fig-[^)]+?)\.png\)",
+                match =>
+                {
+                    string relative = match.Groups[1].Value + "-dark.png";
+                    try
+                    {
+                        if (File.Exists(Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar))))
+                            return "](" + relative + ")";
+                    }
+                    catch { }
+                    return match.Value;
+                });
+        }
+
         private static Response PdfState(Request req = null)
         {
             bool withToc = req != null && req.Query.ContainsKey("toc");
@@ -1312,6 +1366,7 @@ namespace AleAIDoc
                 payload["total"] = _pdfTotal;
                 payload["width"] = _pdfWidth;
                 payload["pane"] = _panePercent;
+                payload["invert"] = _pdfInvert;
                 payload["text_zoom"] = _zoom;
                 payload["image"] = image ?? "";
                 payload["status"] = _pdfStatus;
@@ -1453,6 +1508,9 @@ namespace AleAIDoc
 
             if (path == "/api/pdfpane")
                 return SetPane(req);
+
+            if (path == "/api/pdfcolor")
+                return SetColor(req);
 
             if (path == "/api/pdfoutline")
                 return PdfOutline(req);

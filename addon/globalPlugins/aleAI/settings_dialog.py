@@ -62,10 +62,10 @@ FIELDS: list[tuple[str, str, str, str, Any]] = [
 ]
 
 SECTION_TITLES = {
-    "speech": "朗读与播报",
+    "startup": "启动",
+    "speech": "朗读与提示音",
     "api": "模型接口",
     "context": "上下文与归档",
-    "speech": "朗读与提示音",
     "voice": "语音输入",
     "hotkeys": "全局快捷键（写成 ctrl+alt+p 这样，必须有 Ctrl/Alt/Win）",
     "behavior": "行为",

@@ -2,6 +2,8 @@
 
 Chinese (default): [README.md](README.md)
 
+Associating and contributing Guide: [LINK](docs/CONTRIBUTING.md)
+
 An AI assistant layer for the **NVDA screen reader**: it can read the screen, look at images, take dictation, read documents, and turn **PDF pages one by one into speakable text** in a two-pane reading window.
 
 Everything is designed for blind and low-vision users: every answer is **spoken through NVDA**, nothing depends on seeing the screen.

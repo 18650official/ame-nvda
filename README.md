@@ -2,6 +2,8 @@
 
 English link: [README_en.md](README_en.md)
 
+协作开发和提交指南：[CONTRIBUTING.md](docs/CONTRIBUTING.md)
+
 一个给 **NVDA 屏幕阅读器**用的 AI 助手插件：能读屏、能看图、能语音输入、能读文档，还能把 **PDF 一页一页拆成可朗读的文字**，配一个左右分栏的阅读窗口。
 
 面向重度视障用户设计：所有输出都会**通过 NVDA 念出来**，不依赖手看。

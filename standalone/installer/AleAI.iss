@@ -1,8 +1,8 @@
-﻿; Ale AI 助手：独立版安装脚本（Inno Setup 7）
+; Ale AI 助手：独立版安装脚本（Inno Setup 7）
 ; 装到 %LOCALAPPDATA%\Programs\AleAI（每个用户自己的目录，不需要管理员）。
 
 #define AppName "Ale AI 助手"
-#define AppVersion "1.2.0"
+#define AppVersion "1.2.1"
 #define AppPublisher "Ale AI"
 #define AppExe "AleAI.exe"
 

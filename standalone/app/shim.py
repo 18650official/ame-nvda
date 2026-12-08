@@ -49,6 +49,9 @@ class Hooks:
             lambda gesture, callback: False
         )
         self.clear_gestures: Callable[[], None] = lambda: None
+        # 当前真正注册成功的系统热键（给设置窗口的“检查冲突”用，避免把自己的键
+        # 报成“被占用”）。返回 list[str] 或 None。
+        self.hotkey_status: Callable[[], list[str] | None] = lambda: None
         self.raw_key_callbacks: list[Callable[..., bool]] = []
         self.version: str = ""
 
@@ -168,10 +171,17 @@ def _install_plugin_host() -> None:
     class GlobalPlugin:
         scriptCategory = "Ale AI"
 
-        def bindGesture(self, gesture: str, script: str) -> None:
-            callback = getattr(self, script, None)
-            if callback:
-                HOOKS.bind_gesture(gesture, callback)
+        def bindGesture(self, gesture: str, script) -> bool:
+            # NVDA 的约定：script 传的是“脚本名”（不带 script_ 前缀），由这里解析成方法。
+            # 插件里 HOTKEY_SCRIPTS 的值是 'settings'/'chat'/…，直接 getattr 会拿到
+            # 同名的 Settings 对象，所以必须先拼前缀。
+            if callable(script):
+                callback = script
+            else:
+                callback = getattr(self, "script_" + str(script), None)
+            if callback is None:
+                return False
+            return HOOKS.bind_gesture(gesture, callback)
 
         def clearGestureBindings(self) -> None:
             HOOKS.clear_gestures()

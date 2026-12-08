@@ -650,6 +650,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 on_hide=self.hide_window,
                 history=self.history,
                 on_history=self._save_history,
+                on_quit=self._quit_application,
             )
         if show:
             if not self.window.IsShown():
@@ -686,19 +687,35 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         ui.message("已收起 Ale AI")
 
     def _on_escape_dialog(self) -> None:
+        """Esc：正在干活就停，闲着就直接收起窗口（不再要求按两下）。"""
         if self.busy:
             self.stop()
-            return
-        now = time.monotonic()
-        if now - self._last_esc < 1.5:
-            self._last_esc = 0.0
-            self.hide_window()
-        else:
-            self._last_esc = now
-            self.earcon("wait")
+            self.say("已停止")
             if self.window is not None:
-                self.window.set_status("再按一次 Esc 收起")
-            self.say("再按一次 Esc 收起")
+                self.window.set_status("已停止")
+            return
+        self.hide_window()
+
+    def _quit_application(self) -> None:
+        """窗口里的“退出程序”按钮：停掉语音侧车和线程，然后退出主循环。"""
+        callback = getattr(self, "quit_callback", None)
+        try:
+            self.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        if callable(callback):
+            callback()
+            return
+        try:
+            self._stop_stt_server()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.window is not None:
+            self.window.Hide()
+        try:
+            wx.GetApp().ExitMainLoop()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _esc_decider(self, vkCode: Any = None, pressed: bool = True, injected: bool = False, **_kw: Any) -> bool:
         if injected or not pressed or vkCode != VK_ESCAPE:

@@ -1,7 +1,7 @@
-﻿# 组装独立版负载并打出离线安装包（不再有在线安装）。
+# 组装独立版负载并打出离线安装包（不再有在线安装）。
 # 用法：powershell -ExecutionPolicy Bypass -File standalone\build.ps1
 param(
-    [string]$Version = '1.2.0',
+    [string]$Version = '1.2.1',
     [switch]$SkipRuntime,
     [switch]$SkipInno
 )
@@ -68,7 +68,7 @@ if (-not $SkipInno) {
     if (-not (Test-Path $iscc)) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
     if (-not (Test-Path $iscc)) { throw '找不到 ISCC.exe（Inno Setup）' }
     & $iscc (Join-Path $sa 'installer\AleAI.iss') | Select-Object -Last 3
-    $setup = Join-Path $sa 'installer\output\AleAI-Setup-1.2.0.exe'
+    $setup = Join-Path $sa 'installer\output\AleAI-Setup-1.2.1.exe'
     if (-not (Test-Path $setup)) { throw '安装器没有生成' }
 
     Write-Host '== 9. 打离线 zip（解压后运行 setup）'

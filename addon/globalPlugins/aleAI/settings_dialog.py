@@ -67,7 +67,7 @@ SECTION_TITLES = {
     "context": "上下文与归档",
     "speech": "朗读与提示音",
     "voice": "语音输入",
-    "hotkeys": "快捷键（引导键 ，写成 s 或 alt+v 这样）",
+    "hotkeys": "全局快捷键（写成 ctrl+alt+p 这样，必须有 Ctrl/Alt/Win）",
     "behavior": "行为",
     "screenshot": "截图与场景",
     "tools": "工具",
@@ -159,7 +159,7 @@ class SettingsDialog(wx.Dialog):
             flex.Add(control, 1, wx.EXPAND)
 
         # ---- 快捷键状态：列出现有绑定，并能检测是否被别的程序占用 ----
-        hotkey_title = wx.StaticText(scroll, label="快捷键状态（` 是引导键：先按 ` 再按组合键）")
+        hotkey_title = wx.StaticText(scroll, label="快捷键状态（系统级热键，在任何程序里都能触发）")
         hotkey_font = hotkey_title.GetFont()
         hotkey_font.SetWeight(wx.FONTWEIGHT_BOLD)
         hotkey_title.SetFont(hotkey_font)
@@ -363,6 +363,7 @@ class SettingsDialog(wx.Dialog):
         ("read_screen", "读屏幕"),
         ("reread", "重读上一条"),
         ("stop", "停止 AI"),
+        ("toggle_speech", "开关朗读"),
     ]
 
     @staticmethod
@@ -406,10 +407,23 @@ class SettingsDialog(wx.Dialog):
             return False
         return True
 
+    def _live_chords(self) -> set[str] | None:
+        """独立版：问宿主现在真正注册成功的热键，避免把自己报成“被占用”。"""
+        try:
+            import shim  # 只有独立版才有这个模块
+
+            getter = getattr(shim.HOOKS, "hotkey_status", None)
+            if callable(getter):
+                return set(getter() or ())
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def _refresh_hotkeys(self, check: bool) -> None:
         if not hasattr(self, "hotkey_report"):
             return
-        lines = ["引导键：`（先按 `，再按下面的组合键）", ""]
+        live = self._live_chords() if check else None
+        lines = ["下面这些组合键在任意程序里都有效：", ""]
         for key, label in self._ACTIONS:
             chord = self._chord(self.settings.get("hotkeys", key, ""))
             if not chord:
@@ -417,17 +431,21 @@ class SettingsDialog(wx.Dialog):
                 continue
             state = ""
             if check:
-                taken = self._is_taken(chord)
-                if taken is None:
-                    state = "单键，引导键后按，不会和系统热键冲突"
-                elif taken:
-                    state = "可能被占用"
+                if live is not None and chord in live:
+                    state = "已生效"
                 else:
-                    state = "可用"
-            lines.append(f"{label}：` {chord}" + (f"（{state}）" if state else ""))
+                    taken = self._is_taken(chord)
+                    if taken is None:
+                        state = "格式无效"
+                    elif taken:
+                        state = "被别的程序占用"
+                    else:
+                        state = "可用，但当前未生效"
+            lines.append(f"{label}：{chord}" + (f"（{state}）" if state else ""))
         lines.append("")
-        lines.append("说明：检查方法是用系统的 RegisterHotKey 试注册，成功后立刻释放；")
-        lines.append("显示“可用”表示当前没有别的程序霸占这个组合。")
+        lines.append("说明：独立版用系统的 RegisterHotKey 注册；"
+                     "“已生效”表示 Ale AI 已经占住这个组合，按键会直接触发。")
+        lines.append("必须带 Ctrl、Alt 或 Win 中的一个，否则会抢普通按键。")
         self.hotkey_report.SetValue("\n".join(lines))
 
     def _apply_to_settings(self) -> None:

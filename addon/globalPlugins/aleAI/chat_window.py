@@ -1,5 +1,12 @@
 # -*- coding: utf-8 -*-
-"""右侧对话窗：消息列表 + 当前消息，像普通聊天应用一样用上下键浏览。"""
+"""对话窗：消息列表 + 当前消息 + 输入框，像普通聊天应用一样用上下键浏览。
+
+窗口样式说明（这是“两层标题栏、没有关闭按钮”的根因）：
+``wx.CAPTION`` 只给 WS_CAPTION，不给 WS_SYSMENU；wxMSW 里只有显式加上
+``wx.CLOSE_BOX`` 才会带出 WS_SYSMENU，右上角才有 ×、Alt+F4 才会生效。
+之前只写了 CAPTION|RESIZE_BORDER，于是窗口既没有 × 也没有系统菜单，
+Windows 又给它套了一层厚边框，看起来就是两层重叠。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +19,14 @@ import ui_theme
 WIDTH = 480
 MAX_ITEMS = 300
 
+FRAME_STYLE = (
+    wx.CAPTION
+    | wx.CLOSE_BOX
+    | wx.SYSTEM_MENU
+    | wx.RESIZE_BORDER
+    | wx.FRAME_NO_TASKBAR
+)
+
 
 class ChatWindow(wx.Frame):
     def __init__(
@@ -22,13 +37,17 @@ class ChatWindow(wx.Frame):
         on_hide: Callable[[], None],
         history: list[str] | None = None,
         on_history: Callable[[list[str]], None] | None = None,
+        on_quit: Callable[[], None] | None = None,
     ) -> None:
-        style = wx.CAPTION | wx.RESIZE_BORDER | wx.FRAME_NO_TASKBAR
-        super().__init__(None, title="Ale AI", style=style)
+        super().__init__(None, title="Ale AI", style=FRAME_STYLE)
+        # 第一帧之前就把底色压成深色，否则会先刷一帧白再套主题。
+        self.SetBackgroundColour(ui_theme.BG)
+        self.SetForegroundColour(ui_theme.FG)
         self.on_submit = on_submit
         self.on_stop = on_stop
         self.on_escape = on_escape
         self.on_hide = on_hide
+        self.on_quit = on_quit
         self.last_assistant = ""
         self.busy = False
         self.messages: list[tuple[str, str]] = []
@@ -39,10 +58,8 @@ class ChatWindow(wx.Frame):
         self.on_history = on_history
 
         panel = wx.Panel(self)
+        panel.SetBackgroundColour(ui_theme.BG)
         panel.SetName("Ale AI 面板")
-
-        self.header = wx.StaticText(panel, label="Ale AI")
-        self.header.SetName("标题")
 
         self.list_label = wx.StaticText(panel, label="消息列表")
         self.list_label.SetName("消息列表标签")
@@ -64,12 +81,15 @@ class ChatWindow(wx.Frame):
         self.input.SetName("输入")
         self.input.SetHint("输入指令，回车发送")
 
-        self.send_button = wx.Button(panel, label="发送")
+        self.send_button = wx.Button(panel, label="发送(&S)")
         self.send_button.SetName("发送")
-        self.stop_button = wx.Button(panel, label="停止")
+        self.stop_button = wx.Button(panel, label="停止(&X)")
         self.stop_button.SetName("停止")
-        self.hide_button = wx.Button(panel, label="收起")
+        self.hide_button = wx.Button(panel, label="收起(&H)")
         self.hide_button.SetName("收起")
+        self.quit_button = wx.Button(panel, label="退出程序(&Q)")
+        self.quit_button.SetName("退出程序")
+        self.quit_button.SetToolTip("关闭 Ale AI，包括后台语音识别")
 
         self.status = wx.StaticText(panel, label="就绪")
         self.status.SetName("状态")
@@ -77,11 +97,11 @@ class ChatWindow(wx.Frame):
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.Add(self.send_button, 0, wx.RIGHT, 6)
         buttons.Add(self.stop_button, 0, wx.RIGHT, 6)
-        buttons.Add(self.hide_button, 0)
+        buttons.Add(self.hide_button, 0, wx.RIGHT, 6)
+        buttons.Add(self.quit_button, 0)
 
         sizer = wx.BoxSizer(wx.VERTICAL)
-        sizer.Add(self.header, 0, wx.ALL | wx.EXPAND, 8)
-        sizer.Add(self.list_label, 0, wx.LEFT | wx.RIGHT, 10)
+        sizer.Add(self.list_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
         sizer.Add(self.message_list, 3, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
         sizer.Add(self.detail_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
         sizer.Add(self.detail, 4, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
@@ -100,10 +120,12 @@ class ChatWindow(wx.Frame):
         self.send_button.Bind(wx.EVT_BUTTON, self._submit)
         self.stop_button.Bind(wx.EVT_BUTTON, lambda _e: self.on_stop())
         self.hide_button.Bind(wx.EVT_BUTTON, lambda _e: self.on_hide())
+        self.quit_button.Bind(wx.EVT_BUTTON, self._quit)
         self.message_list.Bind(wx.EVT_LISTBOX, self._on_select)
         self.Bind(wx.EVT_CLOSE, self._on_close)
-        for window in (self, self.input, self.detail, self.message_list):
-            window.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        # 只绑在顶层窗口：wxMSW 的 EVT_CHAR_HOOK 会从焦点控件往上冒泡到 frame，
+        # 这样无论焦点在输入框还是按钮上，Esc 都能收到。
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
         ui_theme.apply_dark(self)
         self.set_busy(False)
@@ -111,7 +133,7 @@ class ChatWindow(wx.Frame):
     # ---------- 布局 ----------
 
     def _place_on_right(self) -> None:
-        # 用 Win32 工作区（物理像素）定位，避免高 DPI / 远程桌面下窗口被推到屏幕外。
+        """贴工作区右侧放，避开任务栏，也不超出屏幕（高 DPI / 远程桌面都安全）。"""
         import ctypes
         from ctypes import wintypes
 
@@ -126,22 +148,28 @@ class ChatWindow(wx.Frame):
         user32 = ctypes.windll.user32
         rect = RECT()
         if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-            self.SetSize(800, 600, 480, 800)
+            self.SetSize(800, 600, WIDTH, 720)
             return
         hwnd = int(self.GetHandle())
-        dpi = user32.GetDpiForWindow(hwnd) or 96
+        try:
+            dpi = user32.GetDpiForWindow(hwnd) or 96
+        except Exception:  # noqa: BLE001
+            dpi = 96
         width = int(WIDTH * dpi / 96)
-        screen_w = user32.GetSystemMetrics(0)
-        screen_h = user32.GetSystemMetrics(1)
-        # 居中偏右放，保证整块都可见；用户仍然可以拖动。
-        x = max(0, (screen_w - width) // 2)
-        user32.SetWindowPos(hwnd, wintypes.HWND(0), x, 0, width, screen_h, 0x0040)
+        work_w = max(320, rect.right - rect.left)
+        work_h = max(400, rect.bottom - rect.top)
+        margin = int(8 * dpi / 96)
+        x = max(rect.left, rect.right - width - margin)
+        y = rect.top + margin
+        height = work_h - margin * 2
+        # SWP_NOZORDER(0x0004) | SWP_NOACTIVATE(0x0010)
+        user32.SetWindowPos(hwnd, wintypes.HWND(0), x, y, width, height, 0x0004 | 0x0010)
 
     def show_strip(self) -> None:
         try:
             if self.IsIconized():
                 self.Restore()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         self.Show()
         self.Raise()
@@ -156,7 +184,45 @@ class ChatWindow(wx.Frame):
             hwnd = int(self.GetHandle())
             ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             ctypes.windll.user32.SetForegroundWindow(hwnd)
-        except Exception:
+        except Exception:  # noqa: BLE001
+            pass
+
+    def force_foreground(self) -> None:
+        """任务结束后把窗口硬拉到前台。
+
+        Windows 只允许“当前前台进程”抢焦点，后台进程直接 SetForegroundWindow
+        常常被忽略——这就是“做完了也不弹回来”。这里先把输入焦点挂到前台线程上
+        （AttachThreadInput），再抢前台，最后闪一下任务栏，确保用户能察觉。
+        """
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        try:
+            hwnd = int(self.GetHandle())
+            if self.IsIconized():
+                self.Iconize(False)
+            self.Show()
+            foreground = user32.GetForegroundWindow()
+            current = kernel32.GetCurrentThreadId()
+            target = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+            attached = False
+            if target and target != current:
+                attached = bool(user32.AttachThreadInput(current, target, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                user32.SetActiveWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(current, target, False)
+            self.Raise()
+            try:
+                self.RequestUserAttention(True)     # 闪任务栏
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
             pass
 
     def hide_strip(self) -> None:
@@ -165,17 +231,13 @@ class ChatWindow(wx.Frame):
     # ---------- 内容 ----------
 
     def append(self, role: str, text: str) -> None:
-        prefix = {"user": "你", "assistant": "AI", "system": "系统"}.get(role, role)
         self.messages.append((role, text))
         if len(self.messages) > MAX_ITEMS:
             self.messages = self.messages[-MAX_ITEMS:]
             self.message_list.Clear()
             for old_role, old_text in self.messages:
                 self.message_list.Append(self._label(old_role, old_text))
-        one_line = " ".join(text.split())
-        if len(one_line) > 60:
-            one_line = one_line[:60] + "…"
-        self.message_list.Append(f"{prefix}：{one_line}")
+        self.message_list.Append(self._label(role, text))
         last = self.message_list.GetCount() - 1
         self.message_list.SetSelection(last)
         self.detail.SetValue(text)
@@ -263,7 +325,7 @@ class ChatWindow(wx.Frame):
         if self.on_history:
             try:
                 self.on_history(list(self.history))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         self.append("user", text)
         self.on_submit(text)
@@ -274,6 +336,13 @@ class ChatWindow(wx.Frame):
             return
         event.Skip()
 
+    def _quit(self, _event: wx.CommandEvent) -> None:
+        if callable(self.on_quit):
+            self.on_quit()
+        else:
+            self.hide_strip()
+
     def _on_close(self, event: wx.CloseEvent) -> None:
+        # 右上角 × / Alt+F4 都是“收起”，不是退出程序。
         event.Veto()
         self.on_hide()

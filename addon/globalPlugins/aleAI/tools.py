@@ -980,7 +980,14 @@ class ToolRunner:
             import api
 
             info = self.plugin.reading_info()
-            text = tree.describe(api.getFocusObject())
+            node = api.getFocusObject()
+            if node is None:
+                # 不要静默返回一句空描述：模型会当成“读到了”然后开始编。
+                raise RuntimeError(
+                    "读不到焦点：目标程序可能正忙、没有可访问的焦点控件，或 UIA 调用超时。"
+                    "可以改用 read_tree 按窗口读，或过几秒再试。"
+                )
+            text = tree.describe(node)
             text += f"\n模式：{info['mode']}（{info['mode_hint']}）"
             if info.get("line"):
                 text += "；当前阅读行：" + info["line"]

@@ -242,8 +242,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 done.set()
 
         core.callLater(0, wrapper)
+        waited = time.monotonic()
         if not done.wait(timeout):
             raise RuntimeError("主线程没有响应")
+        cost = time.monotonic() - waited
+        if cost > 0.5:
+            log.warning(
+                "Ale AI: 工具在主线程上耗了 %.1f 秒（%s）——多半是目标程序把 UIA 拖住了",
+                cost,
+                getattr(func, "__name__", "work"),
+            )
         if "error" in box:
             raise box["error"]
         return box.get("value")
@@ -461,21 +469,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         items = [line.strip() for line in text.splitlines() if line.strip()]
         return " ｜ ".join(items[-lines:])
 
-    def _start_stt_server(self) -> None:
+    def _start_stt_server(self, wait_seconds: float = 40.0) -> bool:
+        """拉起本地语音侧车，返回是否可用。"""
         import voice
 
         provider = str(self.settings.voice.get("stt_provider", "local")).lower()
         if provider not in ("local", "auto"):
-            return
+            log.info("Ale AI: 语音识别方式=%s，不启动本地侧车", provider)
+            return False
         port = int(self.settings.voice.get("local_port", 37660))
         if voice.local_available(port, 0.5):
             log.info("Ale AI: 本地语音识别已在运行")
-            return
+            return True
         server = self._stt_server_path()
         python = self._stt_python(server)
         if not server or not python:
             log.warning("Ale AI: 找不到本地语音识别服务或 Python（server=%s python=%s）", server, python)
-            return
+            return False
         log.info("Ale AI: 语音侧车 server=%s python=%s", server, python)
         log_path = self.settings.config_dir / "stt.log"
         try:
@@ -492,17 +502,44 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             log.info("Ale AI: 启动本地语音识别 pid=%s", self.stt_process.pid)
         except Exception as exc:  # noqa: BLE001
             log.warning("Ale AI: 启动本地语音识别失败：%s", exc)
-            return
-        deadline = time.monotonic() + 40
+            return False
+        deadline = time.monotonic() + max(1.0, wait_seconds)
         while time.monotonic() < deadline:
             if voice.local_available(port, 1.0):
                 log.info("Ale AI: 本地语音识别就绪")
-                return
+                return True
             if self.stt_process.poll() is not None:
                 log.warning("Ale AI: 本地语音识别进程退出，见 stt.log")
-                return
-            time.sleep(1.0)
-        log.warning("Ale AI: 本地语音识别 40 秒内未就绪")
+                return False
+            time.sleep(0.5)
+        log.warning("Ale AI: 本地语音识别 %.0f 秒内未就绪", wait_seconds)
+        return False
+
+    def _ensure_stt_server(self, announce: bool = False) -> bool:
+        """确保本地语音服务可用，必要时现场拉起来。
+
+        以前语音键只探测不启动：只要侧车没跑（或者识别方式被误设成 off），
+        按下去就直接报“服务没有启动，请重新安装”，把人挡在门外。
+        """
+        import voice
+
+        provider = str(self.settings.voice.get("stt_provider", "local")).lower()
+        if provider == "off":
+            # 语音是这个工具的主入口，被误设成 off 时不要让人对着报错误发呆：
+            # 自动改回本地识别，并明确说一声。
+            self.settings.voice["stt_provider"] = "local"
+            self.settings.save()
+            provider = "local"
+            log.info("Ale AI: 语音识别方式 off → local（自动修复）")
+            self.say("语音识别方式原来是关闭，已自动改成本地识别")
+        if provider not in ("local", "auto"):
+            return False
+        port = int(self.settings.voice.get("local_port", 37660))
+        if voice.local_available(port, 0.5):
+            return True
+        if announce:
+            self.say("正在启动本地语音识别，请稍等")
+        return self._start_stt_server(wait_seconds=45.0)
 
     def _stop_stt_server(self) -> None:
         process = self.stt_process
@@ -650,6 +687,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 on_hide=self.hide_window,
                 history=self.history,
                 on_history=self._save_history,
+                on_quit=self._quit_application,
             )
         if show:
             if not self.window.IsShown():
@@ -685,20 +723,79 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 pass
         ui.message("已收起 Ale AI")
 
+    def _present_result(self, text: str) -> None:
+        """任务收尾：窗口到前台 + 掐掉读屏的朗读 + 自己念结果。
+
+        读屏（NVDA）在跑的时候尤其重要：应用在后台时它的朗读会被读屏盖掉，
+        所以先把窗口抢到前台，再发 Ctrl 让 NVDA 停口，最后用 SAPI 念。
+        """
+        if not text:
+            return
+        if self.window is not None:
+            try:
+                self.window.show_strip()
+                self.window.force_foreground()
+            except Exception:  # noqa: BLE001
+                log.exception("Ale AI: 拉回前台失败")
+        try:
+            speech.cancelSpeech()   # NVDA 里是真的停 NVDA；独立版停自己的 SAPI
+        except Exception:  # noqa: BLE001
+            pass
+        stop_reader = getattr(speech, "stopReader", None)
+        if callable(stop_reader):
+            try:
+                stop_reader()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.window is not None:
+            try:
+                self.window.set_status("完成：" + text[:40])
+            except Exception:  # noqa: BLE001
+                pass
+        self.speak(text)
+        self.earcon("done")
+        log.info("Ale AI: 任务结束，已把窗口拉到前台并播报结果")
+
+    def _voice_hint(self, text: str) -> None:
+        """录音前后立刻出声：提示音 + 一句话，绝不静默。
+
+        用 ``speak`` 而不是 ``say``：``say`` 会走“播报过程”的开关，用户把详细
+        播报关掉时连“请说话”都会被吞掉，麦克风前就是一片安静。
+        """
+        log.info("Ale AI: 录音提示 %s", text)
+        self.earcon("start")
+        self.speak(text)
+
     def _on_escape_dialog(self) -> None:
+        """Esc：正在干活就停，闲着就直接收起窗口（不再要求按两下）。"""
         if self.busy:
             self.stop()
-            return
-        now = time.monotonic()
-        if now - self._last_esc < 1.5:
-            self._last_esc = 0.0
-            self.hide_window()
-        else:
-            self._last_esc = now
-            self.earcon("wait")
+            self.say("已停止")
             if self.window is not None:
-                self.window.set_status("再按一次 Esc 收起")
-            self.say("再按一次 Esc 收起")
+                self.window.set_status("已停止")
+            return
+        self.hide_window()
+
+    def _quit_application(self) -> None:
+        """窗口里的“退出程序”按钮：停掉语音侧车和线程，然后退出主循环。"""
+        callback = getattr(self, "quit_callback", None)
+        try:
+            self.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        if callable(callback):
+            callback()
+            return
+        try:
+            self._stop_stt_server()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.window is not None:
+            self.window.Hide()
+        try:
+            wx.GetApp().ExitMainLoop()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _esc_decider(self, vkCode: Any = None, pressed: bool = True, injected: bool = False, **_kw: Any) -> bool:
         if injected or not pressed or vkCode != VK_ESCAPE:
@@ -1111,6 +1208,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.earcon("question")
             else:
                 self.earcon("done")
+            # 任务结束：把窗口强制拉回前台，打断读屏正在念的内容，再用自己的
+            # 嗓音把结果完整念一遍。用户反馈“缩到后台全程静默、做完也不回来、
+            # 读屏还在念别的东西”就是缺这一步。
+            wx.CallAfter(self._present_result, final)
             self._maybe_compress()
         except Cancelled:
             self.set_status("已停止")
@@ -1408,6 +1509,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     # ------------------------------------------------------------------
 
     def _voice_result(self, text: str) -> None:
+        log.info("Ale AI: 语音识别结果 len=%s：%s", len(text or ""), (text or "")[:80])
         if self.window is None:
             return
         if bool(self.settings.voice.get("auto_send", False)):
@@ -1426,10 +1528,40 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._voice_stop.clear()
         try:
             self.set_status("请说话…")
-            self.earcon("start")
-            self.set_status("请说话…")
-            time.sleep(0.15)
+            # 先出声再开麦：提示音 + “请说话”，并且等它念完，
+            # 免得提示被录进麦克风变成识别结果。
+            self._voice_hint("请说话")
+            waiter = getattr(speech, "waitUntilDone", None)
+            if callable(waiter):
+                try:
+                    waiter(2500)
+                except Exception:  # noqa: BLE001
+                    pass
             port = int(self.settings.voice.get("local_port", 37660))
+            started_now = False
+            if not voice.local_available(port, 0.5):
+                # 服务没在跑就现场拉起来（模型约 4 秒加载完），别直接报错。
+                started_now = True
+                if not self._ensure_stt_server(announce=True):
+                    provider = str(self.settings.voice.get("stt_provider", "local"))
+                    detail = self.stt_log_tail()
+                    hint = (
+                        "本地语音识别起不来（识别方式=" + provider + "）。"
+                        "设置 → 语音输入 → 语音识别方式 选“本地”，或看 "
+                        + str(self.settings.config_dir / "stt.log")
+                    )
+                    if detail:
+                        hint += "。日志末尾：" + detail
+                    raise RuntimeError(hint)
+            if started_now:
+                # 刚才播的是“正在启动”，服务好了再补一句，别让人对着静音说话
+                self._voice_hint("语音识别已就绪，请说话")
+                waiter = getattr(speech, "waitUntilDone", None)
+                if callable(waiter):
+                    try:
+                        waiter(2500)
+                    except Exception:  # noqa: BLE001
+                        pass
             if voice.local_available(port):
                 reply = voice.local_record(
                     port,
@@ -1446,15 +1578,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     raise RuntimeError("没有识别出文字")
                 wx.CallAfter(self._voice_result, text)
                 return
-            # 不在 NVDA 进程里直接调用 winmm 录音：ctypes 回调在 64 位 Python 3.13
-            # 下可能直接让 NVDA 崩溃。没有本地语音服务时只报错，不降级到进程内录音。
-            detail = self.stt_log_tail()
-            hint = "本地语音服务没有启动。请重新运行 Ale AI 安装程序修复语音服务，或查看 " + str(
-                self.settings.config_dir / "stt.log"
+            # 走到这里说明服务刚起来又没了（进程崩了 / 端口被抢），如实报告。
+            raise RuntimeError(
+                "本地语音服务没有响应（端口 " + str(port) + "）。日志末尾：" + self.stt_log_tail()
             )
-            if detail:
-                hint += "。日志末尾：" + detail
-            raise RuntimeError(hint)
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             log.warning("Ale AI: 语音输入失败：%s", message)
@@ -1473,6 +1600,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     # ------------------------------------------------------------------
     # 设置
     # ------------------------------------------------------------------
+
+    def _preview_speech(self, rate: int, double: bool) -> None:
+        """设置窗口的“试听”：用滑块上的语速立刻念一句（不写配置）。"""
+        apply = getattr(speech, "applySettings", None)
+        if callable(apply):
+            try:
+                apply(int(rate), str(self.settings.speech.get("voice", "") or ""), bool(double))
+            except Exception:  # noqa: BLE001
+                log.exception("Ale AI: 试听时应用语速失败")
+        log.info("Ale AI: 试听语速 rate=%s double=%s", rate, double)
+        self.say("这是语速 %d 的朗读效果" % int(rate))
 
     def _test_settings(self, snapshot: Settings) -> str:
         client = self._build_client(snapshot)
@@ -1520,6 +1658,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.settings,
                 on_test=self._test_settings,
                 on_saved=self.apply_settings,
+                on_preview=self._preview_speech,
             )
         except Exception as exc:
             log.error("Ale AI: 设置窗口创建失败：%s", exc)

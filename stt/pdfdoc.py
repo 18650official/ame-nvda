@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
 import sys
 import time
 from pathlib import Path
@@ -27,7 +28,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 def _code_stamp() -> str:
@@ -175,7 +176,121 @@ def _join(chars: list[dict]) -> str:
                     out.append(" ")
         out.append(ch)
         previous = item
-    return re.sub(r"[ \t]{2,}", " ", "".join(out)).strip()
+    return _tidy(re.sub(r"[ \t]{2,}", " ", "".join(out)).strip())
+
+
+# 有些 PDF（尤其是国内厂商导出的报告）字体 ToUnicode 不完整，
+# 把汉字写成了“康熙部首”码位：U+2F79 本该是“网”，显示出来就是怪字符，
+# 而且 pdfium 会在这些码位之间塞空格。Unicode 的 NFKC 正好能把部首还原成汉字。
+_RADICAL_RANGES = ((0x2F00, 0x2FD5), (0x2E80, 0x2EFF))
+
+_CJK = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_CJK_PUNCT = "，。、；：！？）》】」』"
+_CJK_OPEN = "（【《「『"
+
+
+def _fix_glyphs(text: str) -> str:
+    """康熙部首 / CJK 部首补充 → 对应汉字。
+
+    康熙部首（U+2F00–U+2FD5）Unicode 自带 NFKC 映射，直接还原；
+    部首补充区（U+2E80–U+2EFF）没有映射，但字符名里写着是哪个部首
+    （"CJK RADICAL SIMPLIFIED YELLOW" 就是"黄"），用康熙区的名字表反查。
+    """
+    if not any(
+        _RADICAL_RANGES[0][0] <= ord(ch) <= _RADICAL_RANGES[0][1]
+        or _RADICAL_RANGES[1][0] <= ord(ch) <= _RADICAL_RANGES[1][1]
+        for ch in text
+    ):
+        return text
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if _RADICAL_RANGES[0][0] <= code <= _RADICAL_RANGES[0][1]:
+            out.append(unicodedata.normalize("NFKC", ch) or ch)
+        elif _RADICAL_RANGES[1][0] <= code <= _RADICAL_RANGES[1][1]:
+            out.append(_supplement_to_cjk(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+_RADICAL_NAME_CACHE: dict[str, str] = {}
+
+#: 部首补充区里常见的简体部首，康熙名字表给的是繁体，这里人工对一下
+_SUPPLEMENT_OVERRIDES = {
+    "SIMPLIFIED YELLOW": "黄",
+    "C-SIMPLIFIED SEE": "见",
+    "C-SIMPLIFIED DRAGON": "龙",
+    "C-SIMPLIFIED HORSE": "马",
+    "C-SIMPLIFIED BIRD": "鸟",
+    "C-SIMPLIFIED FISH": "鱼",
+    "C-SIMPLIFIED DOOR": "门",
+    "C-SIMPLIFIED PAGE": "页",
+    "C-SIMPLIFIED WIND": "风",
+    "C-SIMPLIFIED FLY": "飞",
+    "C-SIMPLIFIED LONG": "长",
+    "C-SIMPLIFIED CART": "车",
+    "C-SIMPLIFIED SHELL": "贝",
+    "BONE": "骨",
+}
+
+
+def _kangxi_name_table() -> dict[str, str]:
+    """康熙部首的“名字 → 汉字”表（由 Unicode 自动生成，不用手抄）。"""
+    if _RADICAL_NAME_CACHE:
+        return _RADICAL_NAME_CACHE
+    for code in range(0x2F00, 0x2FD6):
+        char = chr(code)
+        name = unicodedata.name(char, "")
+        if not name.startswith("KANGXI RADICAL "):
+            continue
+        core = name[len("KANGXI RADICAL "):]
+        _RADICAL_NAME_CACHE[core] = unicodedata.normalize("NFKC", char) or char
+    return _RADICAL_NAME_CACHE
+
+
+def _supplement_to_cjk(char: str) -> str:
+    name = unicodedata.name(char, "")
+    if not name.startswith("CJK RADICAL "):
+        return char
+    core = name[len("CJK RADICAL "):]
+    if core in _SUPPLEMENT_OVERRIDES:
+        return _SUPPLEMENT_OVERRIDES[core]
+    base = core
+    for prefix in ("C-SIMPLIFIED ", "T-SIMPLIFIED ", "L-SIMPLIFIED ", "SIMPLIFIED "):
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+            break
+    return _kangxi_name_table().get(base, char)
+
+
+def _tidy(text: str) -> str:
+    """把抽取出来的文本收拾干净：还原被错映射的字、去掉汉字之间多余的空格、
+    把被字距拆开的西文单词（O D / m m H g）接回去。"""
+    if not text:
+        return text
+    text = _fix_glyphs(text)
+    text = text.replace("\u00a0", " ").replace("\u3000", " ")
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    # 汉字之间、汉字与全角标点之间的空格都是排版缝，不是词间隔
+    text = re.sub(rf"(?<=[{_CJK}]) +(?=[{_CJK}])", "", text)
+    text = re.sub(rf"(?<=[{_CJK}]) +(?=[{_CJK_PUNCT}])", "", text)
+    text = re.sub(rf"(?<=[{_CJK_OPEN}]) +(?=[{_CJK}])", "", text)
+    # 被字距拆开的单个字母/数字：O D → OD，m m H g → mm Hg；
+    # 但小写后接大写通常是两个词（"Hg OS"），不要粘在一起。
+    def _glue(match: re.Match) -> str:
+        left, right = match.group(1), match.group(2)
+        if left.islower() and right.isupper():
+            return match.group(0)
+        return left + right
+
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"\b([A-Za-z0-9]) +([A-Za-z0-9])\b", _glue, text)
+    # 医学报告里的血压单位常被拆成 “m m H g”，按惯例写回 mmHg
+    text = text.replace("mm Hg", "mmHg")
+    return text
 
 
 _NO_SPACE_BEFORE = set(")]}，。、；：！？）》】%‰℃,.;:!?")
@@ -607,7 +722,7 @@ def _blocks_to_markdown(blocks: list[dict]) -> str:
             chunks.append(f"![{block.get('alt') or '插图'}]({block['src']})")
         elif kind == "note":
             chunks.append("*" + block["text"] + "*")
-    return "\n\n".join(chunk.strip() for chunk in chunks if chunk.strip())
+    return _tidy("\n\n".join(chunk.strip() for chunk in chunks if chunk.strip()))
 
 
 # ---------------------------------------------------------------- 表格
@@ -825,7 +940,7 @@ class _Ocr:
                 pieces.append(str(row[1]).strip())
             elif len(row) == 2:
                 pieces.append(str(row[0]).strip())
-        text = " ".join(piece for piece in pieces if piece).strip()
+        text = _tidy(" ".join(piece for piece in pieces if piece).strip())
         if not text:
             return None
         return {"text": text, "x0": left, "y0": top, "x1": right, "y1": bottom}
@@ -1414,7 +1529,7 @@ class Pdf:
             page.close()
         text = text.replace("\r", "\n")
         lines = [line.strip() for line in text.splitlines()]
-        return "\n".join(line for line in lines if line).strip()
+        return _tidy("\n".join(line for line in lines if line).strip())
 
     def _vision_page(self, index: int, kind: str = "") -> dict:
         """渲三段 → 交给会话 → 把插图标记换成真图片 → 存下来。"""

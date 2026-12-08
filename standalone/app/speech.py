@@ -146,12 +146,50 @@ class Speaker:
         except Exception:  # noqa: BLE001
             pass
 
-    # -- 兼容模式 ---------------------------------------------------------
+    # -- 设置 -------------------------------------------------------------
     def apply_settings(self, rate: int = 50, voice: str = '', double: bool = False) -> None:
+        """改语速/音色并**立刻**作用到 SAPI。
+
+        旧版只把值存进属性、从没调用 ``_apply_voice()``，所以设置里怎么拖滑块
+        都听不出变化——这是“语速一直是默认值”的根因。
+        """
         self.rate = max(1, min(100, int(rate or 50)))
         self.double = bool(double)
         self.voice = str(voice or '')
-        self._apply = True
+        self._apply_voice()
+        if self._voice is not None:
+            try:
+                self._voice.Rate = int(self._rate_to_sapi(self.rate, self.double))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def preview(self, rate: int | None = None, double: bool | None = None,
+                voice: str | None = None, text: str = "") -> None:
+        """用给定（或当前）语速念一句样本，供设置窗口“试听”用。"""
+        if rate is not None:
+            self.rate = max(1, min(100, int(rate)))
+        if double is not None:
+            self.double = bool(double)
+        if voice is not None:
+            self.voice = str(voice or '')
+        self._apply_voice()
+        if self._voice is not None:
+            try:
+                self._voice.Rate = int(self._rate_to_sapi(self.rate, self.double))
+            except Exception:  # noqa: BLE001
+                pass
+        sample = text or f"这是当前语速，速度值 {self.rate}"
+        self.stop()
+        self.say(sample, interrupt=True)
+
+    def current_rate(self) -> int:
+        """返回 SAPI 现在的 -10..10 语速，测试和排错用。"""
+        if self._voice is None:
+            return 0
+        try:
+            return int(self._voice.Rate)
+        except Exception:  # noqa: BLE001
+            return 0
 
     def set_enabled(self, value: bool) -> None:
         self.enabled = bool(value)

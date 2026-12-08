@@ -274,6 +274,7 @@ class A11yNode:
 
 _QUEUE = None
 _WORKER_THREAD = None
+_ABANDONED = 0
 
 
 def start_worker() -> None:
@@ -294,6 +295,7 @@ def start_worker() -> None:
             pass
         while True:
             func, box, done = q.get()
+            box["started"] = __import__("time").monotonic()
             try:
                 box["value"] = func()
             except Exception as exc:  # noqa: BLE001
@@ -307,33 +309,82 @@ def start_worker() -> None:
     _WORKER_THREAD = thread
 
 
-def _call(func, timeout: float = 4.0):
+def _call(func, timeout: float = 8.0):
+    """把 UIA 调用丢给专用线程执行，并记录慢调用/超时（不再静默返回 None）。"""
+    import logging
     import threading
+    import time as _time
+
+    log = logging.getLogger("AleAI")
 
     if _QUEUE is None or threading.current_thread() is _WORKER_THREAD:
         return func()
     box: dict = {}
     done = threading.Event()
+    box["queued"] = _time.monotonic()
     _QUEUE.put((func, box, done))
     if not done.wait(timeout):
+        log.warning(
+            "UIA 超时：%s 超过 %.1f 秒（目标程序可能正忙），丢弃结果并换一条 UIA 线程",
+            getattr(func, "__name__", "uia"),
+            timeout,
+        )
+        _abandon_worker()
         raise TimeoutError("UIA 调用超时")
+    cost = _time.monotonic() - box["queued"]
+    if cost > 1.0:
+        log.warning(
+            "UIA 慢调用：%s 共 %.2f 秒（排队 %.2f 秒）",
+            getattr(func, "__name__", "uia"),
+            cost,
+            box.get("started", box["queued"]) - box["queued"],
+        )
     if "error" in box:
         raise box["error"]
     return box.get("value")
 
+
+def _abandon_worker() -> None:
+    """UIA 线程卡死时抛弃它，换一条新线程。
+
+    ``GetFocusedControl`` 在 Chromium/Electron 里被目标进程拖住时会一直不返回；
+    如果继续用这条线程，后面所有读控件树、截图全都排在它后面一起超时。
+    卡住的那条是 daemon 线程，抛掉即可（最多抛 5 次，避免线程泄漏失控）。
+    """
+    global _QUEUE, _WORKER_THREAD, _ABANDONED
+    import logging
+
+    _ABANDONED += 1
+    if _ABANDONED > 5:
+        logging.getLogger("AleAI").error("UIA 线程已经卡死 %d 次，停止重建", _ABANDONED)
+        return
+    logging.getLogger("AleAI").warning("丢弃卡住的 UIA 线程，新建一条（第 %d 次）", _ABANDONED)
+    _QUEUE = None
+    _WORKER_THREAD = None
+    start_worker()
+
 # -- 入口函数 -----------------------------------------------------------
 
 def focused() -> A11yNode | None:
+    """当前焦点。Chromium/Electron 偶尔会把 GetFocusedControl 拖到超时，
+    这时退一步用前台窗口（至少不会让整个读屏流程卡死）。"""
+    import logging
+
+    log = logging.getLogger("AleAI")
     try:
-        control = _call(auto.GetFocusedControl)
-    except Exception:  # noqa: BLE001
-        return None
+        control = _call(auto.GetFocusedControl, timeout=3.0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("读焦点失败（%s），退回到前台窗口", exc)
+        try:
+            control = _call(auto.GetForegroundControl, timeout=3.0)
+        except Exception:  # noqa: BLE001
+            return None
     return A11yNode(control) if control else None
 
 
 def foreground() -> A11yNode | None:
     try:
-        control = _call(auto.GetForegroundControl)
+        control = _call(auto.GetForegroundControl, timeout=3.0)
     except Exception:  # noqa: BLE001
         return None
     return A11yNode(control) if control else None

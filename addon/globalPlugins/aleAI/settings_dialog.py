@@ -82,11 +82,13 @@ class SettingsDialog(wx.Dialog):
         settings: Settings,
         on_test: Callable[[Settings], str] | None = None,
         on_saved: Callable[[], None] | None = None,
+        on_preview: Callable[[int, bool], None] | None = None,
     ) -> None:
         super().__init__(parent, title="Ale AI 设置", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.settings = settings
         self.on_test = on_test
         self.on_saved = on_saved
+        self.on_preview = on_preview
         self.controls: dict[tuple[str, str], wx.Window] = {}
         self._device_map: list[tuple[int, str]] = []
         self._choice_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -96,14 +98,17 @@ class SettingsDialog(wx.Dialog):
         ui_theme.apply_dark(self)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         self._close_accel_id = wx.NewIdRef()
+        self._save_accel_id = wx.NewIdRef()
         self.SetAcceleratorTable(
             wx.AcceleratorTable(
                 [
                     (wx.ACCEL_CTRL, ord("W"), int(self._close_accel_id)),
+                    (wx.ACCEL_CTRL, ord("S"), int(self._save_accel_id)),
                 ]
             )
         )
         self.Bind(wx.EVT_MENU, self._close_window, id=int(self._close_accel_id))
+        self.Bind(wx.EVT_MENU, self._on_save, id=int(self._save_accel_id))
         self._bind_close_keys(self)
         self.Centre()
 
@@ -156,7 +161,27 @@ class SettingsDialog(wx.Dialog):
             control.SetName(label)
             self.controls[(section, key)] = control
             flex.Add(text, 0, wx.ALIGN_CENTER_VERTICAL)
-            flex.Add(control, 1, wx.EXPAND)
+            if kind in ("rate", "voice"):
+                # 语速/音色旁边放“试听”，拖完滑块立刻能听出来，不用先保存。
+                row = wx.BoxSizer(wx.HORIZONTAL)
+                row.Add(control, 1, wx.EXPAND)
+                button = wx.Button(scroll, label="试听(&T)")
+                button.SetName("试听")
+                button.SetToolTip("用当前滑块上的语速念一句，不需要先保存")
+                if kind == "rate":
+                    self.preview_rate_button = button
+                else:
+                    self.preview_voice_button = button
+                button.Bind(
+                    wx.EVT_BUTTON,
+                    lambda _e, s=section, k=key: self._preview(s, k),
+                )
+                # 注意：wx.EXPAND 和 ALIGN_* 不能同时给一个 sizer.Add，否则 wx 会
+                # 抛断言（CheckSizerFlags）把整个设置窗口建不出来。
+                row.Add(button, 0, wx.LEFT, 6)
+                flex.Add(row, 1, wx.EXPAND)
+            else:
+                flex.Add(control, 1, wx.EXPAND)
 
         # ---- 快捷键状态：列出现有绑定，并能检测是否被别的程序占用 ----
         hotkey_title = wx.StaticText(scroll, label="快捷键状态（系统级热键，在任何程序里都能触发）")
@@ -187,7 +212,7 @@ class SettingsDialog(wx.Dialog):
         self.privacy_button.SetName("隐私与数据")
         self.test_button = wx.Button(self, label="测试连接")
         self.test_button.SetName("测试连接")
-        self.save_button = wx.Button(self, label="保存")
+        self.save_button = wx.Button(self, label="保存(&S)")
         self.save_button.SetName("保存")
         self.cancel_button = wx.Button(self, label="取消")
         self.cancel_button.SetName("取消")
@@ -203,6 +228,11 @@ class SettingsDialog(wx.Dialog):
         self.test_button.Bind(wx.EVT_BUTTON, self._on_test)
         self.save_button.Bind(wx.EVT_BUTTON, self._on_save)
         self.cancel_button.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(wx.ID_CANCEL))
+        # 回车 = 保存（盲人用户不用去找按钮），Ctrl+S 也可以。
+        try:
+            self.save_button.SetDefault()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _voice_names(self) -> list[str]:
         """列出系统里的 SAPI / OneCore 语音（读注册表，不依赖 COM）。"""
@@ -313,6 +343,31 @@ class SettingsDialog(wx.Dialog):
         return wx.TextCtrl(parent, value=str(value))
 
     # ---------- 收集 ----------
+
+    def _preview(self, section: str, key: str) -> None:
+        """试听：直接把滑块/下拉框里的当前值推给朗读层，不写配置。"""
+        if not callable(self.on_preview):
+            self.status.SetLabel("试听只在独立版里可用")
+            return
+        rate = 50
+        double = False
+        control = self.controls.get(("speech", "rate"))
+        if control is not None:
+            try:
+                rate = int(control.GetValue())
+            except Exception:  # noqa: BLE001
+                rate = 50
+        control = self.controls.get(("speech", "double"))
+        if control is not None:
+            try:
+                double = bool(control.GetValue())
+            except Exception:  # noqa: BLE001
+                double = False
+        try:
+            self.on_preview(rate, double)
+            self.status.SetLabel(f"试听：语速 {rate}{'（双倍）' if double else ''}")
+        except Exception as exc:  # noqa: BLE001
+            self.status.SetLabel("试听失败：" + str(exc))
 
     def collect(self) -> dict[str, Any]:
         data: dict[str, Any] = {}

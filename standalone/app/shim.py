@@ -43,6 +43,8 @@ class Hooks:
         self.announce: Callable[[str], None] = lambda text: None
         self.speak: Callable[..., None] = lambda text, **_: None
         self.cancel_speech: Callable[[], None] = lambda: None
+        # 朗读语速/音色（独立版 SAPI 专用，NVDA 下不需要）
+        self.apply_speech: Callable[[int, str, bool], None] = lambda rate, voice, double: None
         self.beep: Callable[[int, int], None] = lambda hz, ms: None
         self.call_later: Callable[..., Any] = lambda delay, func, *a, **k: None
         self.bind_gesture: Callable[[str, Callable[[], None]], bool] = (
@@ -100,6 +102,11 @@ def _install_speech() -> None:
         getattr(obj, "name", "") or ""
     )
     speech.cancelSpeech = lambda: HOOKS.cancel_speech()
+    # 独立版扩展：NVDA 本身没有“改语速”的接口（它有自己的 synth 设置），
+    # 所以这里加一个，让插件把滑块值直接推给 SAPI。
+    speech.applySettings = lambda rate, voice, double=False: HOOKS.apply_speech(
+        int(rate), str(voice or ""), bool(double)
+    )
 
 
 # -- core / tones -------------------------------------------------------

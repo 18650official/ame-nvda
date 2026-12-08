@@ -140,8 +140,44 @@ def _install_excepthook() -> None:
         pass
 
 
+def _start_stall_watchdog() -> None:
+    """排错用：主线程同一行卡住 3 秒以上就把它的调用栈写进日志。
+
+    只有设了环境变量 ``ALEAI_DEBUG_STALL=1`` 才启用，正式运行不产生噪音。
+    """
+    if os.environ.get("ALEAI_DEBUG_STALL") != "1":
+        return
+    import sys as _sys
+    import threading as _threading
+    import time as _time
+    import traceback
+
+    log = logging.getLogger("AleAI")
+
+    def loop() -> None:
+        last = None
+        same = 0
+        while True:
+            _time.sleep(0.5)
+            frame = _sys._current_frames().get(_threading.main_thread().ident)
+            key = (frame.f_code.co_filename, frame.f_lineno) if frame else None
+            if key == last:
+                same += 1
+            else:
+                last, same = key, 0
+            if same == 5 and frame is not None:
+                same = 0
+                log.warning(
+                    "主线程卡在：\n%s",
+                    "".join(traceback.format_stack(frame)[-6:]),
+                )
+
+    _threading.Thread(target=loop, name="aleai-stall-watch", daemon=True).start()
+
+
 def main() -> int:
     _setup_logging()
+    _start_stall_watchdog()
     _install_excepthook()
     logging.getLogger("AleAI").info("启动 %s %s", APP_NAME, APP_VERSION)
     _migrate_config()
@@ -167,6 +203,7 @@ def main() -> int:
     import shim
     import startup as startup_mod
     import speech
+    import wxtimer
 
     speaker = speech.get()
     hotkey_manager = hotkeys.HotkeyManager(dispatch=lambda fn: wx.CallAfter(fn))
@@ -201,7 +238,8 @@ def main() -> int:
             speaker.say(str(text), interrupt=bool(kwargs.get("interrupt", True)))
 
     def call_later(delay: float, func, *args, **kwargs):
-        return wx.CallLater(max(0, int(delay)), func, *args, **kwargs)
+        """``core.callLater`` 的落地实现，线程安全（见 wxtimer.py）。"""
+        return wxtimer.call_later(delay, func, *args, **kwargs)
 
     log = logging.getLogger("AleAI")
 
@@ -256,6 +294,9 @@ def main() -> int:
     shim.install()
     try:
         a11y.start_worker()
+        # 预热：第一次 UIA 调用要初始化 COM，放在启动后立刻做，
+        # 免得第一次“读屏幕”平白多等几秒。
+        wx.CallAfter(lambda: a11y.focused())
     except Exception:  # noqa: BLE001
         logging.getLogger("AleAI").exception("UIA 线程启动失败")
 
@@ -315,16 +356,30 @@ def main() -> int:
     plugin = plugin_module.GlobalPlugin()
 
     def apply_speech_settings() -> None:
+        """把设置里的语速/音色推给 SAPI。启动时一次，每次保存设置再一次。"""
         cfg = getattr(plugin, "settings", None)
         if cfg is None:
             return
         try:
             speaker.apply_settings(
-                int(cfg.speech.get("rate", 100)),
+                int(cfg.speech.get("rate", 50)),
                 str(cfg.speech.get("voice", "") or ""),
+                bool(cfg.speech.get("double", False)),
+            )
+            logging.getLogger("AleAI").info(
+                "朗读设置：rate=%s double=%s voice=%r → SAPI %s",
+                cfg.speech.get("rate"),
+                cfg.speech.get("double"),
+                cfg.speech.get("voice"),
+                speaker.current_rate(),
             )
         except Exception:  # noqa: BLE001
-            pass
+            logging.getLogger("AleAI").exception("应用朗读设置失败")
+
+    shim.HOOKS.apply_speech = lambda rate, voice, double: speaker.apply_settings(
+        rate, voice, double
+    )
+    settings_mod.POST_SAVE_HOOKS.append(lambda _settings: apply_speech_settings())
 
     apply_speech_settings()
 

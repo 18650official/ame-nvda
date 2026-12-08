@@ -43,9 +43,10 @@ DEFAULTS: dict[str, Any] = {
     },
     "speech": {
         "speak_answers": True,
-        "rate": 100,
+        "rate": 50,
         "voice": "",
         "verbosity": "detailed",
+        "double": False,
         "earcons": True,
         "interrupt_on_wake": True,
         "max_speak_chars": 600,

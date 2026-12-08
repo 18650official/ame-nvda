@@ -55,7 +55,7 @@ class Speaker:
             comtypes.CoInitialize()
             self._voice = comtypes.client.CreateObject("SAPI.SpVoice")
             self._apply_voice()
-            self._voice.Rate = int(self._rate_to_sapi(self.rate))
+            self._voice.Rate = int(self._rate_to_sapi(self.rate, getattr(self, "double", False)))
             self._voice.Volume = int(self.volume)
         except Exception:  # noqa: BLE001
             self._voice = None
@@ -64,7 +64,15 @@ class Speaker:
 
 
     @staticmethod
-    def _rate_to_sapi(percent: int) -> int:
+    def _rate_to_sapi(percent: int, double: bool = False) -> int:
+        """NVDA 式：1-100 的滑块，勾了双倍就 ×2。100 对应 SAPI 的 +10。"""
+        value = max(1, min(100, int(percent or 50)))
+        if double:
+            value = min(100, value * 2)
+        return int(round((value - 50) / 50.0 * 10))
+
+    @staticmethod
+    def _legacy_rate_to_sapi(percent: int) -> int:
         """NVDA 式百分比 → SAPI 的 -10..10。100% 是 0，10% 到 -10，200% 到 +9。"""
         value = max(10, min(200, int(percent or 100)))
         if value <= 100:
@@ -75,7 +83,7 @@ class Speaker:
         if not self._voice:
             return
         try:
-            self._voice.Rate = int(self._rate_to_sapi(self.rate))
+            self._voice.Rate = int(self._rate_to_sapi(self.rate, getattr(self, "double", False)))
         except Exception:  # noqa: BLE001
             pass
         wanted = (getattr(self, "voice", "") or "").strip()
@@ -139,8 +147,9 @@ class Speaker:
             pass
 
     # -- 兼容模式 ---------------------------------------------------------
-    def apply_settings(self, rate: int = 100, voice: str = '') -> None:
-        self.rate = max(10, min(200, int(rate or 100)))
+    def apply_settings(self, rate: int = 50, voice: str = '', double: bool = False) -> None:
+        self.rate = max(1, min(100, int(rate or 50)))
+        self.double = bool(double)
         self.voice = str(voice or '')
         self._apply = True
 

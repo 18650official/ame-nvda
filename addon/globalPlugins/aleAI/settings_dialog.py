@@ -29,7 +29,8 @@ FIELDS: list[tuple[str, str, str, str, Any]] = [
     ("context", "archive_dir", "归档目录（可空）", "text", None),
     ("context", "clear_on_request", "说“清空上下文”时自动清空", "bool", None),
     ("startup", "auto_run", "开机自动启动（登录 Windows 后自动运行）", "bool", None),
-("speech", "rate", "朗读语速（10 到 200，100 为正常）", "percent", None),
+    ("speech", "rate", "朗读语速（1 到 100）", "rate", None),
+    ("speech", "double", "双倍语速（勾上后再用滑块微调）", "bool", None),
     ("speech", "voice", "朗读音色", "voice", None),
     ("speech", "verbosity", "播报粒度", "choice", [("详细：过程、结果都说", "detailed"), ("简略：只说结果和错误", "simple")]),
     ("speech", "speak_process", "播报过程（正在截屏、读屏幕…）", "bool", None),
@@ -262,6 +263,14 @@ class SettingsDialog(wx.Dialog):
             control = wx.CheckBox(parent)
             control.SetValue(bool(value))
             return control
+        if kind == "rate":
+            try:
+                current = max(1, min(100, int(float(value))))
+            except Exception:  # noqa: BLE001
+                current = 50
+            control = wx.Slider(parent, value=current, minValue=1, maxValue=100,
+                                style=wx.SL_HORIZONTAL | wx.SL_LABELS)
+            return control
         if kind == "percent":
             try:
                 current = max(10, min(200, int(float(value))))
@@ -311,6 +320,8 @@ class SettingsDialog(wx.Dialog):
             control = self.controls[(section, key)]
             if kind == "bool":
                 value: Any = control.GetValue()
+            elif kind == "rate":
+                value = int(control.GetValue())
             elif kind == "percent":
                 try:
                     value = int(control.GetValue())

@@ -19,8 +19,29 @@ import sys
 import time
 from pathlib import Path
 
+# --- 快速单实例检查：必须在 import wx 之前跑，否则第二次启动还要等 wx 加载 ---
+def _fast_single_instance() -> bool:
+    import ctypes as _c
+
+    kernel32 = _c.windll.kernel32
+    user32 = _c.windll.user32
+    handle = kernel32.CreateMutexW(None, False, "Global\\AleAI-SingleInstance")
+    if kernel32.GetLastError() != 183:  # ERROR_ALREADY_EXISTS
+        return False
+    hwnd = user32.FindWindowW(None, "Ale AI")
+    if hwnd:
+        user32.ShowWindow(hwnd, 9)       # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    return True
+
+
+if _fast_single_instance():
+    raise SystemExit(0)
+
+
 import wx
 import wx.adv
+
 
 APP_NAME = "AleAI"
 APP_VERSION = "1.2.0"
@@ -67,17 +88,17 @@ def _migrate_config() -> None:
     logging.getLogger("AleAI").info("已从 %s 迁移配置", LEGACY_DIR)
 
 
-def _single_instance() -> int | None:
+def _single_instance() -> tuple[int, bool]:
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    if already:
         user32 = ctypes.windll.user32
         hwnd = user32.FindWindowW(None, "Ale AI")
         if hwnd:
             user32.ShowWindow(hwnd, 9)
             user32.SetForegroundWindow(hwnd)
-        return handle
-    return handle
+    return handle, already
 
 
 def _load_plugin():
@@ -114,7 +135,7 @@ def main() -> int:
     import speech
 
     speaker = speech.get()
-    hotkey_manager = hotkeys.HotkeyManager()
+    hotkey_manager = hotkeys.HotkeyManager(dispatch=lambda fn: wx.CallAfter(fn))
     state = {"compat": False}
 
     def process_allowed() -> bool:
@@ -152,8 +173,7 @@ def main() -> int:
         chord = _chord_from_gesture(gesture)
         if not chord:
             return False
-        return True  # 热键暂停：这一版不注册全局热键
-        return hotkey_manager.bind(chord, callback)
+        return True  # 由 main 统一绑定，见下面的 explicit_binds
 
     shim.HOOKS.focus = a11y.focused
     shim.HOOKS.foreground = a11y.foreground
@@ -204,32 +224,31 @@ def main() -> int:
 
     apply_speech_settings()
 
-    # 独立版默认热键： 作引导键，单键即可；alt+space 是系统窗口菜单，不能用。
+    # 热键由 hotkey_manager 在插件初始化后统一注册
+    # 独立版默认热键（系统级，实测可用的组合）
     default_chords = {
-        "settings": "s",
-        "chat": "v",
-        "voice": "alt+space",
-        "read_screen": "r",
-        "reread": "e",
-        "stop": "escape",
+        "settings": "ctrl+alt+p",
+        "chat": "ctrl+alt+c",
+        "voice": "ctrl+shift+space",
+        "read_screen": "ctrl+alt+r",
+        "reread": "ctrl+alt+e",
+        "stop": "ctrl+alt+x",
     }
     try:
-        if getattr(plugin, "settings", None) is None:
-            raise RuntimeError("插件还没完成初始化（等待同意协议）")
-        current = dict(plugin.settings.hotkeys)
-        changed = False
-        for name, chord in default_chords.items():
-            value = str(current.get(name, ""))
-            if (not value) or "nvda" in value.lower():
-                plugin.settings.hotkeys[name] = chord
-                changed = True
-        if changed:
-            plugin.settings.save()
-            plugin.clearGestureBindings()
-            plugin._apply_hotkeys()
+        if getattr(plugin, "settings", None) is not None:
+            current = dict(plugin.settings.hotkeys)
+            changed = False
+            for name, chord in default_chords.items():
+                value = str(current.get(name, ""))
+                if (not value) or "nvda" in value.lower() or "+" not in value:
+                    plugin.settings.hotkeys[name] = chord
+                    changed = True
+            if changed:
+                plugin.settings.save()
+                plugin.clearGestureBindings()
+                plugin._apply_hotkeys()
     except Exception:  # noqa: BLE001
         logging.getLogger("AleAI").exception("默认热键设置失败")
-
 
     # 读屏检测与兼容模式
     def apply_compat(present: bool, why: str = "") -> None:
@@ -270,11 +289,31 @@ def main() -> int:
     watcher.start()
 
     hotkey_manager.on_ctrl = speaker.stop
+    explicit_binds = [
+        ("ctrl+alt+p", plugin.script_settings),
+        ("ctrl+alt+c", lambda: plugin.ensure_window(show=True)),
+        ("ctrl+shift+space", plugin.script_voice),
+        ("ctrl+alt+r", plugin.script_read_screen),
+        ("ctrl+alt+e", plugin.script_reread),
+        ("ctrl+alt+x", plugin.script_stop),
+    ]
+    for chord, callback in explicit_binds:
+        hotkey_manager.bind(chord, callback)
     hotkey_manager.start()
+    logging.getLogger("AleAI").info(
+        "热键结果：可用 %s；被占用 %s",
+        sorted(hotkey_manager.registered.values()),
+        hotkey_manager.failed,
+    )
 
     tray = TrayIcon(app, plugin, hotkey_manager)
     if getattr(plugin, "_initialized", False):
-        plugin.ensure_window(show=True)
+        window = plugin.ensure_window(show=False)
+        try:
+            window.SetBackgroundColour(wx.Colour(15, 17, 21))
+        except Exception:  # noqa: BLE001
+            pass
+        wx.CallAfter(plugin.ensure_window, True)
         notify.set_sink(lambda text: plugin.set_status(text))
 
     announce("Ale AI 助手已启动。按反引号再按 Alt 加空格打开对话。")
@@ -304,6 +343,54 @@ def _chord_from_gesture(gesture: str) -> str:
         # 独立版没有 NVDA 键：默认键改成 ` 后的单键（alt+space 是系统窗口菜单，不能用）
         chord = {"control+space": "s", "alt+v": "v", "alt+space": "alt+space"}.get(chord, chord)
     return chord
+
+
+
+
+class HotkeyFrame(wx.Frame):
+    """隐藏窗口，专门用来 RegisterHotKey。注册失败会记日志，不会静默失败。"""
+
+    def __init__(self) -> None:
+        super().__init__(None, title="Ale AI Hotkeys")
+        self.Hide()
+        self._actions: dict[int, Any] = {}
+        self.Bind(wx.EVT_HOTKEY, self._on_hotkey)
+
+    def register(self, chord: str, callback) -> bool:
+        import hotkeys as hk
+
+        parsed = hk.parse_chord(chord)
+        if not parsed:
+            return False
+        mods, vk = parsed
+        wx_mods = 0
+        if mods & hk.MOD_CONTROL:
+            wx_mods |= wx.MOD_CONTROL
+        if mods & hk.MOD_ALT:
+            wx_mods |= wx.MOD_ALT
+        if mods & hk.MOD_SHIFT:
+            wx_mods |= wx.MOD_SHIFT
+        if mods & hk.MOD_WIN:
+            wx_mods |= wx.MOD_WIN
+        hotkey_id = wx.NewIdRef()
+        try:
+            ok = self.RegisterHotKey(hotkey_id, wx_mods, vk)
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            self._actions[int(hotkey_id)] = callback
+            logging.getLogger("AleAI").info("热键注册成功：%s", chord)
+        else:
+            logging.getLogger("AleAI").warning("热键被占用或无效：%s", chord)
+        return bool(ok)
+
+    def _on_hotkey(self, event) -> None:
+        callback = self._actions.get(int(event.GetId()))
+        if callback is not None:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                logging.getLogger("AleAI").exception("热键回调失败")
 
 
 class TrayIcon(wx.adv.TaskBarIcon):

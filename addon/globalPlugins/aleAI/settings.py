@@ -16,6 +16,8 @@ from typing import Any
 APP_DIR_NAME = "ale-ai"
 CONFIG_FILE_NAME = "config.json"
 
+POST_SAVE_HOOKS: list = []
+
 DEFAULTS: dict[str, Any] = {
     "api": {
         "base_url": "https://api.deepseek.com/v1",
@@ -26,6 +28,9 @@ DEFAULTS: dict[str, Any] = {
         "max_tokens": 2000,
         "timeout": 90,
         "proxy": "",
+    },
+    "startup": {
+        "auto_run": False,
     },
     "context": {
         "budget_tokens": 48000,
@@ -38,6 +43,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "speech": {
         "speak_answers": True,
+        "rate": 100,
+        "voice": "",
+        "verbosity": "detailed",
         "earcons": True,
         "interrupt_on_wake": True,
         "max_speak_chars": 600,
@@ -204,6 +212,12 @@ class Settings:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
+        # 独立版会在这里挂“开机自启动”等副作用；插件里这个列表是空的。
+        for hook in POST_SAVE_HOOKS:
+            try:
+                hook(self)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 访问 ----------
 

@@ -218,24 +218,35 @@ def main() -> int:
         return str(speech_cfg.speech.get("verbosity", "detailed")) != "simple"
 
     def announce(text: str) -> None:
+        """播报一句状态。
+
+        以前检测到读屏就 ``speaker.set_enabled(False)``，把播报交给状态行，
+        结果读屏不念状态行的时候就整段静音——用户反馈“读屏开着时更容易没声音”
+        就是这个。现在**永远用自己的 SAPI 念**，读屏只负责窗口里的内容。
+        """
         if not text or not process_allowed():
             return
-        if state["compat"]:
-            # 兼容模式：交给 UIA Notification，让读屏自己念（避免双份朗读）
-            try:
-                import notify
-
-                notify.post(str(text))
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            speaker.say(str(text))
+        speaker.say(str(text))
 
     def speak(text: str, **kwargs) -> None:
-        if state["compat"]:
-            announce(str(text))
-        else:
-            speaker.say(str(text), interrupt=bool(kwargs.get("interrupt", True)))
+        speaker.say(str(text), interrupt=bool(kwargs.get("interrupt", True)))
+
+    def stop_reader() -> None:
+        """让 NVDA 之类的读屏停口：发一个单独的 Ctrl（NVDA 默认的“停止朗读”键）。
+
+        只在本进程不是读屏本体时有意义，所以先看有没有检测到读屏。
+        """
+        if not state["compat"]:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            VK_CONTROL = 0x11
+            KEYEVENTF_KEYUP = 0x0002
+            user32.keybd_event(VK_CONTROL, 0, 0, 0)
+            user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            log.info("已发送 Ctrl 让读屏停止朗读")
+        except Exception:  # noqa: BLE001
+            log.exception("让读屏停止朗读失败")
 
     def call_later(delay: float, func, *args, **kwargs):
         """``core.callLater`` 的落地实现，线程安全（见 wxtimer.py）。"""
@@ -284,6 +295,8 @@ def main() -> int:
     shim.HOOKS.announce = announce
     shim.HOOKS.speak = speak
     shim.HOOKS.cancel_speech = speaker.stop
+    shim.HOOKS.stop_reader = stop_reader
+    shim.HOOKS.wait_speech = speaker.wait_until_done
     shim.HOOKS.beep = lambda hz, ms: ctypes.windll.kernel32.Beep(int(hz), int(ms))
     shim.HOOKS.call_later = call_later
     shim.HOOKS.bind_gesture = bind_gesture
@@ -383,15 +396,14 @@ def main() -> int:
 
     apply_speech_settings()
 
-    # 读屏检测与兼容模式
+    # 读屏检测：只用来“决定要不要让读屏停口”，不再决定我们自己发不发声。
     def apply_compat(present: bool, why: str = "") -> None:
-        if not present:
-            state["compat"] = False
-            speaker.set_enabled(True)
-            return
-        state["compat"] = True
-        speaker.set_enabled(False)
-        logging.getLogger("AleAI").info("兼容模式开启（%s）", why)
+        state["compat"] = bool(present)
+        speaker.set_enabled(True)   # 自己的声音永远开着
+        if present:
+            logging.getLogger("AleAI").info("检测到读屏（%s），应用仍然自己发声", why)
+        else:
+            logging.getLogger("AleAI").info("没有检测到读屏，应用自己发声")
 
     bundled_stt = APP_DIR.parent / "stt" / "server.py"
     if bundled_stt.is_file():
@@ -405,7 +417,6 @@ def main() -> int:
     initial = detect.detect()
     if initial["present"]:
         apply_compat(True, "启动时检测到 " + "、".join(initial["names"]))
-        announce("检测到屏幕阅读器，已开启兼容模式。按 Ctrl 加 Alt 加 P 打开设置。")
 
     watcher = detect.Watcher(2.0)
 
@@ -413,10 +424,8 @@ def main() -> int:
         present = bool(info.get("present"))
         if present and not state["compat"]:
             apply_compat(True, "检测到 " + "、".join(info.get("names") or []))
-            announce("检测到屏幕阅读器，已切换到兼容模式。")
         elif not present and state["compat"]:
             apply_compat(False)
-            announce("屏幕阅读器已退出，改为应用自己朗读。")
 
     watcher.on_change = on_change
     watcher.start()

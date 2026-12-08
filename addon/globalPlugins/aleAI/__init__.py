@@ -723,6 +723,49 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 pass
         ui.message("已收起 Ale AI")
 
+    def _present_result(self, text: str) -> None:
+        """任务收尾：窗口到前台 + 掐掉读屏的朗读 + 自己念结果。
+
+        读屏（NVDA）在跑的时候尤其重要：应用在后台时它的朗读会被读屏盖掉，
+        所以先把窗口抢到前台，再发 Ctrl 让 NVDA 停口，最后用 SAPI 念。
+        """
+        if not text:
+            return
+        if self.window is not None:
+            try:
+                self.window.show_strip()
+                self.window.force_foreground()
+            except Exception:  # noqa: BLE001
+                log.exception("Ale AI: 拉回前台失败")
+        try:
+            speech.cancelSpeech()   # NVDA 里是真的停 NVDA；独立版停自己的 SAPI
+        except Exception:  # noqa: BLE001
+            pass
+        stop_reader = getattr(speech, "stopReader", None)
+        if callable(stop_reader):
+            try:
+                stop_reader()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.window is not None:
+            try:
+                self.window.set_status("完成：" + text[:40])
+            except Exception:  # noqa: BLE001
+                pass
+        self.speak(text)
+        self.earcon("done")
+        log.info("Ale AI: 任务结束，已把窗口拉到前台并播报结果")
+
+    def _voice_hint(self, text: str) -> None:
+        """录音前后立刻出声：提示音 + 一句话，绝不静默。
+
+        用 ``speak`` 而不是 ``say``：``say`` 会走“播报过程”的开关，用户把详细
+        播报关掉时连“请说话”都会被吞掉，麦克风前就是一片安静。
+        """
+        log.info("Ale AI: 录音提示 %s", text)
+        self.earcon("start")
+        self.speak(text)
+
     def _on_escape_dialog(self) -> None:
         """Esc：正在干活就停，闲着就直接收起窗口（不再要求按两下）。"""
         if self.busy:
@@ -1165,6 +1208,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.earcon("question")
             else:
                 self.earcon("done")
+            # 任务结束：把窗口强制拉回前台，打断读屏正在念的内容，再用自己的
+            # 嗓音把结果完整念一遍。用户反馈“缩到后台全程静默、做完也不回来、
+            # 读屏还在念别的东西”就是缺这一步。
+            wx.CallAfter(self._present_result, final)
             self._maybe_compress()
         except Cancelled:
             self.set_status("已停止")
@@ -1481,12 +1528,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._voice_stop.clear()
         try:
             self.set_status("请说话…")
-            self.earcon("start")
-            self.set_status("请说话…")
-            time.sleep(0.15)
+            # 先出声再开麦：提示音 + “请说话”，并且等它念完，
+            # 免得提示被录进麦克风变成识别结果。
+            self._voice_hint("请说话")
+            waiter = getattr(speech, "waitUntilDone", None)
+            if callable(waiter):
+                try:
+                    waiter(2500)
+                except Exception:  # noqa: BLE001
+                    pass
             port = int(self.settings.voice.get("local_port", 37660))
+            started_now = False
             if not voice.local_available(port, 0.5):
                 # 服务没在跑就现场拉起来（模型约 4 秒加载完），别直接报错。
+                started_now = True
                 if not self._ensure_stt_server(announce=True):
                     provider = str(self.settings.voice.get("stt_provider", "local"))
                     detail = self.stt_log_tail()
@@ -1498,6 +1553,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     if detail:
                         hint += "。日志末尾：" + detail
                     raise RuntimeError(hint)
+            if started_now:
+                # 刚才播的是“正在启动”，服务好了再补一句，别让人对着静音说话
+                self._voice_hint("语音识别已就绪，请说话")
+                waiter = getattr(speech, "waitUntilDone", None)
+                if callable(waiter):
+                    try:
+                        waiter(2500)
+                    except Exception:  # noqa: BLE001
+                        pass
             if voice.local_available(port):
                 reply = voice.local_record(
                     port,

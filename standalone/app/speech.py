@@ -191,6 +191,15 @@ class Speaker:
         except Exception:  # noqa: BLE001
             return 0
 
+    def wait_until_done(self, timeout_ms: int = 2500) -> None:
+        """等当前这句话念完（录音前用：别把“请说话”录进麦克风）。"""
+        if not self._ensure():
+            return
+        try:
+            self._voice.WaitUntilDone(int(timeout_ms))
+        except Exception:  # noqa: BLE001
+            pass
+
     def set_enabled(self, value: bool) -> None:
         self.enabled = bool(value)
         if not self.enabled:

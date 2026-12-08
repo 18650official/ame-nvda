@@ -1,12 +1,17 @@
-# Ale AI Assistant (NVDA add-on)
+# Ale AI Assistant (standalone desktop app + NVDA add-on)
 
 Chinese (default): [README.md](README.md)
 
 Associating and contributing Guide: [LINK](docs/CONTRIBUTING.md)
 
-An AI assistant layer for the **NVDA screen reader**: it can read the screen, look at images, take dictation, read documents, and turn **PDF pages one by one into speakable text** in a two-pane reading window.
+An AI assistant for **blind and low-vision users**: it reads the screen, looks at images, takes dictation, reads documents, and turns **PDF pages one by one into speakable text** in a two-pane reading window.
 
-Everything is designed for blind and low-vision users: every answer is **spoken through NVDA**, nothing depends on seeing the screen.
+One codebase, two ways to run it:
+
+1. **Standalone desktop app (recommended)** — `AleAI.exe` is the whole program: its own Windows SAPI speech, offline speech recognition, the PDF reader, its own windows and settings. **No NVDA required.**
+2. **NVDA add-on** — drop `aleAI` into NVDA's `globalPlugins`; shortcuts become NVDA gestures and NVDA does the speaking. Both modes share the config directory and the same features; they work well side by side.
+
+Neither mode depends on seeing the screen: every answer is spoken (the app speaks with SAPI, the add-on speaks through NVDA).
 
 ![Two-pane reading: original page on the left, text on the right](docs/images/pdf-single-page.png)
 
@@ -14,9 +19,11 @@ Everything is designed for blind and low-vision users: every answer is **spoken 
 
 | Layer | What it uses |
 | --- | --- |
-| NVDA add-on | Python 3.13 (NVDA's own runtime), `globalPlugins/aleAI` |
+| Standalone shell | Python 3.12 embeddable + wxPython, `standalone/app`, launcher `AleAI.exe` |
+| NVDA add-on | Python 3 (NVDA's own runtime), `globalPlugins/aleAI` |
 | Local service | Python 3.12 embeddable, `stt/server.py`, 127.0.0.1:37660 |
-| Speech | sherpa-onnx + SenseVoice, fully offline, CPU only, no GPU |
+| Speech recognition | sherpa-onnx + SenseVoice, fully offline, CPU only, no GPU |
+| Speech output | Windows SAPI (standalone) / NVDA synthesizer (add-on) |
 | OCR | RapidOCR + onnxruntime as the local fallback |
 | PDF | pypdfium2 (pdfium): bookmarks, page labels, text layer, rendering |
 | Page understanding | A vision model (default `deepseek-chat`) writing each page from three overlapping bands |
@@ -27,34 +34,49 @@ No PyTorch, no GPU. It runs on an 8 GB, i3-2310M machine.
 
 ## Install
 
-### 1. Offline bundle (recommended in China)
+### 1. Standalone offline bundle (recommended in China)
 
 1. Download `AleAI-Offline-*.zip` and extract it to a local disk (not a network share).
-2. Double-click **`安装（图形界面）.cmd`** — a speakable setup wizard opens and nothing touches the network.
-3. Restart NVDA.
+2. Run **`AleAI-Setup-x.y.z.exe`**. It installs per-user to `%LOCALAPPDATA%\Programs\AleAI`, needs **no administrator rights** and never touches the network.
+3. Launch it. NVDA is not needed.
 
-The bundle carries Python, the speech dependencies, the speech model and the reader window, so a machine with nothing but NVDA can run it.
+Config and logs live in `%APPDATA%\AleAI` (the uninstaller asks whether to keep them).
 
-### 2. Online setup
+### 2. NVDA add-on
 
-Run `AleAI-Setup.exe`. The wizard measures the Chinese mirrors (Tsinghua, USTC, Aliyun, npmmirror) and downloads from the fastest one.
-
-### 3. Add-on only
-
-NVDA menu → Tools → Add-on Store → Install from file, choose `aleAI-*.nvda-addon`. This installs only the add-on; the local speech and PDF dependencies must be provided separately.
-
-After installing, press **NVDA+Ctrl+Space** to open settings and enter your API key.
+NVDA menu → Tools → Add-on Store → Install from file, choose `aleAI-*.nvda-addon`. The add-on uses NVDA's own Python; the local speech/PDF dependencies still come from the standalone install directory (or must be provided separately).
 
 ## Keyboard shortcuts
 
-### Global
+### Standalone app (system-wide hotkeys, work in any program)
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+Alt+P` | Settings |
+| `Ctrl+Alt+C` | Chat window |
+| `Ctrl+Shift+Space` | Voice input (press to start, press again to stop; ends by itself when you stop talking) |
+| `Ctrl+Alt+R` | Read the current screen |
+| `Ctrl+Alt+E` | Re-read the last answer |
+| `Ctrl+Alt+X` | Stop what the AI is doing |
+| `Ctrl+Shift+M` | Toggle the app's own speech |
+| `Ctrl+Alt+Q` | Quit completely (including the speech sidecar) |
+
+All of them are editable in Settings → Global hotkeys and must include Ctrl, Alt or Win.
+When a task finishes the window raises itself, silences the screen reader and then speaks the result with its own voice.
+
+### NVDA add-on
 
 | Keys | Action |
 | --- | --- |
 | `NVDA+Ctrl+Space` | Settings (API key, models, speech, hotkeys) |
 | `NVDA+Alt+V` | Chat window |
-| `NVDA+Alt+Space` | Voice input (hold to talk, release to send) |
-| read screen / re-read / stop / toggle speech | bind your own in settings |
+| `NVDA+Alt+Space` | Voice input |
+| `NVDA+Alt+D` / `NVDA+Alt+R` | Read screen / re-read |
+| `NVDA+Alt+S` / `NVDA+Alt+M` | Stop / toggle speech |
+
+Every one of these can be re-bound to another NVDA gesture in Settings.
+
+### Reader window (same in both modes)
 
 ### Reader window
 

@@ -187,6 +187,44 @@ class ChatWindow(wx.Frame):
         except Exception:  # noqa: BLE001
             pass
 
+    def force_foreground(self) -> None:
+        """任务结束后把窗口硬拉到前台。
+
+        Windows 只允许“当前前台进程”抢焦点，后台进程直接 SetForegroundWindow
+        常常被忽略——这就是“做完了也不弹回来”。这里先把输入焦点挂到前台线程上
+        （AttachThreadInput），再抢前台，最后闪一下任务栏，确保用户能察觉。
+        """
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        try:
+            hwnd = int(self.GetHandle())
+            if self.IsIconized():
+                self.Iconize(False)
+            self.Show()
+            foreground = user32.GetForegroundWindow()
+            current = kernel32.GetCurrentThreadId()
+            target = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+            attached = False
+            if target and target != current:
+                attached = bool(user32.AttachThreadInput(current, target, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                user32.SetActiveWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(current, target, False)
+            self.Raise()
+            try:
+                self.RequestUserAttention(True)     # 闪任务栏
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
     def hide_strip(self) -> None:
         self.Hide()
 

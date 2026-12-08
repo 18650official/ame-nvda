@@ -93,8 +93,8 @@ class SettingsDialog(wx.Dialog):
         self._device_map: list[tuple[int, str]] = []
         self._choice_map: dict[tuple[str, str], dict[str, Any]] = {}
         self._build()
-        self.SetSize((720, 720))
-        self.SetMinSize((560, 480))
+        self.SetSize((1000, 780))
+        self.SetMinSize((820, 520))
         ui_theme.apply_dark(self)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         self._close_accel_id = wx.NewIdRef()

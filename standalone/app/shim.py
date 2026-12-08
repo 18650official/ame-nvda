@@ -43,6 +43,10 @@ class Hooks:
         self.announce: Callable[[str], None] = lambda text: None
         self.speak: Callable[..., None] = lambda text, **_: None
         self.cancel_speech: Callable[[], None] = lambda: None
+        # 让正在念的读屏停下来（独立版发 Ctrl；NVDA 里不用这个）
+        self.stop_reader: Callable[[], None] = lambda: None
+        # 等朗读念完
+        self.wait_speech: Callable[[int], None] = lambda timeout_ms: None
         # 朗读语速/音色（独立版 SAPI 专用，NVDA 下不需要）
         self.apply_speech: Callable[[int, str, bool], None] = lambda rate, voice, double: None
         self.beep: Callable[[int, int], None] = lambda hz, ms: None
@@ -102,6 +106,11 @@ def _install_speech() -> None:
         getattr(obj, "name", "") or ""
     )
     speech.cancelSpeech = lambda: HOOKS.cancel_speech()
+    # 独立版扩展：让读屏（NVDA）闭嘴再自己念。NVDA 里由 speech.cancelSpeech 负责，
+    # 独立版要靠宿主发一个 Ctrl 键过去。
+    speech.stopReader = lambda: HOOKS.stop_reader()
+    # 等当前这句念完（录音前用，避免把提示音录进去）
+    speech.waitUntilDone = lambda ms=2500: HOOKS.wait_speech(int(ms))
     # 独立版扩展：NVDA 本身没有“改语速”的接口（它有自己的 synth 设置），
     # 所以这里加一个，让插件把滑块值直接推给 SAPI。
     speech.applySettings = lambda rate, voice, double=False: HOOKS.apply_speech(

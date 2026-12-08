@@ -1,12 +1,17 @@
-# Ale AI 助手（NVDA 插件）
+# Ale AI 助手（独立桌面版 + NVDA 插件）
 
 English link: [README_en.md](README_en.md)
 
 协作开发和提交指南：[CONTRIBUTING.md](docs/CONTRIBUTING.md)
 
-一个给 **NVDA 屏幕阅读器**用的 AI 助手插件：能读屏、能看图、能语音输入、能读文档，还能把 **PDF 一页一页拆成可朗读的文字**，配一个左右分栏的阅读窗口。
+一个面向**重度视障用户**的 AI 助手：能读屏、能看图、能语音输入、能读文档，还能把 **PDF 一页一页拆成可朗读的文字**，配一个左右分栏的阅读窗口。
 
-面向重度视障用户设计：所有输出都会**通过 NVDA 念出来**，不依赖手看。
+同一套业务代码，两种用法：
+
+1. **独立桌面版（推荐）**：双击 `AleAI.exe` 就是完整程序，自带朗读（Windows SAPI）、离线语音识别、PDF 阅读窗口，**不装 NVDA 也能用**。窗口、设置、朗读都是自己的，装完即用。
+2. **NVDA 插件**：把 `aleAI` 放进 NVDA 的 `globalPlugins`，快捷键走 NVDA 手势，朗读交给 NVDA。和独立版共用配置目录与功能，实测两者兼容良好。
+
+两种方式都**不依赖手看**：所有输出都会念出来（独立版用自己的嗓音，插件版交给 NVDA）。
 
 ![分栏阅读：左侧原页，右侧文字](docs/images/pdf-single-page.png)
 
@@ -14,9 +19,11 @@ English link: [README_en.md](README_en.md)
 
 | 层 | 用什么 |
 | --- | --- |
-| NVDA 插件 | Python 3.13（NVDA 自带环境），`globalPlugins/aleAI` |
+| 独立版外壳 | Python 3.12 embeddable + wxPython，`standalone/app`，启动器 `AleAI.exe` |
+| NVDA 插件 | Python 3（NVDA 自带环境），`globalPlugins/aleAI` |
 | 本地服务 | Python 3.12 embeddable，`stt/server.py`，127.0.0.1:37660 |
 | 语音识别 | sherpa-onnx + SenseVoice（离线，CPU 即可，不需要 GPU） |
+| 朗读 | Windows SAPI（独立版）；NVDA 语音合成（插件版） |
 | OCR | RapidOCR + onnxruntime（本地兜底） |
 | PDF 解析 | pypdfium2（pdfium）：书签、页码标签、文字层、渲染 |
 | 页面理解 | 视觉模型（默认 `deepseek-chat`），把页面分成 3 段图逐段转写 |
@@ -27,37 +34,50 @@ English link: [README_en.md](README_en.md)
 
 ## 安装
 
-### 方式一：离线安装包（推荐，国内网络）
+### 方式一：独立版离线安装包（推荐，国内网络）
 
 1. 下载 `AleAI-Offline-*.zip`，解压到本地磁盘（不要放在网络共享目录）；
-2. 双击 **`安装（图形界面）.cmd`** —— 会打开可朗读的安装向导，全程不联网；
-3. 装完重启 NVDA。
+2. 双击 **`AleAI-Setup-x.y.z.exe`**，装到 `%LOCALAPPDATA%\Programs\AleAI`，**不需要管理员权限**，全程不联网；
+3. 装完直接打开即可用，不需要 NVDA。
 
-包里自带 Python、语音依赖、语音模型、渲染窗口，适合“只装了 NVDA”的新电脑。
+配置和日志在 `%APPDATA%\AleAI`（卸载时会问是否保留）。
 
-### 方式二：在线安装包
-
-1. 运行 `AleAI-Setup.exe`；
-2. 向导会自动选最快的国内镜像下载依赖（清华 / USTC / 阿里云 / npmmirror）；
-3. 装完重启 NVDA。
-
-### 方式三：只装插件
+### 方式二：NVDA 插件
 
 NVDA 菜单 → 工具 → 插件商店 → 从文件安装，选 `aleAI-*.nvda-addon`。
-这种方式只装插件本体，语音和 PDF 的本地依赖要另外准备。
-
-安装完成后，第一次使用按 **NVDA+Ctrl+空格** 打开设置，填 API Key。
+插件版依赖 NVDA 自带的 Python 环境；语音识别和 PDF 的本地依赖仍需独立版安装目录或另外准备。
 
 ## 快捷键
 
-### 全局（NVDA 里随时可用）
+### 独立版（系统级热键，任何程序里都能按）
+
+| 按键 | 作用 |
+| --- | --- |
+| `Ctrl+Alt+P` | 打开设置 |
+| `Ctrl+Alt+C` | 打开对话窗口 |
+| `Ctrl+Shift+空格` | 语音输入（按一下开始录，再按一下停止，说完自动结束） |
+| `Ctrl+Alt+R` | 读当前屏幕 |
+| `Ctrl+Alt+E` | 重读上一条回答 |
+| `Ctrl+Alt+X` | 停止 AI 正在做的事 |
+| `Ctrl+Shift+M` | 开关 AI 朗读 |
+| `Ctrl+Alt+Q` | 完全退出（含后台语音识别） |
+
+设置 → 全局快捷键里可以改，必须带 Ctrl、Alt 或 Win 之一。
+任务结束时窗口会自己弹到前台，先让读屏停口，再用自己的嗓音把结果念一遍。
+
+### NVDA 插件版
 
 | 按键 | 作用 |
 | --- | --- |
 | `NVDA+Ctrl+空格` | 打开设置（API Key、模型、语音、快捷键） |
 | `NVDA+Alt+V` | 打开聊天窗口 |
-| `NVDA+Alt+空格` | 语音输入（按住说，松手发送） |
-| 读屏 / 重读 / 停止 / 开关朗读 | 可在设置里自行绑定 |
+| `NVDA+Alt+空格` | 语音输入 |
+| `NVDA+Alt+D` / `NVDA+Alt+R` | 读屏 / 重读 |
+| `NVDA+Alt+S` / `NVDA+Alt+M` | 停止 / 开关朗读 |
+
+插件版的按键都可以在设置里改成别的 NVDA 手势。
+
+### 阅读窗口（PDF 分栏，两个版本相同）
 
 ### 阅读窗口（PDF 分栏）
 

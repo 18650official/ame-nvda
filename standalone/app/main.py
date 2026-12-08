@@ -152,6 +152,7 @@ def main() -> int:
         chord = _chord_from_gesture(gesture)
         if not chord:
             return False
+        return True  # 热键暂停：这一版不注册全局热键
         return hotkey_manager.bind(chord, callback)
 
     shim.HOOKS.focus = a11y.focused

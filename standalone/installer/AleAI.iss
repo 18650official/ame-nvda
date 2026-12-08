@@ -60,37 +60,30 @@ Type: filesandordirs; Name: "{app}"
 
 [Code]
 var ResultCodeDummy: Integer;
-function InitializeSetup(): Boolean;
-begin
-  Result := True;
-end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure SetShortcutHotkey(Path, Key: String);
 var
-  DataDir: String;
+  Shell, Link: Variant;
 begin
-  if CurUninstallStep = usPostUninstall then
-  begin
-    DataDir := ExpandConstant('{userappdata}\AleAI');
-    // 静默卸载（/VERYSILENT）绝不删用户数据：API Key 和识别缓存不可恢复。
-    if (not UninstallSilent()) and DirExists(DataDir) then
-    begin
-      if MsgBox('是否同时删除配置、日志和识别缓存？' + #13#10 +
-                '（包含 API Key、历史记录、PDF 转写缓存，删除后无法恢复）' + #13#10 + #13#10 +
-                DataDir, mbConfirmation, MB_YESNO) = IDYES then
-        DelTree(DataDir, True, True, True);
-    end;
+  if not FileExists(Path) then Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(Path);
+    Link.Hotkey := Key;
+    Link.Save;
+  except
   end;
 end;
 
-
-
-[Code]
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssPostInstall then
+  begin
+    SetShortcutHotkey(ExpandConstant('{group}\{#AppName}.lnk'), 'Ctrl+Alt+A');
+    SetShortcutHotkey(ExpandConstant('{autodesktop}\{#AppName}.lnk'), 'Ctrl+Alt+A');
+  end;
   if CurStep = ssInstall then
   begin
-    { 升级/覆盖安装前，先结束从本目录启动的进程（自带 Python、阅读窗口）。 }
     if FileExists(ExpandConstant('{app}\AleAI.exe')) then
       Exec(ExpandConstant('{app}\AleAI.exe'), '--uninstall-kill', '', SW_HIDE, ewWaitUntilTerminated, ResultCodeDummy);
   end;

@@ -1,17 +1,28 @@
 # Ale AI Assistant (standalone desktop app + NVDA add-on)
 
-Chinese (default): [README.md](README.md)
+**Version 2.0 (Preview)** · English · [中文](README.md) · [Contributing](docs/CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-Associating and contributing Guide: [LINK](docs/CONTRIBUTING.md)
+> 2.0 is a **preview**: it installs and runs, but we are still collecting real-world feedback.
+> If something goes wrong, use *Export diagnostics* in Settings to produce `AME_REPORT_*.zip` and attach it to an issue.
 
 An AI assistant for **blind and low-vision users**: it reads the screen, looks at images, takes dictation, reads documents, and turns **PDF pages one by one into speakable text** in a two-pane reading window.
 
 One codebase, two ways to run it:
 
 1. **Standalone desktop app (recommended)** — `AleAI.exe` is the whole program: its own Windows SAPI speech, offline speech recognition, the PDF reader, its own windows and settings. **No NVDA required.**
-2. **NVDA add-on** — drop `aleAI` into NVDA's `globalPlugins`; shortcuts become NVDA gestures and NVDA does the speaking. Both modes share the config directory and the same features; they work well side by side.
+2. **NVDA add-on** — drop `aleAI` into NVDA's `globalPlugins`; shortcuts become NVDA gestures and NVDA does the speaking. Both modes share the config directory and the same features; they run side by side without fighting.
 
 Neither mode depends on seeing the screen: every answer is spoken (the app speaks with SAPI, the add-on speaks through NVDA).
+
+## What's new in 2.0
+
+- **Your screen reader can no longer mute the app**: it always speaks with its own SAPI voice, even when NVDA is running (the old build turned speech off).
+- **Tasks end in front**: the window raises itself, silences the screen reader, and the result is spoken in the app's own voice.
+- **Dictation gives feedback**: a beep plus “请说话” (please speak) before the microphone opens; recording ends by itself when you stop talking.
+- **The speech sidecar self-heals**: it is started on demand, and a mis-set “off” recognition mode is switched back to local with a spoken note.
+- **Speech rate and voice apply immediately**, with a *Preview* button in Settings.
+- **PDF text repair**: reports whose fonts map Chinese to Kangxi-radical code points no longer show garbage glyphs or stray spaces; `O D:` → `OD:`, `m m H g` → `mmHg`.
+- **More robust screen reading**: fixed the worker-thread `wx.CallLater` assertion crash; when a target app stalls UIA the call times out in 3 s and reports honestly instead of inventing content.
 
 ![Two-pane reading: original page on the left, text on the right](docs/images/pdf-single-page.png)
 
@@ -36,8 +47,8 @@ No PyTorch, no GPU. It runs on an 8 GB, i3-2310M machine.
 
 ### 1. Standalone offline bundle (recommended in China)
 
-1. Download `AleAI-Offline-*.zip` and extract it to a local disk (not a network share).
-2. Run **`AleAI-Setup-x.y.z.exe`**. It installs per-user to `%LOCALAPPDATA%\Programs\AleAI`, needs **no administrator rights** and never touches the network.
+1. Download `AleAI-Offline-2.0.0.zip` and extract it to a local disk (not a network share).
+2. Run **`AleAI-Setup-2.0.0.exe`**. It installs per-user to `%LOCALAPPDATA%\Programs\AleAI`, needs **no administrator rights** and never touches the network.
 3. Launch it. NVDA is not needed.
 
 Config and logs live in `%APPDATA%\AleAI` (the uninstaller asks whether to keep them).
@@ -45,6 +56,12 @@ Config and logs live in `%APPDATA%\AleAI` (the uninstaller asks whether to keep 
 ### 2. NVDA add-on
 
 NVDA menu → Tools → Add-on Store → Install from file, choose `aleAI-*.nvda-addon`. The add-on uses NVDA's own Python; the local speech/PDF dependencies still come from the standalone install directory (or must be provided separately).
+
+### Known limitations in the 2.0 preview
+
+- When the target app is a **busy Chromium/Electron** application, Windows UIA's `GetFocusedControl` can stall: the app reports “cannot read focus” after 3 seconds instead of guessing. Use `read_tree` in that case, or switch to Notepad, Word or Explorer (focus reads there take milliseconds).
+- Small text that only exists inside images of a scanned PDF may be left untranscribed; the page footer states “本页有 N 处图内小字没有转写”.
+- Windows only, Chinese UI; no localization yet.
 
 ## Keyboard shortcuts
 

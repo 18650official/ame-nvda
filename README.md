@@ -1,19 +1,30 @@
 # Ale AI 助手（独立桌面版 + NVDA 插件）
 
-English link: [README_en.md](README_en.md)
+**版本 2.0（Preview）** · 中文 · [English](README_en.md) · [协作与提交指南](docs/CONTRIBUTING.md) · [更新日志](CHANGELOG.md)
 
-协作开发和提交指南：[CONTRIBUTING.md](docs/CONTRIBUTING.md)
+> 2.0 是**预览版**：功能已经可用、装完即跑，但还在收集真实使用反馈。
+> 遇到问题请用设置里的“导出诊断包”生成 `AME_REPORT_*.zip`，附在 issue 里。
 
 一个面向**重度视障用户**的 AI 助手：能读屏、能看图、能语音输入、能读文档，还能把 **PDF 一页一页拆成可朗读的文字**，配一个左右分栏的阅读窗口。
 
 同一套业务代码，两种用法：
 
 1. **独立桌面版（推荐）**：双击 `AleAI.exe` 就是完整程序，自带朗读（Windows SAPI）、离线语音识别、PDF 阅读窗口，**不装 NVDA 也能用**。窗口、设置、朗读都是自己的，装完即用。
-2. **NVDA 插件**：把 `aleAI` 放进 NVDA 的 `globalPlugins`，快捷键走 NVDA 手势，朗读交给 NVDA。和独立版共用配置目录与功能，实测两者兼容良好。
+2. **NVDA 插件**：把 `aleAI` 放进 NVDA 的 `globalPlugins`，快捷键走 NVDA 手势，朗读交给 NVDA。和独立版共用配置目录与功能，**实测两者同时运行兼容良好**。
 
 两种方式都**不依赖手看**：所有输出都会念出来（独立版用自己的嗓音，插件版交给 NVDA）。
 
 ![分栏阅读：左侧原页，右侧文字](docs/images/pdf-single-page.png)
+
+## 2.0 有什么
+
+- **自朗读不再被读屏“静音”**：检测到 NVDA 时也始终用自己的 SAPI 播报（旧版会把声音整个关掉）。
+- **任务收尾会抢回前台**：结束后自动把窗口拉到前台、让读屏先停口、再用自己的嗓音把结果念一遍。
+- **录音有明确反馈**：按语音键先“滴”一声并说“请说话”，等提示念完才开麦，说完自动结束。
+- **语音服务按需自愈**：侧车没在跑会现场拉起；识别方式被误设成“关闭”会自动改回“本地”并告诉你。
+- **语速/音色即时生效**：设置里有“试听”，保存后立刻作用到 SAPI。
+- **PDF 文本修复**：字体把汉字映射成“康熙部首”码位的报告（如医院化验单）不再出现怪字符和乱空格，`O D:`→`OD:`、`m m H g`→`mmHg`。
+- **读屏工具更稳**：修掉工作线程里 `wx.CallLater` 的断言崩溃；目标程序卡住 UIA 时 3 秒超时并如实报错，不再假装读到、也不会拖垮整轮。
 
 ## 技术栈
 
@@ -36,8 +47,8 @@ English link: [README_en.md](README_en.md)
 
 ### 方式一：独立版离线安装包（推荐，国内网络）
 
-1. 下载 `AleAI-Offline-*.zip`，解压到本地磁盘（不要放在网络共享目录）；
-2. 双击 **`AleAI-Setup-x.y.z.exe`**，装到 `%LOCALAPPDATA%\Programs\AleAI`，**不需要管理员权限**，全程不联网；
+1. 下载 `AleAI-Offline-2.0.0.zip`，解压到本地磁盘（不要放在网络共享目录）；
+2. 双击 **`AleAI-Setup-2.0.0.exe`**，装到 `%LOCALAPPDATA%\Programs\AleAI`，**不需要管理员权限**，全程不联网；
 3. 装完直接打开即可用，不需要 NVDA。
 
 配置和日志在 `%APPDATA%\AleAI`（卸载时会问是否保留）。
@@ -46,6 +57,12 @@ English link: [README_en.md](README_en.md)
 
 NVDA 菜单 → 工具 → 插件商店 → 从文件安装，选 `aleAI-*.nvda-addon`。
 插件版依赖 NVDA 自带的 Python 环境；语音识别和 PDF 的本地依赖仍需独立版安装目录或另外准备。
+
+### 2.0 Preview 的已知限制
+
+- 当目标程序是**忙着的 Chromium/Electron 应用**时，Windows UIA 的 `GetFocusedControl` 会被对面拖住：应用会在 3 秒后如实报“读不到焦点”，此时请改用 `read_tree`，或换到记事本、Word、资源管理器这类应用（焦点读取是毫秒级）。
+- 扫描版 PDF 用小字标注的图片内文字可能未转写，页面底部会标注“本页有 N 处图内小字没有转写”。
+- 只做了 Windows；中文界面，暂未做多语言。
 
 ## 快捷键
 

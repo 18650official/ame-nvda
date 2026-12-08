@@ -1,10 +1,10 @@
-Ale AI 助手（AME）离线安装包 1.2.1
+Ale AI 助手（AME）离线安装包 2.0.0（Preview）
 ================================
 
 安装
 ----
 1. 把整个压缩包解压到本地磁盘（不要放在网络共享、U 盘只读目录）。
-2. 双击 AleAI-Setup-1.2.1.exe。
+2. 双击 AleAI-Setup-2.0.0.exe。
 3. 向导会装到：
       C:\Users\<你的用户名>\AppData\Local\Programs\AleAI
    不需要管理员权限。

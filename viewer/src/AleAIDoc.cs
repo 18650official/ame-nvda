@@ -64,6 +64,9 @@ namespace AleAIDoc
         private static string _pdfWork = "";
         private static string _pdfPython = "";
         private static string _pdfWorkerScript = "";
+        private static string _cliPython = "";
+        private static string _cliWorker = "";
+        private static string _cliWork = "";
         private static Process _pdfWorker;
         private static StreamWriter _pdfIn;
         private static readonly object WorkerLock = new object();
@@ -120,9 +123,9 @@ namespace AleAIDoc
                     case "--title": titleExtra = args[++i]; break;
                     case "--api-only": _apiOnly = true; break;
                     case "--pdf": _pdfSource = args[++i]; break;
-                    case "--work": _pdfWork = args[++i]; break;
-                    case "--python": _pdfPython = args[++i]; break;
-                    case "--worker": _pdfWorkerScript = args[++i]; break;
+                    case "--work": _pdfWork = args[++i]; _cliWork = _pdfWork; break;
+                    case "--python": _pdfPython = args[++i]; _cliPython = _pdfPython; break;
+                    case "--worker": _pdfWorkerScript = args[++i]; _cliWorker = _pdfWorkerScript; break;
                     case "--pdf-width": _pdfWidth = int.Parse(args[++i]); break;
                 }
             }
@@ -851,19 +854,20 @@ namespace AleAIDoc
                     WorkingDirectory = Path.GetDirectoryName(_pdfWorkerScript) ?? _exeDir,
                 };
                 _pdfWorker = Process.Start(psi);
-                _pdfIn = new StreamWriter(_pdfWorker.StandardInput.BaseStream, new UTF8Encoding(false))
+                var startedWorker = _pdfWorker;
+                _pdfIn = new StreamWriter(startedWorker.StandardInput.BaseStream, new UTF8Encoding(false))
                 {
                     AutoFlush = true,
                     NewLine = "\n",
                 };
-                _pdfWorker.ErrorDataReceived += (s, e) =>
+                startedWorker.ErrorDataReceived += (s, e) =>
                 {
                     if (!string.IsNullOrEmpty(e.Data)) Log("worker: " + e.Data);
                 };
-                _pdfWorker.BeginErrorReadLine();
-                var thread = new Thread(ReadWorker) { IsBackground = true, Name = "pdf-worker" };
+                startedWorker.BeginErrorReadLine();
+                var thread = new Thread(() => ReadWorker(startedWorker)) { IsBackground = true, Name = "pdf-worker" };
                 thread.Start();
-                Log("pdf worker started pid=" + _pdfWorker.Id);
+                Log("pdf worker started pid=" + startedWorker.Id);
             }
             catch (Exception ex)
             {
@@ -875,22 +879,84 @@ namespace AleAIDoc
 
         private static void StopPdfWorker()
         {
+            Process proc = null;
+            StreamWriter writer = null;
+            lock (WorkerLock)
+            {
+                writer = _pdfIn;
+                _pdfIn = null;
+                proc = _pdfWorker;
+                _pdfWorker = null;
+            }
             try
             {
-                if (_pdfIn != null)
+                if (writer != null)
                 {
-                    try { _pdfIn.WriteLine("{\"cmd\":\"quit\"}"); } catch { }
-                    try { _pdfIn.Dispose(); } catch { }
-                    _pdfIn = null;
+                    try { writer.WriteLine("{\"cmd\":\"quit\"}"); } catch { }
+                    try { writer.Dispose(); } catch { }
                 }
-                if (_pdfWorker != null)
+                if (proc != null)
                 {
-                    try { if (!_pdfWorker.HasExited) _pdfWorker.Kill(); } catch { }
-                    try { _pdfWorker.Dispose(); } catch { }
-                    _pdfWorker = null;
+                    try { if (!proc.HasExited) proc.Kill(); } catch { }
+                    try { proc.Dispose(); } catch { }
                 }
             }
             catch { }
+        }
+
+        private static bool IsInsideDirectory(string candidatePath, string rootDir)
+        {
+            if (string.IsNullOrEmpty(candidatePath) || string.IsNullOrEmpty(rootDir)) return false;
+            try
+            {
+                string fullCandidate = Path.GetFullPath(candidatePath);
+                string fullRoot = Path.GetFullPath(rootDir).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                return fullCandidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsCurrentPdfBufferFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            string source, work;
+            lock (PdfLock)
+            {
+                source = _pdfSource;
+                work = _pdfWork;
+            }
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(work)) return false;
+            return IsInsideDirectory(filePath, work);
+        }
+
+        private static void ExitPdfMode()
+        {
+            StopPdfWorker();
+            System.Threading.Tasks.TaskCompletionSource<string> waiter;
+            lock (PdfLock)
+            {
+                PdfPages.Clear();
+                PdfImages.Clear();
+                PdfPending.Clear();
+                PdfToc.Clear();
+                _pdfSource = "";
+                _pdfName = "";
+                _pdfWork = "";
+                _pdfTotal = 0;
+                _pdfPage = 1;
+                _pdfStart = 0;
+                _pdfEnd = 0;
+                _pdfStatus = "";
+                _pdfError = "";
+                _pdfOutline = "";
+                waiter = _outlineWait;
+                _outlineWait = null;
+            }
+            if (waiter != null) waiter.TrySetResult(null);
+            Log("pdf mode exited");
         }
 
         private static bool SendWorker(string json)
@@ -970,14 +1036,16 @@ namespace AleAIDoc
                 SendWorker("{\"cmd\":\"page\",\"n\":" + p + "}");
         }
 
-        private static void ReadWorker()
+        private static void ReadWorker(Process worker)
         {
             try
             {
                 while (true)
                 {
-                    string line = _pdfWorker.StandardOutput.ReadLine();
+                    if (worker == null || _pdfWorker != worker) break;
+                    string line = worker.StandardOutput.ReadLine();
                     if (line == null) break;
+                    if (_pdfWorker != worker || string.IsNullOrEmpty(_pdfSource)) break;
                     line = line.Trim();
                     if (line.Length == 0) continue;
                     Dictionary<string, object> data;
@@ -990,6 +1058,7 @@ namespace AleAIDoc
                         Log("worker junk: " + line);
                         continue;
                     }
+                    if (_pdfWorker != worker || string.IsNullOrEmpty(_pdfSource)) break;
                     string evt = Convert.ToString(data.ContainsKey("event") ? data["event"] : "");
                     switch (evt)
                     {
@@ -1138,16 +1207,23 @@ namespace AleAIDoc
             {
                 // 整本书都没打开成功（路径不对、缺依赖、文件坏了）：
                 // 必须写在窗口里，而不是让用户对着“正在识别”干等。
+                // 纵深防御：只允许写回 PDF 缓冲目录下的文件，绝不覆盖用户自己的 Markdown。
+                string targetFile;
+                lock (StateLock) targetFile = _file;
+                if (!IsCurrentPdfBufferFile(targetFile)) return;
                 try
                 {
                     string text = "## PDF 打不开\n\n" + error +
                                   "\n\n先确认文件还在原来的位置；如果是扫描件，还要确认侧车的 Python 依赖装全了。\n";
-                    File.WriteAllText(_file, text, new UTF8Encoding(false));
-                    var info = new FileInfo(_file);
+                    File.WriteAllText(targetFile, text, new UTF8Encoding(false));
+                    var info = new FileInfo(targetFile);
                     lock (StateLock)
                     {
-                        _lastTicks = info.LastWriteTimeUtc.Ticks;
-                        _lastLength = info.Length;
+                        if (string.Equals(_file, targetFile, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _lastTicks = info.LastWriteTimeUtc.Ticks;
+                            _lastLength = info.Length;
+                        }
                     }
                 }
                 catch (Exception ex) { Log("pdf error page write failed: " + ex.Message); }
@@ -1172,12 +1248,15 @@ namespace AleAIDoc
         // 缓存里仍然保留上一页/这一页/下一页（加载半径 3），翻页时能秒切。
         private static void WriteComposed()
         {
-            if (string.IsNullOrEmpty(_file)) return;
+            string targetFile;
+            lock (StateLock) targetFile = _file;
+            if (!IsCurrentPdfBufferFile(targetFile)) return;
             int page, total;
             var sb = new StringBuilder();
             string body;
             lock (PdfLock)
             {
+                if (string.IsNullOrEmpty(_pdfSource)) return;
                 total = _pdfTotal;
                 page = _pdfPage;
                 PdfPages.TryGetValue(page, out body);
@@ -1193,18 +1272,27 @@ namespace AleAIDoc
             sb.Append("\n</section>\n\n");
             try
             {
+                if (!IsCurrentPdfBufferFile(targetFile)) return;
                 string text = sb.ToString();
-                string tmp = _file + ".tmp";
+                string tmp = targetFile + ".tmp";
                 File.WriteAllText(tmp, text, new UTF8Encoding(false));
-                if (File.Exists(_file)) File.Delete(_file);
-                File.Move(tmp, _file);
+                if (!IsCurrentPdfBufferFile(targetFile))
+                {
+                    try { File.Delete(tmp); } catch { }
+                    return;
+                }
+                if (File.Exists(targetFile)) File.Delete(targetFile);
+                File.Move(tmp, targetFile);
                 // 自己写的文件不能让 400ms 的文件监视器再当成“外部改动”，
                 // 否则每次翻页都会多一次整页重画，读屏位置就被打乱了。
-                var info = new FileInfo(_file);
+                var info = new FileInfo(targetFile);
                 lock (StateLock)
                 {
-                    _lastTicks = info.LastWriteTimeUtc.Ticks;
-                    _lastLength = info.Length;
+                    if (string.Equals(_file, targetFile, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastTicks = info.LastWriteTimeUtc.Ticks;
+                        _lastLength = info.Length;
+                    }
                 }
             }
             catch (Exception ex)
@@ -1350,6 +1438,7 @@ namespace AleAIDoc
         // 反色开关：页面和插图要一致。存进 viewer-ui.json，下次开窗还是这个选择。
         private static Response SetColor(Request req)
         {
+            if (string.IsNullOrEmpty(_pdfSource)) return Error(409, "当前没有打开 PDF");
             string raw = BodyString(req, "invert");
             if (!string.IsNullOrEmpty(raw))
             {
@@ -1541,6 +1630,72 @@ namespace AleAIDoc
             return PdfState();
         }
 
+        private static bool IsAllowedPdfWorkerPath(string workerPath)
+        {
+            if (string.IsNullOrEmpty(workerPath)) return false;
+            try
+            {
+                string full = Path.GetFullPath(workerPath);
+                if (!File.Exists(full)) return false;
+                if (!string.IsNullOrEmpty(_cliWorker) &&
+                    string.Equals(full, Path.GetFullPath(_cliWorker), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (!string.Equals(Path.GetFileName(full), "pdfworker.py", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string sttInstalled = Path.Combine(_dataDir, "stt");
+                string sttRepo = Path.GetFullPath(Path.Combine(_exeDir, "..", "..", "stt"));
+                return IsInsideDirectory(full, sttInstalled) || IsInsideDirectory(full, sttRepo);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsAllowedPdfPythonPath(string pythonPath)
+        {
+            if (string.IsNullOrEmpty(pythonPath)) return false;
+            try
+            {
+                string full = Path.GetFullPath(pythonPath);
+                if (!File.Exists(full)) return false;
+                if (!string.IsNullOrEmpty(_cliPython) &&
+                    string.Equals(full, Path.GetFullPath(_cliPython), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                string name = Path.GetFileName(full);
+                if (!string.Equals(name, "python.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "pythonw.exe", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string sttInstalled = Path.Combine(_dataDir, "stt");
+                string sttRepo = Path.GetFullPath(Path.Combine(_exeDir, "..", "..", "stt"));
+                string venvRepo = Path.GetFullPath(Path.Combine(_exeDir, "..", "..", ".venv"));
+                return IsInsideDirectory(full, sttInstalled) ||
+                       IsInsideDirectory(full, sttRepo) ||
+                       IsInsideDirectory(full, venvRepo);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsAllowedPdfWorkDir(string workDir)
+        {
+            if (string.IsNullOrEmpty(workDir)) return true;
+            try
+            {
+                string full = Path.GetFullPath(workDir);
+                if (!string.IsNullOrEmpty(_cliWork) &&
+                    string.Equals(full, Path.GetFullPath(_cliWork), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return IsInsideDirectory(full, _dataDir);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static Response PdfOpen(Request req)
         {
             string source = BodyString(req, "source");
@@ -1549,8 +1704,14 @@ namespace AleAIDoc
             string python = BodyString(req, "python");
             string worker = BodyString(req, "worker");
             string work = BodyString(req, "work");
-            if (!string.IsNullOrEmpty(python)) _pdfPython = python;
-            if (!string.IsNullOrEmpty(worker)) _pdfWorkerScript = worker;
+            if (!string.IsNullOrEmpty(python) && !IsAllowedPdfPythonPath(python))
+                return Error(400, "不允许的 python 路径");
+            if (!string.IsNullOrEmpty(worker) && !IsAllowedPdfWorkerPath(worker))
+                return Error(400, "不允许的 worker 路径");
+            if (!string.IsNullOrEmpty(work) && !IsAllowedPdfWorkDir(work))
+                return Error(400, "不允许的 work 目录");
+            if (!string.IsNullOrEmpty(python)) _pdfPython = Path.GetFullPath(python);
+            if (!string.IsNullOrEmpty(worker)) _pdfWorkerScript = Path.GetFullPath(worker);
             lock (PdfLock)
             {
                 PdfPages.Clear();
@@ -1564,7 +1725,7 @@ namespace AleAIDoc
                 _pdfStatus = "正在打开…";
             }
             _pdfSource = source;
-            _pdfWork = work ?? "";
+            _pdfWork = string.IsNullOrEmpty(work) ? "" : Path.GetFullPath(work);
             PreparePdfWork();
             StartPdfWorker();
             if (_form != null && !_form.IsDisposed)
@@ -1581,8 +1742,51 @@ namespace AleAIDoc
 
         // ---------------------------------------------------------------- 接口
 
+        private static Response CheckLocalSecurity(Request req)
+        {
+            // 防 DNS rebinding：Host 必须是本机回环地址 + 当前端口。
+            string host = req.Header("Host");
+            string expectedIp = "127.0.0.1:" + _port;
+            string expectedLocal = "localhost:" + _port;
+            if (string.IsNullOrEmpty(host) ||
+                (!string.Equals(host, expectedIp, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(host, expectedLocal, StringComparison.OrdinalIgnoreCase)))
+            {
+                return Error(403, "拒绝非本机 Host 请求");
+            }
+
+            // 防跨站请求：携带 Origin 时必须为同源。
+            string origin = req.Header("Origin");
+            if (!string.IsNullOrEmpty(origin))
+            {
+                string allowIp = "http://127.0.0.1:" + _port;
+                string allowLocal = "http://localhost:" + _port;
+                if (!string.Equals(origin, allowIp, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(origin, allowLocal, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Error(403, "拒绝跨源请求");
+                }
+            }
+
+            // 拒绝 CORS 预检请求，不颁发任何 Access-Control-Allow-Origin。
+            if (req.Method == "OPTIONS")
+                return Error(403, "不支持跨源预检");
+
+            // /api/* 的 POST 必须显式使用 application/json（强制浏览器走预检，拦截 text/plain CSRF）。
+            if (req.Path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && req.Method == "POST")
+            {
+                string ct = req.Header("Content-Type") ?? "";
+                if (!ct.TrimStart().StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                    return Error(415, "POST 请求必须使用 application/json");
+            }
+            return null;
+        }
+
         private static Response HandleRequest(Request req)
         {
+            Response blocked = CheckLocalSecurity(req);
+            if (blocked != null) return blocked;
+
             string path = req.Path;
 
             if (path == "/api/ping")
@@ -1688,6 +1892,7 @@ namespace AleAIDoc
                 string target = BodyString(req, "path");
                 if (string.IsNullOrEmpty(target)) return Error(400, "缺少 path");
                 if (!File.Exists(target)) return Error(404, "文件不存在：" + target);
+                ExitPdfMode();
                 SetFile(target, true);
                 return Json(StatePayload());
             }

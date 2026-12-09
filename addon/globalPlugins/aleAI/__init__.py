@@ -605,6 +605,37 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if self.cancel.is_set():
             raise Cancelled()
 
+    def confirm_risky_command(self, command: str) -> bool:
+        """高风险 PowerShell 命令必须由用户在主线程弹窗显式确认，不信任模型自传 confirmed。"""
+        if self.cancel.is_set():
+            return False
+
+        def _ask() -> bool:
+            import gui
+
+            main = gui.mainFrame
+            main.prePopup()
+            try:
+                dlg = wx.MessageDialog(
+                    None,
+                    "AI 请求执行可能修改系统的 PowerShell 命令，是否允许？\n\n"
+                    + command[:600],
+                    "Ale AI 安全确认",
+                    style=wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING | wx.STAY_ON_TOP,
+                )
+                try:
+                    return dlg.ShowModal() == wx.ID_YES
+                finally:
+                    dlg.Destroy()
+            finally:
+                main.postPopup()
+
+        try:
+            return bool(self.call_main(_ask, timeout=60.0))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ale AI: 高风险命令确认弹窗失败：%s", exc)
+            return False
+
     # ------------------------------------------------------------------
     # 热键
     # ------------------------------------------------------------------
@@ -1505,13 +1536,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def script_settings(self, gesture: Any) -> None:
         import gui
 
-        if getattr(self, "settings_window", None) is not None:
+        win = getattr(self, "settings_window", None)
+        if win is not None:
             try:
-                self.settings_window.Raise()
-                self.settings_window.SetFocus()
+                if bool(win) and not getattr(win, "IsBeingDeleted", lambda: False)():
+                    win.Raise()
+                    win.SetFocus()
+                    return
             except Exception:
-                self.settings_window = None
-            return
+                pass
+            self.settings_window = None
         main = gui.mainFrame
         main.prePopup()
         try:
@@ -1530,7 +1564,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.settings_window = dialog
 
         def _closed(event: wx.CloseEvent) -> None:
-            self.settings_window = None
+            if self.settings_window is dialog:
+                self.settings_window = None
             wx.CallAfter(dialog.Destroy)
 
         dialog.Bind(wx.EVT_CLOSE, _closed)

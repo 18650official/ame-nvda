@@ -246,7 +246,11 @@ namespace AleAIDoc
                 case 400: return "Bad Request";
                 case 403: return "Forbidden";
                 case 404: return "Not Found";
+                case 405: return "Method Not Allowed";
+                case 409: return "Conflict";
+                case 415: return "Unsupported Media Type";
                 case 500: return "Internal Server Error";
+                case 504: return "Gateway Timeout";
                 default: return "Status";
             }
         }

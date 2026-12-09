@@ -186,18 +186,164 @@
   // 公式必须先抽出来再渲染 Markdown。
   // 原因：markdown-it 会把数学里的 * 和 _ 当成斜体/强调，一个公式被切碎成
   // <em> 之后，剩下的 $ 就会跨段配对，整段文字变成“公式样式”的乱码。
-  // 做法：把 $$...$$ / $...$ 换成占位符，Markdown 渲染完再用 KaTeX 换回来。
+  // 做法：先保护围栏代码块与行内代码，再把 $$...$$ / $...$ 换成占位符，
+  // 最后还原代码占位符交由 markdown-it 渲染，渲染完再用 KaTeX 换回公式。
   function extractMath(text) {
     var items = [];
-    var token = function (index) { return 'ALEOMATH' + index + 'Z'; };
+    var codes = [];
+    var mathToken = function (index) { return 'ALEOMATH' + index + 'Z'; };
+    var codeToken = function (index) { return 'ALEOCODE' + index + 'Z'; };
     var work = String(text || '');
-    work = work.replace(/\$\$([\s\S]+?)\$\$/g, function (match, tex) {
-      items.push({ tex: tex, display: true });
-      return '\n\n' + token(items.length - 1) + '\n\n';
-    });
-    work = work.replace(/\$([^$\n]+?)\$/g, function (match, tex) {
-      items.push({ tex: tex, display: false });
-      return token(items.length - 1);
+
+    // 1a. 保护围栏代码块（``` 或 ~~~，含直到文末未闭合的围栏）
+    var lines = work.split(/\r?\n/);
+    var outLines = [];
+    var fenceChar = '';
+    var fenceLen = 0;
+    var fenceBuf = [];
+    for (var li = 0; li < lines.length; li++) {
+      var line = lines[li];
+      if (!fenceChar) {
+        var openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (openMatch && (openMatch[1][0] !== '`' || line.slice(openMatch[0].length).indexOf('`') < 0)) {
+          fenceChar = openMatch[1][0];
+          fenceLen = openMatch[1].length;
+          fenceBuf = [line];
+          continue;
+        }
+        outLines.push(line);
+      } else {
+        fenceBuf.push(line);
+        var closeRe = new RegExp('^ {0,3}' + fenceChar + '{' + fenceLen + ',}[ \\t]*$');
+        if (closeRe.test(line)) {
+          codes.push(fenceBuf.join('\n'));
+          outLines.push(codeToken(codes.length - 1));
+          fenceChar = '';
+          fenceLen = 0;
+          fenceBuf = [];
+        }
+      }
+    }
+    if (fenceChar) {
+      codes.push(fenceBuf.join('\n'));
+      outLines.push(codeToken(codes.length - 1));
+    }
+    work = outLines.join('\n');
+
+    // 1b. 保护成对反引号包住的行内代码（支持多反引号定界）
+    var inlineOut = '';
+    var ci = 0;
+    while (ci < work.length) {
+      if (work[ci] === '`') {
+        var tickEnd = ci;
+        while (tickEnd < work.length && work[tickEnd] === '`') tickEnd++;
+        var tickLen = tickEnd - ci;
+        var closeIdx = -1;
+        var scan = tickEnd;
+        while (scan < work.length) {
+          if (work[scan] === '`') {
+            var runEnd = scan;
+            while (runEnd < work.length && work[runEnd] === '`') runEnd++;
+            if (runEnd - scan === tickLen) {
+              closeIdx = runEnd;
+              break;
+            }
+            scan = runEnd;
+          } else {
+            scan++;
+          }
+        }
+        if (closeIdx > 0) {
+          codes.push(work.slice(ci, closeIdx));
+          inlineOut += codeToken(codes.length - 1);
+          ci = closeIdx;
+          continue;
+        }
+        inlineOut += work.slice(ci, tickEnd);
+        ci = tickEnd;
+      } else {
+        inlineOut += work[ci];
+        ci++;
+      }
+    }
+    work = inlineOut;
+
+    var isEscaped = function (str, pos) {
+      var bs = 0;
+      for (var k = pos - 1; k >= 0 && str[k] === '\\'; k--) bs++;
+      return (bs % 2) === 1;
+    };
+
+    // 2a. 提取块级公式 $$...$$（跳过奇数个反斜杠转义的 \$$）
+    var blockOut = '';
+    var bi = 0;
+    while (bi < work.length) {
+      if (work[bi] === '$' && work[bi + 1] === '$' && !isEscaped(work, bi)) {
+        var bEnd = -1;
+        var bj = bi + 2;
+        while (bj + 1 < work.length) {
+          if (work[bj] === '$' && work[bj + 1] === '$' && !isEscaped(work, bj)) {
+            bEnd = bj;
+            break;
+          }
+          bj++;
+        }
+        if (bEnd > bi + 2) {
+          items.push({ tex: work.slice(bi + 2, bEnd), display: true });
+          blockOut += '\n\n' + mathToken(items.length - 1) + '\n\n';
+          bi = bEnd + 2;
+          continue;
+        }
+      }
+      blockOut += work[bi];
+      bi++;
+    }
+    work = blockOut;
+
+    // 2b. 提取行内公式 $...$（Pandoc 风格收紧：开 $ 后非空白、闭 $ 前非空白且后非数字、跳过 \$）
+    var mathOut = '';
+    var mi = 0;
+    while (mi < work.length) {
+      if (work[mi] === '$' && !isEscaped(work, mi)) {
+        // 跳过 $$（未闭合的块级定界符）和 $ 后跟空白的情况
+        if (work[mi + 1] === '$' || mi + 1 >= work.length || /\s/.test(work[mi + 1])) {
+          mathOut += work[mi];
+          mi++;
+          continue;
+        }
+        var closeDollar = -1;
+        var j = mi + 1;
+        while (j < work.length && work[j] !== '\n') {
+          if (work[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (work[j] === '$') {
+            var prevCh = work[j - 1];
+            var nextCh = j + 1 < work.length ? work[j + 1] : '';
+            if (!/\s/.test(prevCh) && !/[0-9]/.test(nextCh)) {
+              closeDollar = j;
+              break;
+            }
+          }
+          j++;
+        }
+        if (closeDollar > mi + 1) {
+          var inner = work.slice(mi + 1, closeDollar);
+          items.push({ tex: inner, display: false });
+          mathOut += mathToken(items.length - 1);
+          mi = closeDollar + 1;
+          continue;
+        }
+      }
+      mathOut += work[mi];
+      mi++;
+    }
+    work = mathOut;
+
+    // 3. 还原代码占位符（markdown-it 仍看到原始反引号）
+    work = work.replace(/ALEOCODE(\d+)Z/g, function (_m, idx) {
+      return codes[parseInt(idx, 10)];
     });
     return { text: work, items: items };
   }
@@ -328,6 +474,13 @@
     divider.hidden = !on;
     if (!on) {
       pdf.on = false;
+      pdf.page = 0;
+      pdf.total = 0;
+      pdf.image = '';
+      pdf.shownPage = 0;
+      pdf.status = '';
+      pdfImg.removeAttribute('src');
+      updatePager();
       return;
     }
     pdf.on = true;
@@ -434,8 +587,7 @@
     fetch('/api/pdfstate', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (data) {
       if (!data || !data.ok) return;
       if (!data.pdf) {
-        if (pdf.on) { pdf.on = false; document.body.classList.remove('pdf'); pdfBtn.hidden = true; invBtn.hidden = true; }
-        updatePager();
+        if (pdf.on || !divider.hidden || !pager.hidden) applyPdfMode(data);
         return;
       }
       applyPdfMode(data);
@@ -631,10 +783,12 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: path })
     }).then(function () {
+      if (pdf.on) applyPdfMode({ pdf: false });
       state.rev = 0;
       state.rendered = false;
       state.first = true;
       poll();
+      pollPdf();
       loadHistory();
     }).catch(function () { setStatus('打开失败', 'error'); });
   }
@@ -648,7 +802,11 @@
 
   function closeWindow() {
     setStatus('正在关闭…', 'live');
-    fetch('/api/close', { method: 'POST' }).catch(function () { /* 已经关了 */ });
+    fetch('/api/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    }).catch(function () { /* 已经关了 */ });
   }
 
   // 文档里的链接不能把窗口顶掉：锚点自己滚，外部链接交给系统浏览器。

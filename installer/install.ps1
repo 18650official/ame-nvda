@@ -853,6 +853,29 @@ function Select-AleWheel {
     return $null
 }
 
+$script:AleServerModules = @(
+    'image_ops.py',
+    'ocr.py',
+    'docmd.py',
+    'pdfdoc.py',
+    'pdfvision.py',
+    'pdfworker.py'
+)
+$script:AleWheelSpecs = @(
+    'sherpa-onnx',
+    'sherpa-onnx-core',
+    'numpy',
+    'PyAudio',
+    'opencv-python',
+    'rapidocr-onnxruntime',
+    'onnxruntime',
+    'pyclipper',
+    'shapely',
+    'six',
+    @{ Name = 'pypdfium2'; Version = '4.30.0' },
+    'firecrawl-anydoc'
+)
+
 function Resolve-AleWheelPlan {
     param($Names, [string]$PythonTag = 'cp312', [string]$Platform = 'win_amd64')
     $queue = New-Object System.Collections.Queue
@@ -989,7 +1012,7 @@ function New-AleInstallPlan {
     $backupDir = Join-Path $configDir 'backups'
     $legacyPluginTarget = Join-Path $appData 'nvda\globalPlugins\aleAI'
     $moduleSources = [ordered]@{}
-    foreach ($name in @('image_ops.py', 'ocr.py', 'docmd.py')) {
+    foreach ($name in $script:AleServerModules) {
         foreach ($candidate in @(
                 (Join-Path $PayloadRoot $name),
                 (Join-Path (Split-Path -Parent $Server) $name))) {
@@ -1081,25 +1104,33 @@ function Stop-AleSidecar {
     return $count
 }
 
-# 离线安装：除了 config.json / consent.json，把配置目录整个清空，再从负载目录整份拷贝。
-# 不比较版本、不合并依赖、不备份旧文件——旧的东西一律不要。
+# 离线安装：只清理运行产物目录（stt / viewer / downloads），保留用户的
+# config.json / consent.json / history.json / sessions / archive / pdf / backups 等数据。
 function Install-AleOfflineBundle {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
-    Add-AleStatus $Sync '步骤 a：清空旧安装（保留配置）'
+    Add-AleStatus $Sync '步骤 a：更新离线运行环境（保留用户数据）'
     Add-AleLog $Sync ('步骤 a：离线安装，负载目录 {0}' -f $Plan.OfflineDir)
     $stopped = Stop-AleSidecar -ConfigDir $Plan.ConfigDir
     if ($stopped -gt 0) {
         Add-AleLog $Sync ('  已停止旧的语音服务进程：{0} 个' -f $stopped)
     }
+    $stoppedViewer = Stop-AleViewer
+    if ($stoppedViewer -gt 0) {
+        Add-AleLog $Sync ('  已关闭正在运行的渲染窗口：{0} 个' -f $stoppedViewer)
+    }
+    if ($stopped -gt 0 -or $stoppedViewer -gt 0) {
+        Start-Sleep -Milliseconds 400
+    }
     if (-not (Test-Path -LiteralPath $Plan.ConfigDir)) {
         New-Item -ItemType Directory -Path $Plan.ConfigDir -Force | Out-Null
     }
-    $keep = @('config.json', 'consent.json')
-    foreach ($item in @(Get-ChildItem -LiteralPath $Plan.ConfigDir -Force -ErrorAction SilentlyContinue)) {
-        if ($keep -contains $item.Name) { continue }
-        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($dirName in @('stt', 'viewer', 'downloads')) {
+        $target = Join-Path $Plan.ConfigDir $dirName
+        if (Test-Path -LiteralPath $target) {
+            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-    Add-AleLog $Sync '  旧安装已清空（只保留 config.json / consent.json）'
+    Add-AleLog $Sync '  旧运行环境（stt / viewer / downloads）已清理，用户配置、聊天记录与 PDF 校对稿已保留'
     New-Item -ItemType Directory -Path $Plan.SttDir -Force | Out-Null
     Copy-Item -Path (Join-Path $Plan.OfflineStt '*') -Destination $Plan.SttDir -Recurse -Force
     $size = (Get-ChildItem -LiteralPath $Plan.SttDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
@@ -1212,7 +1243,7 @@ function Install-AleWebView2 {
 function Install-AleViewer {
     param($Plan, $Sync, [double]$Start, [double]$Weight)
     Add-AleStatus $Sync '步骤 f：安装文档渲染窗口'
-    $stopped = Stop-AleViewer -ConfigDir $Plan.ConfigDir
+    $stopped = Stop-AleViewer
     if ($stopped -gt 0) {
         Add-AleLog $Sync ('  已关闭正在运行的渲染窗口：{0} 个' -f $stopped)
         Start-Sleep -Milliseconds 400
@@ -1237,16 +1268,20 @@ function Install-AleViewer {
     Add-AleProgress $Sync ($Start + $Weight) '文档渲染窗口已安装'
 }
 
-function Test-AleWheelsInstalled {    param([string]$VendorDir)
+function Test-AleWheelsInstalled {
+    param([string]$VendorDir)
     foreach ($marker in @(
             (Join-Path $VendorDir 'sherpa_onnx\__init__.py'),
             (Join-Path $VendorDir 'pyaudio\__init__.py'),
             (Join-Path $VendorDir 'numpy\__init__.py'),
+            (Join-Path $VendorDir 'rapidocr_onnxruntime\__init__.py'),
             (Join-Path $VendorDir 'pypdfium2\__init__.py'))) {
         if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $false }
     }
     $core = @(Get-ChildItem -LiteralPath $VendorDir -Filter 'sherpa_onnx_core-*.dist-info' -Directory -ErrorAction SilentlyContinue)
-    return ($core.Count -gt 0)
+    if ($core.Count -eq 0) { return $false }
+    $anydoc = @(Get-ChildItem -LiteralPath $VendorDir -Filter 'firecrawl_anydoc-*.dist-info' -Directory -ErrorAction SilentlyContinue)
+    return ($anydoc.Count -gt 0)
 }
 
 function Install-AlePython {
@@ -1273,7 +1308,7 @@ function Install-AlePython {
     try {
         Add-AleLog $Sync '  下载 Python（优先 npmmirror，失败回退 python.org）'
         [void](Invoke-AleDownloadFromUrls -Urls $pythonUrls -Destination $tempZip -Label 'Python 3.12 嵌入式包' `
-            -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.8) -Attempts 3)
+            -Sync $Sync -BasePercent $Start -Weight ($Weight * 0.8))
         Add-AleStatus $Sync '步骤 b：解压 Python 3.12'
         if (Test-Path -LiteralPath $Plan.PythonDir) {
             Remove-Item -LiteralPath $Plan.PythonDir -Recurse -Force
@@ -1350,13 +1385,18 @@ function Install-AleWheels {
         Add-AleProgress $Sync ($Start + $Weight) '语音依赖已是最新，已跳过'
         return
     }
-    $wheels = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six', 'pypdfium2'))
+    $wheels = @(Resolve-AleWheelPlan -Names $script:AleWheelSpecs)
     if ($wheels.Count -eq 0) { throw '无法从 PyPI 解析出任何 wheel。' }
     $fingerprint = Get-AleWheelFingerprint -Wheels $wheels
     if (Test-AleWheelsMatch -Plan $Plan -Fingerprint $fingerprint) {
         Add-AleLog $Sync ('  依赖版本与安装记录一致：{0}，跳过。' -f $Plan.VendorDir)
         Add-AleProgress $Sync ($Start + $Weight) '语音依赖已是最新，已跳过'
         return
+    }
+    $stoppedSidecar = Stop-AleSidecar -ConfigDir $Plan.ConfigDir
+    if ($stoppedSidecar -gt 0) {
+        Add-AleLog $Sync ('  已停止占用依赖的侧车进程：{0} 个' -f $stoppedSidecar)
+        Start-Sleep -Milliseconds 400
     }
     if (Test-Path -LiteralPath $Plan.VendorDir) {
         Add-AleLog $Sync '  依赖版本不一致或缺少安装记录，清空后重新安装。'
@@ -1381,7 +1421,7 @@ function Install-AleWheels {
             $base = $Start + $span * $index
             Add-AleLog $Sync ('  下载 {0} {1}：{2}' -f $wheel.Name, $wheel.Version, $wheel.File)
             Invoke-AleDownloadFromUrls -Urls @($wheel.Urls) -Destination $file -Label ($wheel.Name + ' wheel') `
-                -Sync $Sync -BasePercent $base -Weight ($span * 0.75) -Attempts 3 | Out-Null
+                -Sync $Sync -BasePercent $base -Weight ($span * 0.75) | Out-Null
             Add-AleLog $Sync ('  解压 {0}' -f $wheel.File)
             Expand-AleZip -Path $file -Destination $Plan.VendorDir -Sync $Sync
             Add-AleProgress $Sync ($base + $span) ($wheel.Name + ' 已安装')
@@ -1469,7 +1509,7 @@ function Install-AleServer {
     Copy-Item -LiteralPath $Plan.ServerSource -Destination $Plan.ServerDest -Force
     $size = (Get-Item -LiteralPath $Plan.ServerDest).Length
     Add-AleLog $Sync ('  已复制 server.py：{0} -> {1}（{2}）' -f $Plan.ServerSource, $Plan.ServerDest, (Format-AleSize $size))
-    foreach ($name in @('image_ops.py', 'ocr.py', 'docmd.py')) {
+    foreach ($name in $script:AleServerModules) {
         $source = $Plan.ModuleSources[$name]
         if (-not $source -or -not (Test-Path -LiteralPath $source -PathType Leaf)) {
             throw ('安装包中缺少语音模块：{0}' -f $name)
@@ -1537,9 +1577,15 @@ function Test-AleVoiceService {
             Start-Sleep -Milliseconds 500
         }
         if (-not $ready) {
-            Start-Sleep -Milliseconds 300
-            $tail = ''
-            try { $tail = ([string]$stderr.Result + [string]$stdout.Result).Trim() } catch { }
+            if ($process -and -not $process.HasExited) {
+                try { $process.Kill() } catch { }
+                try { [void]$process.WaitForExit(3000) } catch { }
+            }
+            $errText = ''
+            $outText = ''
+            try { if ($stderr.Wait(2000) -and $stderr.IsCompleted) { $errText = [string]$stderr.Result } } catch { }
+            try { if ($stdout.Wait(2000) -and $stdout.IsCompleted) { $outText = [string]$stdout.Result } } catch { }
+            $tail = ($errText + ' ' + $outText).Trim()
             if (-not $tail -and (Test-Path -LiteralPath $log -PathType Leaf)) {
                 $tail = @(Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue) -join ' '
             }
@@ -1808,6 +1854,12 @@ function Invoke-AleInstall {
         if ($Options.OfflineDir) {
             Install-AleOfflineBundle -Plan $Options -Sync $Sync -Start 0 -Weight 85
         } else {
+            $stoppedSidecar = Stop-AleSidecar -ConfigDir $Options.ConfigDir
+            $stoppedViewer = Stop-AleViewer
+            if ($stoppedSidecar -gt 0 -or $stoppedViewer -gt 0) {
+                Add-AleLog $Sync ('  安装前已停止运行中的进程：侧车 {0} 个，渲染窗口 {1} 个' -f $stoppedSidecar, $stoppedViewer)
+                Start-Sleep -Milliseconds 400
+            }
             Install-AlePython -Plan $Options -Sync $Sync -Start 2 -Weight 8
             Install-AleWheels -Plan $Options -Sync $Sync -Start 10 -Weight 20
             Install-AleModel -Plan $Options -Sync $Sync -Start 30 -Weight 55
@@ -2031,7 +2083,7 @@ function Invoke-AleDryRun {
 
     $wheelPlan = @()
     try {
-        $wheelPlan = @(Resolve-AleWheelPlan -Names @('sherpa-onnx', 'sherpa-onnx-core', 'numpy', 'PyAudio', 'opencv-python', 'rapidocr-onnxruntime', 'onnxruntime', 'pyclipper', 'shapely', 'six', 'pypdfium2'))
+        $wheelPlan = @(Resolve-AleWheelPlan -Names $script:AleWheelSpecs)
         foreach ($wheel in $wheelPlan) {
             if (-not $wheel.Ok) {
                 $script:DryBlocking++

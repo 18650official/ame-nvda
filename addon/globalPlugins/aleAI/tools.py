@@ -1144,14 +1144,25 @@ class ToolRunner:
             raise RuntimeError("命令为空")
         lowered = command.lower()
         risky = any(word in lowered for word in self.RISKY_COMMAND_WORDS)
-        if risky and not bool(args.get("confirmed", False)):
+        if risky:
+            # 绝不信任模型自行传入的 confirmed=true：高风险命令必须由插件侧经用户显式确认。
             self.plugin.pending_command = command
-            return {
-                "ok": False,
-                "need_confirm": True,
-                "message": "这条命令可能修改系统，需要用户明确确认后带 confirmed=true 再调用",
-                "command": command,
-            }
+            confirmer = getattr(self.plugin, "confirm_risky_command", None)
+            if not callable(confirmer):
+                return {
+                    "ok": False,
+                    "need_confirm": True,
+                    "message": "这条命令可能修改系统，但当前环境无法弹出用户确认窗口，已拒绝执行。",
+                    "command": command,
+                }
+            if not bool(confirmer(command)):
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "need_confirm": True,
+                    "message": "用户未确认或拒绝了这条高风险命令，已取消执行。",
+                    "command": command,
+                }
         import subprocess
 
         completed = subprocess.run(
@@ -1175,7 +1186,84 @@ class ToolRunner:
 
         return {"skills": skills.SKILLS}
 
+    @staticmethod
+    def _is_link_or_junction(entry: Any) -> bool:
+        try:
+            if entry.is_symlink():
+                return True
+            is_junc = getattr(entry, "is_junction", None)
+            if callable(is_junc) and is_junc():
+                return True
+        except OSError:
+            return True
+        return False
+
+    @classmethod
+    def _search_files_python(
+        cls,
+        query: str,
+        roots: list[Path],
+        limit: int,
+        max_depth: int = 4,
+        timeout_sec: float = 10.0,
+        cancel_event: Any = None,
+    ) -> list[str]:
+        import fnmatch
+        import os
+
+        folded = query.casefold()
+        pattern = folded if any(ch in folded for ch in "*?[") else f"*{folded}*"
+        deadline = time.monotonic() + timeout_sec
+        results: list[str] = []
+        seen: set[str] = set()
+
+        def walk(directory: Path, depth: int) -> None:
+            if len(results) >= limit or time.monotonic() >= deadline:
+                return
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                with os.scandir(directory) as it:
+                    entries = list(it)
+            except OSError:
+                return
+            subdirs: list[Path] = []
+            for entry in entries:
+                if len(results) >= limit or time.monotonic() >= deadline:
+                    return
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                name = entry.name
+                if fnmatch.fnmatchcase(name.casefold(), pattern):
+                    full = entry.path
+                    key = full.casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        results.append(full)
+                        if len(results) >= limit:
+                            return
+                if depth < max_depth:
+                    if cls._is_link_or_junction(entry):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(Path(entry.path))
+                    except OSError:
+                        continue
+            for sub in subdirs:
+                walk(sub, depth + 1)
+                if len(results) >= limit or time.monotonic() >= deadline:
+                    return
+
+        for root in roots:
+            if len(results) >= limit or time.monotonic() >= deadline:
+                break
+            if root.is_dir():
+                walk(root, 0)
+        return results
+
     def tool_search_files(self, args: dict[str, Any]) -> Any:
+        import os
         import shutil
         import subprocess
 
@@ -1184,9 +1272,10 @@ class ToolRunner:
             raise RuntimeError("没有给出文件名")
         limit = max(1, min(50, int(args.get("limit", 20))))
         config = self.plugin.settings.data.get("tools", {})
-        if config.get("everything_enabled", False):
+        # 拒绝以 - 或 / 开头的查询传给 es.exe，防止参数注入（如 -export-csv）。
+        if config.get("everything_enabled", False) and not query.startswith(("-", "/")):
             exe = str(config.get("everything_path", "") or "es.exe")
-            if not shutil.which(exe) and not (exe.lower().endswith(".exe") and shutil.os.path.isfile(exe)):
+            if not shutil.which(exe) and not (exe.lower().endswith(".exe") and os.path.isfile(exe)):
                 exe = "es.exe"
             try:
                 completed = subprocess.run(
@@ -1204,23 +1293,18 @@ class ToolRunner:
                     return {"source": "everything", "count": len(lines), "files": lines[:limit]}
             except Exception:
                 pass
-        script = (
-            f'$q = "*{query}*"; '
-            '$roots = @("$env:USERPROFILE\\Desktop", "$env:USERPROFILE\\Documents", "$env:USERPROFILE\\Downloads"); '
-            f'Get-ChildItem -Path $roots -Recurse -Depth 4 -Filter $q -ErrorAction SilentlyContinue | '
-            f'Select-Object -First {limit} -ExpandProperty FullName'
+        userprofile = os.environ.get("USERPROFILE")
+        home = Path(userprofile) if userprofile else Path.home()
+        roots = [home / "Desktop", home / "Documents", home / "Downloads"]
+        cancel_event = getattr(self.plugin, "cancel", None)
+        files = self._search_files_python(
+            query=query,
+            roots=roots,
+            limit=limit,
+            max_depth=4,
+            timeout_sec=10.0,
+            cancel_event=cancel_event,
         )
-        completed = subprocess.run(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            timeout=30,
-            creationflags=0x08000000,
-        )
-        files = [
-            line.strip()
-            for line in completed.stdout.decode("utf-8", "replace").splitlines()
-            if line.strip()
-        ]
         return {"source": "windows", "count": len(files), "files": files}
     WINDOWS_ACTIONS = {
         "notification_center": ("win+n", False),
@@ -1663,22 +1747,6 @@ class ToolRunner:
 
         if action == "status":
             return self._pdf_payload(port, current)
-        if action == "toc":
-            full = self._pdf_state(port, with_toc=True)
-            toc = full.get("toc") or []
-            limit = int(args.get("limit") or 40)
-            page_now = int(full.get("page") or 1)
-            # 目录可能有几百条：优先给当前位置附近的那一段。
-            near = [item for item in toc if int(item.get("page") or 0) <= page_now + 30]
-            picked = (near or toc)[:limit]
-            return {
-                "ok": True,
-                "total": full.get("total"),
-                "page": page_now,
-                "entries": len(toc),
-                "toc": picked,
-                "note": "page 是 PDF 的页序号（从 1 起），跳到它用 action=go。",
-            }
         if action == "zoom":
             body: dict[str, Any] = {}
             if args.get("value") is not None:
@@ -1700,13 +1768,31 @@ class ToolRunner:
 
             raw = document_viewer.request(port, "/api/pdftoc", {}, timeout=120)
             data = _json.loads(raw.decode("utf-8"))
-            if not data.get("ok"):
-                raise RuntimeError(str(data.get("error") or "还没有确认过目录页"))
-            data["note"] = (
-                "这是这次会话里已经确认过的目录页（书本目录），页码是 PDF 页序号。"
-                "按它定位章节，不要自己猜页码。"
-            )
-            return data
+            if data.get("ok") and data.get("pages"):
+                data["note"] = (
+                    "这是这次会话里已经确认过的目录页（书本目录），页码是 PDF 页序号。"
+                    "按它定位章节，不要自己猜页码。"
+                )
+                return data
+            # 尚未确认目录页时，不直接报错，顺带返回 PDF 内嵌书签作为兜底参考。
+            full = self._pdf_state(port, with_toc=True)
+            bookmarks = full.get("toc") or []
+            limit = int(args.get("limit") or 40)
+            page_now = int(full.get("page") or 1)
+            near = [item for item in bookmarks if int(item.get("page") or 0) <= page_now + 30]
+            picked = (near or bookmarks)[:limit]
+            return {
+                "ok": True,
+                "pages": data.get("pages") or [],
+                "total": full.get("total"),
+                "page": page_now,
+                "entries": len(bookmarks),
+                "fallback_bookmarks": picked,
+                "note": (
+                    "尚未确认过目录页，以下是 PDF 内嵌书签（fallback_bookmarks，page 为 PDF 页序号）；"
+                    "若书签为空或这是扫描本，请用 action=find_toc 查找目录页。"
+                ),
+            }
         if action == "find_toc":
             import json as _json
 

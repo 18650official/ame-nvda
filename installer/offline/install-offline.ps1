@@ -4,9 +4,9 @@
     Ale AI 助手：离线安装。
 
 .DESCRIPTION
-    不联网、不比较、不替换：除 config.json / consent.json 以外，
-    把 %APPDATA%\nvda\ale-ai 整个清空，再从本目录的 payload 里拷一份新的；
-    NVDA 插件同理，删掉旧的再解压。
+    不联网、不比较、不替换：只清理运行产物目录（stt / viewer / downloads），
+    保留用户的 config.json / consent.json / history.json / sessions / archive / pdf 等数据，
+    再从本目录的 payload 里拷一份新的运行环境；NVDA 插件删掉旧的再解压。
 
     用法：双击 Install-Offline.cmd，或
       powershell -NoProfile -ExecutionPolicy Bypass -File install-offline.ps1
@@ -28,7 +28,9 @@ $configDir = Join-Path $AppData 'nvda\ale-ai'
 $addonsDir = Join-Path $AppData 'nvda\addons'
 $addonTarget = Join-Path $addonsDir 'aleAI'
 $sttDst = Join-Path $configDir 'stt'
-$keep = @('config.json', 'consent.json')
+$viewerDst = Join-Path $configDir 'viewer'
+$viewerZip = Join-Path $payload 'viewer.zip'
+$viewerSrc = Join-Path $payload 'viewer'
 
 Write-Host ''
 Write-Host 'Ale AI 助手：离线安装'
@@ -39,7 +41,7 @@ foreach ($path in @($sttSrc, $addonPkg)) {
     if (-not (Test-Path -LiteralPath $path)) { throw ('安装包不完整，缺少：' + $path) }
 }
 
-# 1. 停掉还在跑的语音服务（它正从旧目录里读文件，不先停会删不掉）
+# 1. 停掉还在跑的语音服务和渲染窗口（它们正从旧目录里读文件，不先停会删不掉）
 $stopped = 0
 try {
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -49,20 +51,39 @@ try {
             $script:stopped = $stopped + 1
         }
     }
+    Get-Process -Name 'AleAIDoc' -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        $script:stopped = $stopped + 1
+    }
 } catch { }
-if ($stopped -gt 0) { Write-Host ('  已停止旧的语音服务进程：' + $stopped + ' 个') }
-
-# 2. 除了配置文件，全部删掉
-New-Item -ItemType Directory -Path $configDir -Force | Out-Null
-Get-ChildItem -LiteralPath $configDir -Force | Where-Object { $keep -notcontains $_.Name } | ForEach-Object {
-    Remove-Item -LiteralPath $_.FullName -Recurse -Force
+if ($stopped -gt 0) {
+    Write-Host ('  已停止旧的运行进程：' + $stopped + ' 个')
+    Start-Sleep -Milliseconds 400
 }
-Write-Host '  旧安装已清空（只保留 config.json / consent.json）'
 
-# 3. 拷贝语音服务（python + vendor + models + 脚本）
+# 2. 只清理运行产物目录，保留用户配置、聊天记录、会话与 PDF 校对稿
+New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+foreach ($dirName in @('stt', 'viewer', 'downloads')) {
+    $target = Join-Path $configDir $dirName
+    if (Test-Path -LiteralPath $target) {
+        Remove-Item -LiteralPath $target -Recurse -Force
+    }
+}
+Write-Host '  旧运行环境已清理（已保留 config.json / consent.json / history.json / sessions / archive / pdf 等用户数据）'
+
+# 3. 拷贝语音服务（python + vendor + models + 脚本）与文档渲染窗口（如有）
 New-Item -ItemType Directory -Path $sttDst -Force | Out-Null
 Copy-Item -Path (Join-Path $sttSrc '*') -Destination $sttDst -Recurse -Force
 Write-Host '  语音服务已复制'
+if (Test-Path -LiteralPath $viewerZip -PathType Leaf) {
+    New-Item -ItemType Directory -Path $viewerDst -Force | Out-Null
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($viewerZip, $viewerDst)
+    Write-Host '  文档渲染窗口已解压（viewer.zip）'
+} elseif (Test-Path -LiteralPath $viewerSrc -PathType Container) {
+    New-Item -ItemType Directory -Path $viewerDst -Force | Out-Null
+    Copy-Item -Path (Join-Path $viewerSrc '*') -Destination $viewerDst -Recurse -Force
+    Write-Host '  文档渲染窗口已复制'
+}
 
 # 4. NVDA 插件：删掉旧的，重新解压
 New-Item -ItemType Directory -Path $addonsDir -Force | Out-Null
@@ -95,7 +116,7 @@ Write-Host ('  自检通过：模型 ' + [math]::Round($modelSize / 1MB, 1) + ' 
 # 6. 配置
 $configPath = Join-Path $configDir 'config.json'
 if (Test-Path -LiteralPath $configPath) {
-    Write-Host '  已保留原有 config.json（API Key 和历史记录都在里面）'
+    Write-Host '  已保留原有配置（config.json）、聊天记录（history.json / sessions）与 PDF 校对稿'
 } else {
     Write-Host '  没有 config.json：启动 NVDA 后按 NVDA+Ctrl+空格 填 API Key'
 }

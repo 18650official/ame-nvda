@@ -82,6 +82,7 @@ class SettingsDialog(wx.Dialog):
         self.on_saved = on_saved
         self.controls: dict[tuple[str, str], wx.Window] = {}
         self._device_map: list[tuple[int, str]] = []
+        self._closing = False
         self._build()
         self.SetSize((720, 720))
         self.SetMinSize((560, 480))
@@ -174,7 +175,7 @@ class SettingsDialog(wx.Dialog):
         self.privacy_button.Bind(wx.EVT_BUTTON, self._on_privacy)
         self.test_button.Bind(wx.EVT_BUTTON, self._on_test)
         self.save_button.Bind(wx.EVT_BUTTON, self._on_save)
-        self.cancel_button.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(wx.ID_CANCEL))
+        self.cancel_button.Bind(wx.EVT_BUTTON, lambda _e: self._request_close(wx.ID_CANCEL))
 
     def _make_control(
         self, parent: wx.Window, section: str, key: str, kind: str, extra: Any
@@ -258,20 +259,29 @@ class SettingsDialog(wx.Dialog):
         except Exception:
             pass
 
+    def _request_close(self, modal_code: int = wx.ID_CANCEL) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self.IsModal():
+            self.EndModal(modal_code)
+        else:
+            self.Close()
+
     def _on_any_key(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
         if key == wx.WXK_ESCAPE or (key == ord("W") and event.ControlDown()):
-            self.Destroy()
+            self._request_close(wx.ID_CANCEL)
             return
         event.Skip()
 
     def _close_window(self, _event: wx.CommandEvent) -> None:
-        self.Destroy()
+        self._request_close(wx.ID_CANCEL)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         key = event.GetKeyCode()
         if key == wx.WXK_ESCAPE or (key == ord("W") and event.ControlDown()):
-            self.Destroy()
+            self._request_close(wx.ID_CANCEL)
             return
         event.Skip()
 
@@ -282,10 +292,7 @@ class SettingsDialog(wx.Dialog):
                 self.on_saved()
             except Exception:
                 pass
-        if self.IsModal():
-            self.EndModal(wx.ID_OK)
-        else:
-            self.Destroy()
+        self._request_close(wx.ID_OK)
 
     def _on_privacy(self, _event: wx.CommandEvent) -> None:
         import consent as consent_mod
